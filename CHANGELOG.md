@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.7.0] - 2026-12-07
+
+### Added
+
+- Embedding profiles from vector-core's `embedding.toml`. The `mcp-docs` entry under `[servers]` selects a profile for this server, and document indexing, search and the glossary all use its settings, including the migration policy. Environment variables still take precedence.
+- `get_embedding_status` reports the configured embedding space, the index's generations, and whether the active generation matches the configuration. It never migrates, writes or contacts the embedding backend.
+
+### Changed
+
+- Pin vector-core to v1.13.0, gaining shared embedding profiles, decoupled document fingerprints, non-blocking resumable migrations via `vector-core-embed`, instant alias rollback, and migration regression guards.
+
 ## [1.6.6] - 2026-11-02
 
 ### Changed

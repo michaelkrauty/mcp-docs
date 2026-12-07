@@ -18,7 +18,7 @@ Supports stateless MCP `2026-07-28` requests and legacy MCP clients from the sam
 Requires [vector-core](https://github.com/michaelkrauty/vector-core).
 
 ```bash
-pip install git+https://github.com/michaelkrauty/vector-core.git@v1.12.1
+pip install git+https://github.com/michaelkrauty/vector-core.git@v1.13.0
 pip install git+https://github.com/michaelkrauty/mcp-docs.git
 ```
 
@@ -70,7 +70,7 @@ claude mcp add docs \
 - **Filesystem Operations**: Move files/directories with automatic registry updates
 - **Glossary**: Shared term definitions (same store as mcp-notes)
 
-## Tools (36 total)
+## Tools (37 total)
 
 ### Documents (6)
 | Tool | Description |
@@ -98,11 +98,12 @@ claude mcp add docs \
 | `find_similar_documents` | Content-based similarity matching |
 | `get_document_chunks` | Retrieve indexed chunks |
 
-### Indexing (2)
+### Indexing (3)
 | Tool | Description |
 |------|-------------|
 | `index_document` | Index single document |
 | `index_all_documents` | Batch index with two-pass vocabulary |
+| `get_embedding_status` | Embedding configuration, index generations, and whether they match (read-only) |
 
 ### Root Management (6)
 | Tool | Description |
@@ -235,9 +236,46 @@ Plus inherited vector-core settings (`VECTOR_QDRANT_URL`, `VECTOR_EMBEDDING_URL`
 
 ### Changing embedding models
 
-Change the vector-core embedding configuration and restart the server. The first index or search operation builds a compatible physical collection from persisted embedding text before using it. Changing the model, endpoint, dimension or deployment namespace triggers migration, including same-dimension model changes. Set a new `VECTOR_EMBEDDING_CACHE_NAMESPACE` when an unchanged model alias serves different weights or behavior; the embeddings protocol cannot detect that change automatically.
+Change the vector-core embedding configuration and restart the server. By default, the first index or search operation builds a compatible physical collection from persisted embedding text before using it. Changing the model, dimension or deployment namespace triggers migration, including same-dimension model changes; changing the endpoint does too unless `VECTOR_EMBEDDING_CACHE_NAMESPACE` is set. Set a new `VECTOR_EMBEDDING_CACHE_NAMESPACE` when an unchanged model alias serves different weights or behavior; the embeddings protocol cannot detect that change automatically.
 
 Migration preserves document IDs, metadata, processing states, hashes and canonical sparse vectors. Existing chunks are re-embedded from retained Qdrant content, so unavailable source files do not prevent migration. Oversized inputs gain searchable fragments with exact source spans; the original payload is retained once rather than copied into every fragment. Shared glossary entries use their full retained definitions. Incomplete migrations do not replace the active generation, and previous collections remain available for recovery. Updated writers serialize with migration; restart all clients sharing a collection when changing configuration.
+
+#### Profiles and out-of-process migration
+
+Models can be defined as profiles in `~/.config/vector-core/embedding.toml`, with `[servers].mcp-docs` selecting the one this server uses:
+
+```toml
+active = "small"
+
+[servers]
+mcp-docs = "small"  # optional; overrides active
+
+[profiles.small]
+url = "http://localhost:8080"
+model = "small-embedder"
+dim = 768
+cache_namespace = "small-v1"
+auto_migrate = "never"
+
+[profiles.large]
+url = "http://localhost:8080"
+model = "large-embedder"
+dim = 1024
+cache_namespace = "large-v1"
+auto_migrate = "never"
+```
+
+Environment variables override profile values, and a different `VECTOR_EMBEDDING_MODEL` disables the profile, so remove embedding variables from the server's environment when using profiles. `auto_migrate = "never"` keeps the server from re-embedding an existing index itself.
+
+To migrate a large index while the server keeps running on the old model, build the new generation first, then select the profile and restart every process sharing the collection:
+
+```bash
+vector-core-embed plan my-documents --profile large
+vector-core-embed migrate my-documents --profile large
+vector-core-embed profile use large --service mcp-docs
+```
+
+After cutover, processes still using the old model need the restart. `get_embedding_status` returns `matches_active: false` when the configured model differs from the active generation and a migration is needed.
 
 ### Content coverage and result semantics
 

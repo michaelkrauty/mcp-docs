@@ -98,9 +98,9 @@ class DocumentIndexer(EmbeddingCollection):
     async def _ensure_components(self) -> None:
         """Ensure async components are initialized."""
         if self.storage is None:
-            self.storage = QdrantStorage()
+            self.storage = QdrantStorage(embedding_dim=settings.embedding_dim)
         if self.embedder is None:
-            self.embedder = EmbeddingClient()
+            self.embedder = EmbeddingClient.from_settings(settings)
         if self.global_vocab is None:
             self.global_vocab = GlobalVocabulary.get_instance()
 
@@ -119,6 +119,7 @@ class DocumentIndexer(EmbeddingCollection):
         await self._ensure_components()
 
         # Ensure payload indexes for filtering and keyword search (idempotent)
+        assert self.storage is not None
         await self.storage.ensure_payload_indexes(self.collection_name, DOCUMENT_PAYLOAD_INDEXES)
 
     # ------------------------------------------------------------------
@@ -148,6 +149,7 @@ class DocumentIndexer(EmbeddingCollection):
         """Vocabulary token set for one document, given its point texts."""
         tokens: set[str] = set()
         for text in texts:
+            assert self.global_vocab is not None
             tokens.update(self.global_vocab.tokenize(text))
         return tokens
 
@@ -191,6 +193,7 @@ class DocumentIndexer(EmbeddingCollection):
         if not added_tokens and not removed_tokens and not net_doc_change:
             return True
         try:
+            assert self.global_vocab is not None
             self.global_vocab.update_codebase_incremental(
                 DOCS_CODEBASE_ID,
                 added_tokens=added_tokens,
@@ -530,6 +533,7 @@ class DocumentIndexer(EmbeddingCollection):
                 tokens_per_doc.append(stored)
 
         try:
+            assert self.global_vocab is not None
             self.global_vocab.register_codebase(DOCS_CODEBASE_ID, tokens_per_doc)
         except Exception as e:
             logger.warning(f"Failed to rebuild the docs vocabulary contribution: {e}")
@@ -664,6 +668,7 @@ class DocumentIndexer(EmbeddingCollection):
             key = f"{point_type}:{document.id}"
 
         # Generate sparse vector
+        assert self.global_vocab is not None
         sparse = self.global_vocab.vectorize_document(content)
 
         # Build payload
@@ -727,6 +732,7 @@ class DocumentIndexer(EmbeddingCollection):
     async def _get_indexed_hashes(self) -> set[str]:
         """Get hashes of already indexed documents."""
         try:
+            assert self.storage is not None
             results = await self.storage.scroll_points(
                 self.collection_name,
                 filter_conditions=[
@@ -766,6 +772,7 @@ class DocumentIndexer(EmbeddingCollection):
         # below, silently orphaning the points.
         await self._ensure_components()
         try:
+            assert self.storage is not None
             await self.storage.delete_by_filter(
                 self.collection_name,
                 field="document_id",
@@ -981,6 +988,7 @@ class DocumentIndexer(EmbeddingCollection):
         await self._ensure_components()
 
         try:
+            assert self.storage is not None
             await self.storage.update_payload(
                 self.collection_name,
                 filter_conditions=[
@@ -1090,6 +1098,7 @@ class DocumentIndexer(EmbeddingCollection):
             # Scroll all points to find those with matching path prefix.
             # Client-side filtering is required because Qdrant's MatchValue
             # is exact-match only (not wildcard/prefix).
+            assert self.storage is not None
             results = await self.storage.scroll_points(
                 self.collection_name,
                 payload_fields=["path"],
@@ -1120,6 +1129,7 @@ class DocumentIndexer(EmbeddingCollection):
             updated_count = 0
             for old_path in old_paths:
                 new_path = new_dir + old_path[len(old_dir) :]
+                assert self.storage is not None
                 await self.storage.update_payload(
                     self.collection_name,
                     filter_conditions=[

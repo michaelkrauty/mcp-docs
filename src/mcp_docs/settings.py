@@ -1,6 +1,7 @@
 """Configuration for mcp-docs via environment variables."""
 
 from pathlib import Path
+from typing import ClassVar
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from vector_core.settings import VectorCoreSettingsMixin
@@ -14,6 +15,9 @@ class DocsSettings(VectorCoreSettingsMixin, BaseSettings):
     """
 
     model_config = SettingsConfigDict(env_prefix="DOCS_")
+
+    # Selects this server's override in the [servers] table of embedding.toml.
+    embedding_service_name: ClassVar[str | None] = "mcp-docs"
 
     # OCR settings (for scanned/image-based PDFs)
     # OCR is attempted automatically when markitdown extraction yields insufficient text.

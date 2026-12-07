@@ -2,8 +2,9 @@
 
 import atexit
 import logging
+from typing import Any
 
-from vector_core import sync_cleanup_wrapper, verify_tools_registered
+from vector_core import AsyncSingleton, SyncSingleton, sync_cleanup_wrapper, verify_tools_registered
 
 from mcp_docs.settings import validate_collection_name
 
@@ -75,6 +76,7 @@ EXPECTED_TOOLS = [
     # Indexing
     "index_document",
     "index_all_documents",
+    "get_embedding_status",
     # Processing
     "get_processing_status",
     "list_queued_documents",
@@ -124,6 +126,7 @@ from mcp_docs.tools.hashes import (  # noqa: E402, F401
     verify_document_reference,
 )
 from mcp_docs.tools.indexing import (  # noqa: E402, F401
+    get_embedding_status,
     index_all_documents,
     index_document,
 )
@@ -175,7 +178,7 @@ def _cleanup_sync_resources() -> None:
 def _sync_cleanup() -> None:
     """Sync wrapper for cleanup, called on exit."""
     # Check if there's anything to clean up first
-    async_singletons = [
+    async_singletons: list[AsyncSingleton[Any]] = [
         _document_processor,
         _document_scanner,
         _document_indexer,
@@ -183,7 +186,11 @@ def _sync_cleanup() -> None:
         _glossary_indexer,
         _glossary_helper,
     ]
-    sync_singletons = [_document_store, _glossary_store, _integrity_manager]
+    sync_singletons: list[SyncSingleton[Any]] = [
+        _document_store,
+        _glossary_store,
+        _integrity_manager,
+    ]
 
     has_async = any(s.is_initialized for s in async_singletons)
     has_sync = any(s.is_initialized for s in sync_singletons)

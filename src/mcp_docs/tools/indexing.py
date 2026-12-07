@@ -3,6 +3,7 @@
 Tools:
 - index_document: Index a single document for search
 - index_all_documents: Index all extracted documents
+- get_embedding_status: Inspect the embedding configuration and index generations
 """
 
 import asyncio
@@ -10,7 +11,12 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from vector_core import parse_uuid_or_none
+from vector_core import (
+    EmbeddingClient,
+    QdrantStorage,
+    list_embedding_generations,
+    parse_uuid_or_none,
+)
 from vector_core.errors import ErrorCode, error_response
 
 from mcp_docs.app import mcp
@@ -124,3 +130,75 @@ async def index_all_documents(force: bool = False) -> dict:
     except Exception as e:
         logger.error(f"Failed to index documents: {e}")
         return error_response(ErrorCode.INTERNAL_ERROR, f"Indexing failed: {e}")
+
+
+@mcp.tool()
+async def get_embedding_status() -> dict:
+    """
+    Inspect the embedding configuration and the index's generations.
+
+    Read-only: never contacts the embedding backend, migrates or writes.
+
+    Returns:
+        Configured embedding settings, document_fingerprint (null when embedding_dim
+        is 0), generations, and matches_active: True if the active generation holds
+        the configured embedding space, False if a migration is needed, null if
+        unknown (no readable active generation, or embedding_dim is 0).
+    """
+    try:
+        logical_name = settings.collection_name
+        if not logical_name:
+            return error_response(ErrorCode.INVALID_INPUT, "VECTOR_COLLECTION_NAME is not set")
+
+        identity = None
+        if settings.embedding_dim > 0:
+            async with EmbeddingClient.from_settings(settings) as embedder:
+                identity = embedder.configured_identity()
+
+        storage = QdrantStorage(embedding_dim=settings.embedding_dim)
+        try:
+            generations = await list_embedding_generations(storage, logical_name)
+        finally:
+            await storage.close()
+
+        active = next((g for g in generations if g.active), None)
+        matches_active = None
+        if identity is not None and active is not None and active.identity is not None:
+            matches_active = active.state == "ready" and active.identity.matches_document_space(
+                identity
+            )
+
+        return {
+            "active_embedding_profile": settings.active_embedding_profile,
+            "embedding_model": settings.embedding_model,
+            "embedding_dim": settings.embedding_dim,
+            "embedding_input_encoding": settings.embedding_input_encoding,
+            "embedding_cache_namespace": settings.embedding_cache_namespace,
+            "embedding_auto_migrate": settings.embedding_auto_migrate,
+            "embedding_inline_migration_max_points": (
+                settings.embedding_inline_migration_max_points
+            ),
+            "logical_collection_name": logical_name,
+            "document_fingerprint": identity.document_fingerprint if identity else None,
+            "matches_active": matches_active,
+            "generations": [
+                {
+                    "collection": g.collection,
+                    "active": g.active,
+                    "state": g.state,
+                    "epoch": g.epoch,
+                    "model": g.identity.model if g.identity else None,
+                    "dimension": g.identity.dimension if g.identity else None,
+                    "document_fingerprint": g.identity.document_fingerprint if g.identity else None,
+                    "points": g.points,
+                    "copied_sources": g.copied_sources,
+                    "total_sources": g.total_sources,
+                    "previous_collection": g.previous_collection,
+                    "updated_at": g.updated_at,
+                }
+                for g in generations
+            ],
+        }
+    except Exception as e:
+        logger.error(f"Failed to get embedding status: {e}")
+        return error_response(ErrorCode.INTERNAL_ERROR, f"Embedding status failed: {e}")

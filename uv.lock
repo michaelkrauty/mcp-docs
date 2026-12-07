@@ -1002,7 +1002,7 @@ wheels = [
 
 [[package]]
 name = "mcp-docs"
-version = "1.6.6"
+version = "1.7.0"
 source = { editable = "." }
 dependencies = [
     { name = "charset-normalizer" },
@@ -1052,8 +1052,8 @@ requires-dist = [
     { name = "python-docx", specifier = "~=1.0" },
     { name = "python-pptx", specifier = "~=1.0" },
     { name = "striprtf", specifier = "~=0.0.26" },
-    { name = "vector-core", git = "https://github.com/michaelkrauty/vector-core?tag=v1.12.1" },
-    { name = "vector-core", extras = ["tokenizer"], marker = "extra == 'tokenizer'", git = "https://github.com/michaelkrauty/vector-core?tag=v1.12.1" },
+    { name = "vector-core", git = "https://github.com/michaelkrauty/vector-core?tag=v1.13.0" },
+    { name = "vector-core", extras = ["tokenizer"], marker = "extra == 'tokenizer'", git = "https://github.com/michaelkrauty/vector-core?tag=v1.13.0" },
 ]
 provides-extras = ["tokenizer", "ocr"]
 
@@ -2281,8 +2281,8 @@ wheels = [
 
 [[package]]
 name = "vector-core"
-version = "1.12.1"
-source = { git = "https://github.com/michaelkrauty/vector-core?tag=v1.12.1#9216509bdc1a9c8007a006b7e8d900342175b74b" }
+version = "1.13.0"
+source = { git = "https://github.com/michaelkrauty/vector-core?tag=v1.13.0#0a333570c66621defd8d15c3bf1c098593a1d9b5" }
 dependencies = [
     { name = "httpx" },
     { name = "pathspec" },

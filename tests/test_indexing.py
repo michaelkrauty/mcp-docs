@@ -249,7 +249,7 @@ class TestDocumentIndexerColdDelete:
         fake_storage.scroll_points = AsyncMock(return_value=[])
         fake_storage.delete_by_filter = AsyncMock()
         monkeypatch.setattr(indexer_mod, "QdrantStorage", lambda *a, **k: fake_storage)
-        monkeypatch.setattr(indexer_mod, "EmbeddingClient", lambda *a, **k: MagicMock())
+        monkeypatch.setattr(indexer_mod, "EmbeddingClient", MagicMock())
         monkeypatch.setattr(indexer_mod, "GlobalVocabulary", MagicMock())
 
         indexer = DocumentIndexer(

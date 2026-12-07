@@ -16,6 +16,7 @@ _test_state = tempfile.TemporaryDirectory(prefix="mcp-docs-tests-")
 atexit.register(_test_state.cleanup)
 os.environ["VECTOR_SHARED_DATA_DIR"] = str(Path(_test_state.name) / "data")
 os.environ["VECTOR_CACHE_DIR"] = str(Path(_test_state.name) / "cache")
+os.environ["VECTOR_EMBEDDING_CONFIG"] = ""  # Never read the host's embedding.toml.
 os.environ["VECTOR_QDRANT_URL"] = os.environ.get("MCP_DOCS_TEST_QDRANT_URL", "http://127.0.0.1:1")
 os.environ["VECTOR_EMBEDDING_URL"] = os.environ.get(
     "MCP_DOCS_TEST_EMBEDDING_URL", "http://127.0.0.1:1"
@@ -64,6 +65,17 @@ requires_services = pytest.mark.skipif(
     not (qdrant_available() and embedding_available()),
     reason="Qdrant and/or embedding service not available",
 )
+
+
+@pytest.fixture(autouse=True)
+def isolated_embedding_config(monkeypatch):
+    """Ignore the host's embedding.toml and drop settings cached by other tests."""
+    from vector_core.settings import clear_service_settings_cache
+
+    monkeypatch.setenv("VECTOR_EMBEDDING_CONFIG", "")
+    clear_service_settings_cache()
+    yield
+    clear_service_settings_cache()
 
 
 @pytest.fixture

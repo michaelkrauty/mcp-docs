@@ -166,9 +166,9 @@ class DocumentSearchEngine(EmbeddingCollection):
     async def _ensure_components(self) -> None:
         """Ensure async components are initialized."""
         if self.storage is None:
-            self.storage = QdrantStorage()
+            self.storage = QdrantStorage(embedding_dim=settings.embedding_dim)
         if self.embedder is None:
-            self.embedder = EmbeddingClient()
+            self.embedder = EmbeddingClient.from_settings(settings)
         if self._global_vocab is None:
             self._global_vocab = GlobalVocabulary.get_instance()
         if self._searcher is None:
@@ -242,6 +242,7 @@ class DocumentSearchEngine(EmbeddingCollection):
                 filter_conditions.append(FieldCondition(key="tags", match=MatchValue(value=tag)))
 
         # Generate query vectors
+        assert self.embedder is not None
         dense_vector = await self.embedder.embed_single_cached(query, role="query")
         sparse_vector = self.global_vocab.vectorize_query(query)
 
