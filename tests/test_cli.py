@@ -269,6 +269,32 @@ def test_no_wait_and_queue_use_persisted_state(monkeypatch, capsys, tmp_path):
     start.assert_not_awaited()
 
 
+def test_queue_wait_exits_nonzero_on_failed_processing_while_status_succeeds(
+    capsys, isolated, tmp_path
+):
+    doc_file = tmp_path / "broken.txt"
+    doc_file.write_text("hello", encoding="utf-8")
+    code, out, _ = run(capsys, "doc", "add", str(doc_file), "--no-wait", "--json")
+    assert code == 0
+    doc_id = json.loads(out)["id"]
+    from uuid import UUID
+
+    from mcp_docs import singletons
+
+    store = singletons.get_document_store()
+    attempt = store.start_processing_attempt(UUID(doc_id))
+    assert attempt is not None
+    store.fail_processing_attempt(UUID(doc_id), attempt, "OCR backend down")
+
+    status_code, status_out, _ = run(capsys, "queue", "status", doc_id, "--json")
+    assert status_code == 0
+    assert json.loads(status_out)["status"] == "failed"
+
+    wait_code, wait_out, wait_err = run(capsys, "queue", "wait", doc_id, "--json")
+    assert (wait_code, wait_out) == (1, "")
+    assert "OCR backend down" in wait_err
+
+
 @pytest.mark.parametrize("command", ["doc add", "root add", "root scan"])
 def test_process_only_this_invocations_submissions(
     monkeypatch, capsys, isolated, tmp_path, command

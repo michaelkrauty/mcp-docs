@@ -389,7 +389,12 @@ async def _dispatch(args: argparse.Namespace, deps: Deps) -> Any:
             if action == "status":
                 return await processing.get_processing_status(args.document_id, deps=deps)
             if action == "wait":
-                return await processing.wait_for_document(args.document_id, args.timeout, deps=deps)
+                result = await processing.wait_for_document(
+                    args.document_id, args.timeout, deps=deps
+                )
+                if isinstance(result, dict) and result.get("status") == "failed":
+                    raise RuntimeError(result.get("error") or "Document processing failed")
+                return result
             return await processing.cancel_processing(args.document_id, deps=deps)
         case "gloss":
             if action == "ls":
