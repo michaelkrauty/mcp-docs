@@ -12,6 +12,8 @@ Provides thread-safe and async-safe singleton patterns for:
 - GlossaryToolHelper (async)
 """
 
+from collections.abc import Awaitable, Callable
+
 from vector_core import AsyncSingleton, SyncSingleton
 from vector_core.facts import FactStore, SourceIntegrityManager
 from vector_core.glossary import GlossaryIndexer, GlossaryStore, GlossaryToolHelper
@@ -134,10 +136,61 @@ def get_integrity_manager() -> SourceIntegrityManager:
 
 
 async def cleanup_async_resources() -> None:
-    """Clean up async resources (called during server shutdown)."""
-    await _document_processor.close(lambda p: p.stop())
-    await _document_scanner.close(None)
-    await _document_indexer.close(lambda i: i.close())
-    await _search_engine.close(lambda e: e.close())
-    await _glossary_indexer.close(lambda i: i.close())
-    await _glossary_helper.close(None)
+    """Release all services before reporting the first shutdown failure."""
+    from mcp_docs.ops.indexing import shutdown_extraction_pool
+
+    errors: list[Exception] = []
+
+    async def close[T](
+        singleton: AsyncSingleton[T], cleanup: Callable[[T], Awaitable[None]] | None = None
+    ) -> None:
+        # AsyncSingleton logs and suppresses callback errors. Capture them here
+        # so a caller can distinguish a failed cleanup from a successful one.
+        async def release(instance: T) -> None:
+            if cleanup is not None:
+                try:
+                    await cleanup(instance)
+                except Exception as exc:
+                    errors.append(exc)
+
+        try:
+            await singleton.close(release if cleanup else None)
+        except Exception as exc:
+            errors.append(exc)
+
+    try:
+        await close(_document_processor, lambda p: p.stop())
+        await close(_document_scanner, lambda s: s.stop_background_scanning())
+        await close(_document_indexer, lambda i: i.close())
+        await close(_search_engine, lambda e: e.close())
+        await close(_glossary_indexer, lambda i: i.close())
+        await close(_glossary_helper)
+    finally:
+        try:
+            shutdown_extraction_pool()
+        except Exception as exc:
+            errors.append(exc)
+    if errors:
+        raise errors[0]
+
+
+def cleanup_sync_resources() -> None:
+    """Close only stores used by this invocation, without importing the server."""
+    manager = _integrity_manager.get_if_initialized()
+    stores = (
+        _document_store.get_if_initialized(),
+        _glossary_store.get_if_initialized(),
+        manager.fact_store if manager else None,
+    )
+    _document_store.reset()
+    _glossary_store.reset()
+    _integrity_manager.reset()
+    errors: list[Exception] = []
+    for store in stores:
+        if store is not None:
+            try:
+                store.close()
+            except Exception as exc:
+                errors.append(exc)
+    if errors:
+        raise errors[0]

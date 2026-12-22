@@ -402,10 +402,10 @@ class DocumentScanner:
         # purging their vectors would destroy live, irreplaceable data, so the
         # deletion pass is skipped and the incomplete state is reported instead.
         if result.complete:
-            for path_str, doc in existing_docs.items():
+            for path_str, summary in existing_docs.items():
                 if path_str not in seen_paths:
                     self.document_store.update(
-                        doc.id,
+                        summary.id,
                         status=DocumentStatus.DELETED,
                     )
                     result.files_deleted += 1
@@ -413,7 +413,7 @@ class DocumentScanner:
                     # Clean up vector index for deleted document
                     if delete_callback:
                         try:
-                            await delete_callback(doc.id)
+                            await delete_callback(summary.id)
                         except Exception as e:
                             if len(result.errors) < MAX_ERRORS:
                                 result.errors.append(

@@ -5,7 +5,7 @@ import sqlite3
 from collections.abc import Collection, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import UUID, uuid4
 
 from vector_core.utils.hashing import compute_file_hash
@@ -24,6 +24,18 @@ from mcp_docs.models import (
 from mcp_docs.settings import settings
 
 logger = logging.getLogger(__name__)
+
+
+class ProcessingSnapshot(NamedTuple):
+    """Queue state from one SQLite snapshot, without loading tags or file metadata."""
+
+    extraction_status: ExtractionStatus
+    indexed_at: datetime
+    title: str | None
+    page_count: int | None
+    word_count: int | None
+    error: str | None
+    indexing: bool
 
 
 class DocumentStore(ThreadSafeSQLiteStore):
@@ -100,6 +112,16 @@ class DocumentStore(ThreadSafeSQLiteStore):
             CREATE TABLE IF NOT EXISTS processing_attempts (
                 document_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
                 token TEXT NOT NULL
+            )
+        """)
+
+        # EXTRACTED alone is terminal for legacy and extraction-only jobs. For
+        # automatic indexing, a row means pending (NULL error) or failed.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS automatic_indexing (
+                document_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+                token TEXT NOT NULL,
+                error TEXT
             )
         """)
 
@@ -208,6 +230,8 @@ class DocumentStore(ThreadSafeSQLiteStore):
             if existing and existing.path != str(path):
                 self._update_path(existing.id, str(path))
                 existing = self.read(existing.id)
+            if existing is None:
+                raise DocumentNotFoundError("Duplicate document disappeared during registration")
             return existing
 
         # New document - add tags. Mirror update_tags(): drop blank/whitespace
@@ -223,7 +247,13 @@ class DocumentStore(ThreadSafeSQLiteStore):
                     )
 
         conn.commit()
-        return self.read(doc_id)
+        return self._require_document(doc_id)
+
+    def _require_document(self, document_id: UUID) -> Document:
+        document = self.read(document_id)
+        if document is None:
+            raise DocumentNotFoundError(f"Document not found: {document_id}")
+        return document
 
     def read(self, document_id: UUID) -> Document | None:
         """
@@ -383,15 +413,27 @@ class DocumentStore(ThreadSafeSQLiteStore):
             )
             conn.commit()
 
-        return self.read(document_id)
+        return self._require_document(document_id)
 
-    def start_processing_attempt(self, document_id: UUID) -> str:
-        """Assign an immutable token independently of document metadata updates."""
+    def cancel_queued(self, document_id: UUID) -> bool:
+        """Cancel only if a worker has not already claimed this row."""
+        conn = self._get_conn()
+        with conn:
+            cursor = conn.execute(
+                "UPDATE documents SET extraction_status = 'cancelled', extraction_error = NULL, "
+                "indexed_at = ? WHERE id = ? AND extraction_status = 'queued'",
+                (datetime.now(UTC).isoformat(), str(document_id)),
+            )
+        return cursor.rowcount == 1
+
+    def start_processing_attempt(self, document_id: UUID, *, indexing: bool = False) -> str | None:
+        """Claim a non-cancelled document and assign an immutable attempt token."""
         conn = self._get_conn()
         token = str(uuid4())
         with conn:
             cursor = conn.execute(
-                "UPDATE documents SET extraction_status = ?, indexed_at = ? WHERE id = ?",
+                "UPDATE documents SET extraction_status = ?, indexed_at = ? "
+                "WHERE id = ? AND extraction_status != 'cancelled'",
                 (
                     ExtractionStatus.PROCESSING.value,
                     datetime.now(UTC).isoformat(),
@@ -399,13 +441,60 @@ class DocumentStore(ThreadSafeSQLiteStore):
                 ),
             )
             if cursor.rowcount != 1:
+                row = conn.execute("SELECT 1 FROM documents WHERE id = ?", (str(document_id),))
+                if row.fetchone():
+                    return None
                 raise DocumentNotFoundError(f"Document not found: {document_id}")
             conn.execute(
                 "INSERT INTO processing_attempts(document_id, token) VALUES (?, ?) "
                 "ON CONFLICT(document_id) DO UPDATE SET token = excluded.token",
                 (str(document_id), token),
             )
+            conn.execute(
+                "DELETE FROM automatic_indexing WHERE document_id = ?", (str(document_id),)
+            )
+            if indexing:
+                conn.execute(
+                    "INSERT INTO automatic_indexing(document_id, token) VALUES (?, ?)",
+                    (str(document_id), token),
+                )
         return token
+
+    def finish_indexing_attempt(self, document_id: UUID, attempt: str, error: str | None) -> None:
+        """Only the current attempt can resolve its automatic indexing marker."""
+        conn = self._get_conn()
+        with conn:
+            if error is None:
+                conn.execute(
+                    "DELETE FROM automatic_indexing WHERE document_id = ? AND token = ?",
+                    (str(document_id), attempt),
+                )
+            else:
+                conn.execute(
+                    "UPDATE automatic_indexing SET error = ? WHERE document_id = ? AND token = ?",
+                    (error, str(document_id), attempt),
+                )
+
+    def processing_snapshot(self, document_id: UUID) -> ProcessingSnapshot | None:
+        """Read extraction and automatic indexing together so polling cannot race a transition."""
+        row = self._get_conn().execute(
+            """
+            SELECT d.extraction_status, d.indexed_at, d.title, d.page_count, d.word_count,
+                   CASE WHEN d.extraction_status = 'failed' THEN d.extraction_error
+                        ELSE i.error END,
+                   i.token IS NOT NULL AND i.error IS NULL
+            FROM documents d LEFT JOIN automatic_indexing i
+              ON i.document_id = d.id AND d.extraction_status = 'extracted'
+            WHERE d.id = ?
+            """,
+            (str(document_id),),
+        ).fetchone()
+        if row is None:
+            return None
+        return ProcessingSnapshot(
+            ExtractionStatus(row[0]), datetime.fromisoformat(row[1]),
+            row[2], row[3], row[4], row[5], bool(row[6]),
+        )
 
     def fail_processing_attempt(self, document_id: UUID, attempt: str, error: str) -> bool:
         """Persist failure only while this exact processing attempt still owns the row."""
@@ -466,7 +555,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
                 )
 
         conn.commit()
-        return self.read(document_id)
+        return self._require_document(document_id)
 
     def delete(self, document_id: UUID) -> None:
         """
@@ -544,7 +633,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
         params.append(limit)
 
         cursor = conn.execute(query, params)
-        return [self.read(UUID(row[0])) for row in cursor.fetchall()]
+        return [doc for row in cursor.fetchall() if (doc := self.read(UUID(row[0]))) is not None]
 
     def list_summaries(
         self,
@@ -886,7 +975,14 @@ class DocumentStore(ThreadSafeSQLiteStore):
         """Get total document count."""
         conn = self._get_conn()
         cursor = conn.execute("SELECT COUNT(*) FROM documents")
-        return cursor.fetchone()[0]
+        return int(cursor.fetchone()[0])
+
+    def queue_counts(self) -> dict[str, int]:
+        """Count each persisted processing state without loading the documents."""
+        rows = self._get_conn().execute(
+            "SELECT extraction_status, COUNT(*) FROM documents GROUP BY extraction_status"
+        )
+        return dict(rows)
 
     def iter_all(
         self,

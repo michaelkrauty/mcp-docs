@@ -130,7 +130,7 @@ def extract_docx(path: Path) -> ExtractedContent:
         return _extract_ole2_as_markitdown(path, "docx")
 
     try:
-        doc = DocxDocument(path)
+        doc = DocxDocument(str(path))
 
         # Extract text via markitdown (preserves tables, headings, lists)
         text = extract_text_markitdown(path)
@@ -231,7 +231,7 @@ def extract_pptx(path: Path) -> ExtractedContent:
         return _extract_ole2_as_markitdown(path, "pptx")
 
     try:
-        prs = Presentation(path)
+        prs = Presentation(str(path))
 
         # Extract text via markitdown (preserves slide structure)
         text = extract_text_markitdown(path)

@@ -17,7 +17,7 @@ from uuid import UUID
 from mcp_docs.extraction import ContentExtractor
 from mcp_docs.models import ExtractionStatus
 from mcp_docs.settings import settings
-from mcp_docs.storage.database import DocumentStore
+from mcp_docs.storage.database import DocumentStore, ProcessingSnapshot
 
 if TYPE_CHECKING:
     from mcp_docs.indexing import DocumentIndexer
@@ -74,18 +74,13 @@ _EXTRACTION_TO_PROCESSING = {
     ExtractionStatus.CANCELLED: ProcessingStatus.CANCELLED,
 }
 
-# Extraction statuses that mean processing has finished (successfully or not).
-# wait_for resolves these from the database immediately instead of waiting for
-# a worker event that will never fire (e.g. for a document processed in a
-# previous session, before the in-memory completed cache existed).
-_TERMINAL_EXTRACTION_STATUSES = frozenset(
-    {
-        ExtractionStatus.EXTRACTED,
-        ExtractionStatus.INDEXED,
-        ExtractionStatus.FAILED,
-        ExtractionStatus.CANCELLED,
-    }
-)
+
+def _persisted_status(doc: ProcessingSnapshot) -> ProcessingStatus:
+    if doc.indexing:
+        return ProcessingStatus.PROCESSING
+    if doc.error is not None:
+        return ProcessingStatus.FAILED
+    return _EXTRACTION_TO_PROCESSING[doc.extraction_status]
 
 
 @dataclass
@@ -164,6 +159,8 @@ class DocumentProcessor:
         max_completed_cache: int = DEFAULT_MAX_COMPLETED_CACHE,
         max_queue_size: int = DEFAULT_MAX_QUEUE_SIZE,
         indexer: DocumentIndexer | None = None,
+        *,
+        require_indexing: bool = False,
     ):
         """
         Initialize processor.
@@ -176,6 +173,7 @@ class DocumentProcessor:
             max_completed_cache: Max completed results to keep in memory (LRU eviction)
             max_queue_size: Max documents in queue (prevents OOM during bulk imports)
             indexer: Optional DocumentIndexer for automatic indexing after extraction
+            require_indexing: Report automatic indexing failures to waiting callers
         """
         self.document_store = document_store
         self.max_workers = max_workers or settings.max_workers
@@ -184,6 +182,7 @@ class DocumentProcessor:
         self.max_completed_cache = max_completed_cache
         self.max_queue_size = max_queue_size
         self.indexer = indexer
+        self.require_indexing = require_indexing
 
         # Priority queue with bounded size to prevent unbounded memory growth
         self.queue: asyncio.PriorityQueue[ProcessingTask] = asyncio.PriorityQueue(
@@ -210,18 +209,29 @@ class DocumentProcessor:
         self._running = False
         self._shutdown_event = asyncio.Event()
 
-        # Thread pool for blocking extraction I/O
-        # Using a shared pool prevents thread exhaustion under load
-        self._executor = ThreadPoolExecutor(
-            max_workers=self.max_workers,
-            thread_name_prefix="doc-extract-",
-        )
+        # Queue inspection and deferred submissions never need extraction threads.
+        self._executor: ThreadPoolExecutor | None = None
 
-    async def start(self) -> None:
-        """Start background worker tasks and re-enqueue orphaned documents."""
+    def _get_executor(self) -> ThreadPoolExecutor:
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(
+                max_workers=self.max_workers, thread_name_prefix="doc-extract-"
+            )
+        return self._executor
+
+    async def start(self, recover: bool = True) -> None:
+        """Start background worker tasks.
+
+        Args:
+            recover: Also re-enqueue documents left queued, processing, or failed
+                by a previous run and index extracted documents. Pass False in a
+                short-lived process that must only work on what it enqueues
+                itself, since a long-running server may own those documents.
+        """
         if self._running:
             return
 
+        self._get_executor()
         self._running = True
         self._shutdown_event.clear()
 
@@ -230,6 +240,9 @@ class DocumentProcessor:
             self._workers.append(task)
 
         logger.info(f"Started {self.max_workers} document processing workers")
+
+        if not recover:
+            return
 
         # Re-enqueue orphaned documents from previous runs
         await self._reenqueue_orphaned_documents()
@@ -315,12 +328,13 @@ class DocumentProcessor:
 
                 path = Path(doc.path)
 
-                # Reset to QUEUED
-                self.document_store.update(
-                    doc.id,
-                    extraction_status=ExtractionStatus.QUEUED,
-                    extraction_error=None,
-                )
+                # Don't undo a cancellation made after we read the queue.
+                if doc.extraction_status != ExtractionStatus.QUEUED:
+                    self.document_store.update(
+                        doc.id,
+                        extraction_status=ExtractionStatus.QUEUED,
+                        extraction_error=None,
+                    )
 
                 # Failed retries get lower priority than orphaned docs
                 priority = 2 if doc.extraction_status == ExtractionStatus.FAILED else 1
@@ -404,10 +418,11 @@ class DocumentProcessor:
             for worker in self._workers:
                 worker.cancel()
 
-        self._workers.clear()
-
-        # Shutdown thread pool
-        self._executor.shutdown(wait=False)
+        finally:
+            self._workers.clear()
+            if self._executor is not None:
+                self._executor.shutdown(wait=False)
+                self._executor = None
         logger.info("Document processing workers stopped")
 
     async def enqueue(
@@ -432,18 +447,19 @@ class DocumentProcessor:
         Raises:
             asyncio.TimeoutError: If timeout expires while waiting for queue space
         """
-        task = ProcessingTask(
-            document_id=document_id,
-            path=path,
-            priority=priority,
-        )
-
-        # Update database status
+        # An explicit new submission can restart a cancelled document.
         self.document_store.update(
             document_id,
             extraction_status=ExtractionStatus.QUEUED,
+            extraction_error=None,
         )
+        return await self._submit(document_id, path, priority, timeout)
 
+    async def _submit(
+        self, document_id: UUID, path: Path, priority: int = 0, timeout: float = 30.0
+    ) -> bool:
+        """Schedule an already persisted submission without resetting its state."""
+        task = ProcessingTask(document_id=document_id, path=path, priority=priority)
         # This is a new processing run: drop any cached terminal result so
         # get_status()/wait_for() (which consult self.completed first) do not keep
         # reporting the previous run's completed/failed result once the document
@@ -554,15 +570,17 @@ class DocumentProcessor:
         a restart.
         """
         try:
-            doc = self.document_store.read(document_id)
+            doc = self.document_store.processing_snapshot(document_id)
         except Exception as e:
             logger.debug(f"wait_for DB status check failed for {document_id}: {e}")
             return None
 
-        if doc is None or doc.extraction_status not in _TERMINAL_EXTRACTION_STATUSES:
+        if doc is None:
             return None
 
-        status = _EXTRACTION_TO_PROCESSING[doc.extraction_status]
+        status = _persisted_status(doc)
+        if status in (ProcessingStatus.QUEUED, ProcessingStatus.PROCESSING):
+            return None
         finished_at = doc.indexed_at
         return ProcessingResult(
             document_id=document_id,
@@ -572,7 +590,7 @@ class DocumentProcessor:
             title=doc.title,
             page_count=doc.page_count,
             word_count=doc.word_count,
-            error=doc.extraction_error if status == ProcessingStatus.FAILED else None,
+            error=doc.error,
         )
 
     async def wait_for_documents(
@@ -617,7 +635,7 @@ class DocumentProcessor:
             for i, result in enumerate(results):
                 doc_id = document_ids[i]
 
-                if isinstance(result, Exception):
+                if isinstance(result, BaseException):
                     logger.error(f"Error waiting for document {doc_id}: {result}")
                     all_completed = False
                 elif result is None:
@@ -669,18 +687,16 @@ class DocumentProcessor:
 
         # Not in memory — check database for actual status
         try:
-            doc = self.document_store.read(document_id)
+            doc = self.document_store.processing_snapshot(document_id)
             if doc is not None:
-                db_status = _EXTRACTION_TO_PROCESSING.get(
-                    doc.extraction_status, ProcessingStatus.QUEUED
-                )
+                db_status = _persisted_status(doc)
                 result_dict: dict = {
                     "document_id": str(document_id),
                     "status": db_status.value,
-                    "extraction_status": str(doc.extraction_status),
+                    "extraction_status": doc.extraction_status.value,
                 }
-                if doc.extraction_status == ExtractionStatus.FAILED:
-                    result_dict["error"] = doc.extraction_error
+                if db_status == ProcessingStatus.FAILED:
+                    result_dict["error"] = doc.error
                 return result_dict
         except Exception as e:
             logger.debug(f"Failed to read document {document_id} from DB: {e}")
@@ -711,26 +727,11 @@ class DocumentProcessor:
         if document_id in self.in_progress:
             return False
 
-        # Only QUEUED documents are cancellable. Reading the persisted status
-        # avoids overwriting a document that has already been extracted,
-        # indexed, failed, or cancelled (none of which are in self.in_progress).
-        doc = self.document_store.read(document_id)
-        if doc is None or doc.extraction_status != ExtractionStatus.QUEUED:
-            return False
-
-        # Track as cancelled so the worker skips it if it is already enqueued.
-        self.cancelled.add(document_id)
-
-        # Record cancellation as its own terminal state, not FAILED: startup
-        # recovery re-enqueues FAILED documents (which would defeat the
-        # cancellation), and FAILED would misreport the document as an
-        # extraction error.
         try:
-            self.document_store.update(
-                document_id,
-                extraction_status=ExtractionStatus.CANCELLED,
-                extraction_error=None,
-            )
+            # Race the worker's claim atomically, including across processes.
+            if not self.document_store.cancel_queued(document_id):
+                return False
+            self.cancelled.add(document_id)
             # Wake any waiter already blocked on this document. The worker's
             # cancel-skip path never signals the wait event, so without this a
             # wait_for() already parked on the event (because the document was
@@ -747,7 +748,6 @@ class DocumentProcessor:
             return True
         except Exception as e:
             logger.warning(f"Failed to cancel document {document_id}: {e}")
-            # Still keep in cancelled set to skip processing this session.
             return False
 
     def list_queued(self) -> list[dict]:
@@ -891,13 +891,23 @@ class DocumentProcessor:
         logger.info(f"Processing document {task.document_id}: {task.path}")
 
         # Update status to processing
-        attempt = self.document_store.start_processing_attempt(task.document_id)
+        attempt = self.document_store.start_processing_attempt(
+            task.document_id, indexing=self.indexer is not None
+        )
+        if attempt is None:
+            # Another process cancelled this item while it sat in our queue.
+            return ProcessingResult(
+                document_id=task.document_id,
+                status=ProcessingStatus.CANCELLED,
+                started_at=started_at,
+                completed_at=datetime.now(UTC),
+            )
 
         try:
             # Run extraction in shared thread pool (blocking I/O)
             loop = asyncio.get_running_loop()
             content = await loop.run_in_executor(
-                self._executor,
+                self._get_executor(),
                 self.extractor.extract,
                 task.path,
             )
@@ -921,7 +931,21 @@ class DocumentProcessor:
                         points = await self.indexer.index_document(task.document_id, content.text)
                         logger.debug(f"Indexed document {task.document_id}: {points} points")
                     except Exception as e:
+                        self.document_store.finish_indexing_attempt(
+                            task.document_id, attempt, str(e)
+                        )
+                        if self.require_indexing:
+                            # The extraction succeeded. Keep it eligible for `docs index`.
+                            return ProcessingResult(
+                                document_id=task.document_id,
+                                status=ProcessingStatus.FAILED,
+                                started_at=started_at,
+                                completed_at=datetime.now(UTC),
+                                error=str(e),
+                            )
                         logger.warning(f"Auto-indexing failed for {task.document_id}: {e}")
+                    else:
+                        self.document_store.finish_indexing_attempt(task.document_id, attempt, None)
 
             completed_at = datetime.now(UTC)
             logger.info(
