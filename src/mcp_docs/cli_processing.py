@@ -59,7 +59,7 @@ class CliProcessor(DocumentProcessor):
         await self.start(recover=False)
         try:
             for doc_id, path in list(self.pending.items()):
-                if not await super().enqueue(doc_id, path):
+                if not await self._submit(doc_id, path):
                     self.failures.append(f"{path}: processing queue full")
             await self.queue.join()
         finally:
