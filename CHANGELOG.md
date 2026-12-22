@@ -12,6 +12,7 @@
 
 - The CLI and all 37 MCP tools share the same operations. MCP tool names, schemas and descriptions are unchanged.
 - CLI registration and scans wait for their own submissions by default. `--no-wait` leaves work queued in SQLite. Only the server processor recovers work from previous runs.
+- `docs queue cancel` prevents a worker in another process from claiming cancelled work. `docs queue wait` waits for automatic indexing and reports indexing failures without discarding successful extraction.
 
 ## [1.7.0] - 2026-12-07
 
