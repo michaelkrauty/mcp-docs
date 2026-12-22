@@ -7,11 +7,20 @@ Tools:
 - cancel_processing: Cancel queued document processing
 """
 
-from vector_core import parse_uuid_or_none
-from vector_core.errors import ErrorCode, error_response
-
 from mcp_docs.app import mcp
-from mcp_docs.singletons import get_document_processor, get_document_store
+from mcp_docs.ops import processing as ops
+from mcp_docs.ops._common import Deps
+from mcp_docs.singletons import (
+    get_document_processor,
+    get_document_store,
+)
+
+
+def _deps() -> Deps:
+    """Providers resolved from this module's globals at call time (patchable)."""
+    return Deps(
+        get_document_processor=get_document_processor, get_document_store=get_document_store
+    )
 
 
 @mcp.tool()
@@ -25,12 +34,7 @@ async def get_processing_status(document_id: str) -> dict:
     Returns:
         Status dict with processing state, queue position, etc.
     """
-    uuid = parse_uuid_or_none(document_id)
-    if uuid is None:
-        return error_response(ErrorCode.INVALID_UUID, f"Invalid document ID: {document_id}")
-
-    processor = await get_document_processor()
-    return processor.get_status(uuid)
+    return await ops.get_processing_status(document_id, deps=_deps())
 
 
 @mcp.tool()
@@ -41,8 +45,7 @@ async def list_queued_documents() -> list[dict]:
     Returns:
         List of queued/processing documents with their status
     """
-    processor = await get_document_processor()
-    return processor.list_queued()
+    return await ops.list_queued_documents(deps=_deps())
 
 
 @mcp.tool()
@@ -62,25 +65,7 @@ async def wait_for_document(
     Returns:
         Processing result dict or error on timeout
     """
-    uuid = parse_uuid_or_none(document_id)
-    if uuid is None:
-        return error_response(ErrorCode.INVALID_UUID, f"Invalid document ID: {document_id}")
-
-    store = get_document_store()
-    if store.read(uuid) is None:
-        return error_response(ErrorCode.NOT_FOUND, f"Document not found: {document_id}")
-
-    processor = await get_document_processor()
-    result = await processor.wait_for(uuid, timeout=timeout)
-
-    if result is None:
-        return error_response(
-            ErrorCode.TIMEOUT,
-            f"Timeout waiting for document {document_id} to process",
-            details={"document_id": document_id, "timeout_seconds": timeout},
-        )
-
-    return result.to_dict()
+    return await ops.wait_for_document(document_id, timeout=timeout, deps=_deps())
 
 
 @mcp.tool()
@@ -98,19 +83,4 @@ async def cancel_processing(document_id: str) -> dict:
     Returns:
         Success status or error
     """
-    uuid = parse_uuid_or_none(document_id)
-    if uuid is None:
-        return error_response(ErrorCode.INVALID_UUID, f"Invalid document ID: {document_id}")
-
-    processor = await get_document_processor()
-    success = processor.cancel(uuid)
-
-    if success:
-        return {"success": True, "document_id": document_id}
-    else:
-        return error_response(
-            ErrorCode.CONFLICT,
-            "Cannot cancel: document is not queued (it may be processing, "
-            "already complete, failed, or cancelled)",
-            details={"document_id": document_id},
-        )
+    return await ops.cancel_processing(document_id, deps=_deps())

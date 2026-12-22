@@ -1,11 +1,39 @@
-"""Configuration for mcp-docs via environment variables."""
+"""Configuration for mcp-docs."""
 
+import os
+import tomllib
+from contextvars import ContextVar
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 from vector_core.settings import VectorCoreSettingsMixin
 from vector_core.settings import settings as vector_settings
+
+
+def _config_values() -> dict[str, Any]:
+    override = os.environ.get("DOCS_CONFIG")
+    if override == "":
+        return {}
+    config_dir = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    path = (
+        Path(override).expanduser() if override is not None else config_dir / "mcp-docs/config.toml"
+    )
+    try:
+        with path.open("rb") as config_file:
+            values = tomllib.load(config_file)
+            if "collection_name" in values:
+                values["configured_collection"] = values.pop("collection_name")
+            return values
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"Invalid TOML in {path}: {exc}") from exc
+    except FileNotFoundError:
+        if override is not None:
+            raise
+        return {}
+
+
+collection_override: ContextVar[str | None] = ContextVar("collection_override", default=None)
 
 
 class DocsSettings(VectorCoreSettingsMixin, BaseSettings):
@@ -16,8 +44,40 @@ class DocsSettings(VectorCoreSettingsMixin, BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="DOCS_")
 
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[Any, ...]:
+        return (
+            init_settings,
+            env_settings,
+            dotenv_settings,
+            file_secret_settings,
+            _config_values,
+        )
+
     # Selects this server's override in the [servers] table of embedding.toml.
     embedding_service_name: ClassVar[str | None] = "mcp-docs"
+
+    configured_collection: str = ""
+
+    @property
+    def collection_name(self) -> str:
+        """Keep the service's vector collection dynamic across profile reloads."""
+        for value in (
+            collection_override.get(),
+            os.environ.get("VECTOR_COLLECTION_NAME"),
+            os.environ.get("DOCS_COLLECTION_NAME"),
+            self.configured_collection,
+        ):
+            if value and value.strip():
+                return value.strip()
+        return ""
 
     # OCR settings (for scanned/image-based PDFs)
     # OCR is attempted automatically when markitdown extraction yields insufficient text.
@@ -63,7 +123,7 @@ settings = DocsSettings()
 
 def validate_collection_name() -> None:
     """
-    Validate that VECTOR_COLLECTION_NAME is set.
+    Validate that a nonblank collection name is configured.
 
     Unlike mcp-notes (which can generate from ~/notes path),
     mcp-docs has no single path and requires explicit collection name.
@@ -73,7 +133,6 @@ def validate_collection_name() -> None:
     """
     if not settings.collection_name:
         raise RuntimeError(
-            "VECTOR_COLLECTION_NAME environment variable must be set for mcp-docs. "
-            "Example: VECTOR_COLLECTION_NAME=my_documents\n"
-            "This is required because mcp-docs may have multiple document roots."
+            "Set VECTOR_COLLECTION_NAME, collection_name in config.toml, "
+            "or --collection NAME to select a document collection."
         )

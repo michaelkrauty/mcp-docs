@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.8.0] - 2026-12-22
+
+### Added
+
+- `docs` CLI for search, document registration, scanning, indexing, filesystem operations, queue inspection, glossary management and hash verification. Run `docs skill` for the bundled command guide.
+- Optional XDG `mcp-docs/config.toml`, `DOCS_CONFIG` file selection and a per-command `--collection` override.
+- `docs mcp` starts the existing stdio server. `mcp-docs` now also supports `--help` and `--version`.
+
+### Changed
+
+- The CLI and all 37 MCP tools share the same operations. MCP tool names, schemas and descriptions are unchanged.
+- CLI registration and scans wait for their own submissions by default. `--no-wait` leaves work queued in SQLite. Only the server processor recovers work from previous runs.
+
 ## [1.7.0] - 2026-12-07
 
 ### Added

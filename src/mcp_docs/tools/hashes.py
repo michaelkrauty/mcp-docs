@@ -6,15 +6,17 @@ Tools:
 - batch_verify_references: Verify multiple document references
 """
 
-from vector_core.errors import ErrorCode, error_response
-
 from mcp_docs.app import mcp
-from mcp_docs.integration import (
-    batch_verify_document_hashes,
-    lookup_document_by_hash,
-    verify_document_hash,
+from mcp_docs.ops import hashes as ops
+from mcp_docs.ops._common import Deps
+from mcp_docs.singletons import (
+    get_document_store,
 )
-from mcp_docs.singletons import get_document_store
+
+
+def _deps() -> Deps:
+    """Providers resolved from this module's globals at call time (patchable)."""
+    return Deps(get_document_store=get_document_store)
 
 
 @mcp.tool()
@@ -30,16 +32,7 @@ async def lookup_hash(content_hash: str) -> dict:
     Returns:
         Document metadata if found, or error dict
     """
-    store = get_document_store()
-    result = lookup_document_by_hash(store, content_hash)
-
-    if result is None:
-        return error_response(
-            ErrorCode.NOT_FOUND,
-            f"No document found with hash: {content_hash[:16]}...",
-        )
-
-    return result
+    return await ops.lookup_hash(content_hash, deps=_deps())
 
 
 @mcp.tool()
@@ -64,9 +57,7 @@ async def verify_document_reference(
     Returns:
         Verification result with status (valid, modified, missing, file_deleted)
     """
-    store = get_document_store()
-    result = verify_document_hash(store, content_hash, check_file=check_file)
-    return result.to_dict()
+    return await ops.verify_document_reference(content_hash, check_file=check_file, deps=_deps())
 
 
 @mcp.tool()
@@ -86,6 +77,4 @@ async def batch_verify_references(
     Returns:
         List of verification results
     """
-    store = get_document_store()
-    results = batch_verify_document_hashes(store, content_hashes, check_files=check_files)
-    return [r.to_dict() for r in results]
+    return await ops.batch_verify_references(content_hashes, check_files=check_files, deps=_deps())

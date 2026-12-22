@@ -12,17 +12,21 @@ Tools:
 import warnings
 
 from pydantic.json_schema import PydanticJsonSchemaWarning
-from vector_core import UNSET, UnsetType, validate_limit
+from vector_core import UNSET, UnsetType
 
 from mcp_docs.app import mcp
-from mcp_docs.singletons import get_glossary_helper
-
-# Suppress warning for UNSET sentinel (intentionally non-JSON-serializable)
-warnings.filterwarnings(
-    "ignore",
-    category=PydanticJsonSchemaWarning,
-    message=".*UNSET.*",
+from mcp_docs.ops import glossary as ops
+from mcp_docs.ops._common import Deps
+from mcp_docs.singletons import (
+    get_glossary_helper,
 )
+
+warnings.filterwarnings("ignore", category=PydanticJsonSchemaWarning, message=".*UNSET.*")
+
+
+def _deps() -> Deps:
+    """Providers resolved from this module's globals at call time (patchable)."""
+    return Deps(get_glossary_helper=get_glossary_helper)
 
 
 @mcp.tool()
@@ -46,8 +50,9 @@ async def add_glossary_entry(
     Returns:
         Created entry as dict
     """
-    helper = await get_glossary_helper()
-    return await helper.add_entry(term, expansion, definition, domain, aliases)
+    return await ops.add_glossary_entry(
+        term, expansion, definition, domain=domain, aliases=aliases, deps=_deps()
+    )
 
 
 @mcp.tool()
@@ -61,8 +66,7 @@ async def lookup_term(term: str) -> dict:
     Returns:
         Glossary entry if found, or error dict
     """
-    helper = await get_glossary_helper()
-    return await helper.lookup(term)
+    return await ops.lookup_term(term, deps=_deps())
 
 
 @mcp.tool()
@@ -82,9 +86,7 @@ async def search_glossary(
     Returns:
         List of matching entries with relevance scores, or error dict
     """
-    helper = await get_glossary_helper()
-    limit = validate_limit(limit)
-    return await helper.search(query, domain, limit)
+    return await ops.search_glossary(query, domain=domain, limit=limit, deps=_deps())
 
 
 @mcp.tool()
@@ -102,9 +104,7 @@ async def list_glossary(
     Returns:
         List of glossary entry summaries
     """
-    helper = await get_glossary_helper()
-    limit = validate_limit(limit, default=50)
-    return await helper.list_entries(domain, limit)
+    return await ops.list_glossary(domain=domain, limit=limit, deps=_deps())
 
 
 @mcp.tool()
@@ -130,14 +130,14 @@ async def update_glossary_entry(
     Returns:
         Updated entry as dict
     """
-    helper = await get_glossary_helper()
-    # vector-core >= 1.2.1 rejects blank domain values, but this tool's
-    # documented way to clear the domain is "". Translate blank to None
-    # (the helper's "clear" value) to keep that contract working.
-    if isinstance(domain, str) and not domain.strip():
-        domain = None
-    return await helper.update_entry(
-        term_or_id, term, expansion, definition, domain, aliases
+    return await ops.update_glossary_entry(
+        term_or_id,
+        term=term,
+        expansion=expansion,
+        definition=definition,
+        domain=domain,
+        aliases=aliases,
+        deps=_deps(),
     )
 
 
@@ -152,5 +152,4 @@ async def delete_glossary_entry(term_or_id: str) -> dict:
     Returns:
         Success status or error
     """
-    helper = await get_glossary_helper()
-    return await helper.delete_entry(term_or_id)
+    return await ops.delete_glossary_entry(term_or_id, deps=_deps())

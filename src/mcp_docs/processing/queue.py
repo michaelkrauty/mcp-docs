@@ -164,6 +164,8 @@ class DocumentProcessor:
         max_completed_cache: int = DEFAULT_MAX_COMPLETED_CACHE,
         max_queue_size: int = DEFAULT_MAX_QUEUE_SIZE,
         indexer: DocumentIndexer | None = None,
+        *,
+        require_indexing: bool = False,
     ):
         """
         Initialize processor.
@@ -176,6 +178,7 @@ class DocumentProcessor:
             max_completed_cache: Max completed results to keep in memory (LRU eviction)
             max_queue_size: Max documents in queue (prevents OOM during bulk imports)
             indexer: Optional DocumentIndexer for automatic indexing after extraction
+            require_indexing: Report automatic indexing failures to waiting callers
         """
         self.document_store = document_store
         self.max_workers = max_workers or settings.max_workers
@@ -184,6 +187,7 @@ class DocumentProcessor:
         self.max_completed_cache = max_completed_cache
         self.max_queue_size = max_queue_size
         self.indexer = indexer
+        self.require_indexing = require_indexing
 
         # Priority queue with bounded size to prevent unbounded memory growth
         self.queue: asyncio.PriorityQueue[ProcessingTask] = asyncio.PriorityQueue(
@@ -210,18 +214,29 @@ class DocumentProcessor:
         self._running = False
         self._shutdown_event = asyncio.Event()
 
-        # Thread pool for blocking extraction I/O
-        # Using a shared pool prevents thread exhaustion under load
-        self._executor = ThreadPoolExecutor(
-            max_workers=self.max_workers,
-            thread_name_prefix="doc-extract-",
-        )
+        # Queue inspection and deferred submissions never need extraction threads.
+        self._executor: ThreadPoolExecutor | None = None
 
-    async def start(self) -> None:
-        """Start background worker tasks and re-enqueue orphaned documents."""
+    def _get_executor(self) -> ThreadPoolExecutor:
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(
+                max_workers=self.max_workers, thread_name_prefix="doc-extract-"
+            )
+        return self._executor
+
+    async def start(self, recover: bool = True) -> None:
+        """Start background worker tasks.
+
+        Args:
+            recover: Also re-enqueue documents left queued, processing, or failed
+                by a previous run and index extracted documents. Pass False in a
+                short-lived process that must only work on what it enqueues
+                itself, since a long-running server may own those documents.
+        """
         if self._running:
             return
 
+        self._get_executor()
         self._running = True
         self._shutdown_event.clear()
 
@@ -230,6 +245,9 @@ class DocumentProcessor:
             self._workers.append(task)
 
         logger.info(f"Started {self.max_workers} document processing workers")
+
+        if not recover:
+            return
 
         # Re-enqueue orphaned documents from previous runs
         await self._reenqueue_orphaned_documents()
@@ -404,10 +422,11 @@ class DocumentProcessor:
             for worker in self._workers:
                 worker.cancel()
 
-        self._workers.clear()
-
-        # Shutdown thread pool
-        self._executor.shutdown(wait=False)
+        finally:
+            self._workers.clear()
+            if self._executor is not None:
+                self._executor.shutdown(wait=False)
+                self._executor = None
         logger.info("Document processing workers stopped")
 
     async def enqueue(
@@ -617,7 +636,7 @@ class DocumentProcessor:
             for i, result in enumerate(results):
                 doc_id = document_ids[i]
 
-                if isinstance(result, Exception):
+                if isinstance(result, BaseException):
                     logger.error(f"Error waiting for document {doc_id}: {result}")
                     all_completed = False
                 elif result is None:
@@ -897,7 +916,7 @@ class DocumentProcessor:
             # Run extraction in shared thread pool (blocking I/O)
             loop = asyncio.get_running_loop()
             content = await loop.run_in_executor(
-                self._executor,
+                self._get_executor(),
                 self.extractor.extract,
                 task.path,
             )
@@ -921,6 +940,15 @@ class DocumentProcessor:
                         points = await self.indexer.index_document(task.document_id, content.text)
                         logger.debug(f"Indexed document {task.document_id}: {points} points")
                     except Exception as e:
+                        if self.require_indexing:
+                            # The extraction succeeded. Keep it eligible for `docs index`.
+                            return ProcessingResult(
+                                document_id=task.document_id,
+                                status=ProcessingStatus.FAILED,
+                                started_at=started_at,
+                                completed_at=datetime.now(UTC),
+                                error=str(e),
+                            )
                         logger.warning(f"Auto-indexing failed for {task.document_id}: {e}")
 
             completed_at = datetime.now(UTC)

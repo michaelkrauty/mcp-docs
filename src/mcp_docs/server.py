@@ -156,23 +156,9 @@ from mcp_docs.tools.search import (  # noqa: E402, F401
 
 def _cleanup_sync_resources() -> None:
     """Clean up sync singletons (database connections, etc.)."""
-    # Close document store
-    store = _document_store.get_if_initialized()
-    if store is not None:
-        try:
-            store.close()
-        except Exception:
-            pass
+    from mcp_docs.singletons import cleanup_sync_resources
 
-    # Close glossary store
-    gstore = _glossary_store.get_if_initialized()
-    if gstore is not None:
-        try:
-            gstore.close()
-        except Exception:
-            pass
-
-    # Note: SourceIntegrityManager's FactStore is managed by vector-core
+    cleanup_sync_resources()
 
 
 def _sync_cleanup() -> None:

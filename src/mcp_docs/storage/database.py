@@ -208,6 +208,8 @@ class DocumentStore(ThreadSafeSQLiteStore):
             if existing and existing.path != str(path):
                 self._update_path(existing.id, str(path))
                 existing = self.read(existing.id)
+            if existing is None:
+                raise DocumentNotFoundError("Duplicate document disappeared during registration")
             return existing
 
         # New document - add tags. Mirror update_tags(): drop blank/whitespace
@@ -223,7 +225,13 @@ class DocumentStore(ThreadSafeSQLiteStore):
                     )
 
         conn.commit()
-        return self.read(doc_id)
+        return self._require_document(doc_id)
+
+    def _require_document(self, document_id: UUID) -> Document:
+        document = self.read(document_id)
+        if document is None:
+            raise DocumentNotFoundError(f"Document not found: {document_id}")
+        return document
 
     def read(self, document_id: UUID) -> Document | None:
         """
@@ -383,7 +391,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
             )
             conn.commit()
 
-        return self.read(document_id)
+        return self._require_document(document_id)
 
     def start_processing_attempt(self, document_id: UUID) -> str:
         """Assign an immutable token independently of document metadata updates."""
@@ -466,7 +474,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
                 )
 
         conn.commit()
-        return self.read(document_id)
+        return self._require_document(document_id)
 
     def delete(self, document_id: UUID) -> None:
         """
@@ -544,7 +552,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
         params.append(limit)
 
         cursor = conn.execute(query, params)
-        return [self.read(UUID(row[0])) for row in cursor.fetchall()]
+        return [doc for row in cursor.fetchall() if (doc := self.read(UUID(row[0]))) is not None]
 
     def list_summaries(
         self,
@@ -886,7 +894,14 @@ class DocumentStore(ThreadSafeSQLiteStore):
         """Get total document count."""
         conn = self._get_conn()
         cursor = conn.execute("SELECT COUNT(*) FROM documents")
-        return cursor.fetchone()[0]
+        return int(cursor.fetchone()[0])
+
+    def queue_counts(self) -> dict[str, int]:
+        """Count each persisted processing state without loading the documents."""
+        rows = self._get_conn().execute(
+            "SELECT extraction_status, COUNT(*) FROM documents GROUP BY extraction_status"
+        )
+        return dict(rows)
 
     def iter_all(
         self,

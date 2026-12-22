@@ -17,6 +17,7 @@ atexit.register(_test_state.cleanup)
 os.environ["VECTOR_SHARED_DATA_DIR"] = str(Path(_test_state.name) / "data")
 os.environ["VECTOR_CACHE_DIR"] = str(Path(_test_state.name) / "cache")
 os.environ["VECTOR_EMBEDDING_CONFIG"] = ""  # Never read the host's embedding.toml.
+os.environ["DOCS_CONFIG"] = ""  # Never read the host's config.toml.
 os.environ["VECTOR_QDRANT_URL"] = os.environ.get("MCP_DOCS_TEST_QDRANT_URL", "http://127.0.0.1:1")
 os.environ["VECTOR_EMBEDDING_URL"] = os.environ.get(
     "MCP_DOCS_TEST_EMBEDDING_URL", "http://127.0.0.1:1"

@@ -1,6 +1,6 @@
 # mcp-docs
 
-MCP server for document management with multi-format extraction, semantic search, and source integrity tracking.
+Search and manage documents from the `docs` CLI or an MCP client. Both interfaces use the same document registry, extraction pipeline, and vector index.
 
 Supports stateless MCP `2026-07-28` requests and legacy MCP clients from the same stdio server through the official Python SDK v2.
 
@@ -32,6 +32,28 @@ pip install -e mcp-docs/
 ```
 
 ## Quick Start
+
+With Qdrant and your embedding endpoint configured, register a file or directory and search it:
+
+```bash
+export VECTOR_COLLECTION_NAME=my-documents
+docs doc add report.pdf --tag finance
+docs root add ./reports --name reports
+docs "tax return" -t pdf --tag finance -n 5
+docs grep annual report --name-only --files
+docs root scan --all
+docs status --json
+```
+
+`docs QUERY` is shorthand for `docs search QUERY`. Use `docs -- status` to search for a command name. Search results include passages by default; add `--no-chunks` for one hit per document. `--files` prints just the paths. For commands and examples, run `docs --help`, `docs doc --help`, or `docs skill`. The [bundled guide](skills/docs/SKILL.md) covers all command groups, including filesystem operations, the glossary, and hash verification.
+
+`doc add`, `root add` and `root scan` wait for the documents they submit, with progress on stderr. `--no-wait` leaves those documents queued in SQLite for the next MCP processor startup. It does not launch a background service. `docs queue ls` reads the registry and `docs queue wait DOC_ID` watches work being done by another process. CLI commands never recover unrelated work from earlier runs.
+
+Use `--json` before or after a command for one JSON value on stdout. Lists with no results return `[]`. `-q` hides progress, `-v` enables logging, and `-vv` enables debug logs. Exit codes are `0` for success, `1` for runtime failure, `2` for invalid arguments and `130` for interruption. Errors go to stderr and leave stdout empty.
+
+### MCP server
+
+`docs mcp`, `mcp-docs` and `python -m mcp_docs` start the same stdio server. Existing MCP client configurations still work.
 
 ```bash
 # Register with Claude Code (set env vars to match your setup):
@@ -212,9 +234,20 @@ file_count: 42
 
 ## Configuration
 
+Both entry points read an optional `$XDG_CONFIG_HOME/mcp-docs/config.toml` (default `~/.config/mcp-docs/config.toml`). Set `DOCS_CONFIG` to another file or `DOCS_CONFIG=""` to disable file loading. For example:
+
+```toml
+collection_name = "my-documents"
+ocr_vision_url = ""
+ocr_vision_model = ""
+max_workers = 2
+```
+
+`--collection NAME` takes precedence over `VECTOR_COLLECTION_NAME`, then `DOCS_COLLECTION_NAME`, then `collection_name` in the file. A collection selects the vector index, not a separate SQLite registry. Other `DOCS_*` variables override the corresponding lowercase keys in the file. Vector-core backend settings and embedding profiles are configured separately.
+
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `VECTOR_COLLECTION_NAME` | (required) | Qdrant collection name |
+| `VECTOR_COLLECTION_NAME` | (required for vector operations unless configured elsewhere) | Qdrant collection name |
 | `DOCS_OCR_VISION_URL` | `""` | OpenAI-compatible vision endpoint for OCR (empty = OCR disabled) |
 | `DOCS_OCR_VISION_MODEL` | `""` | Vision model name (empty = let endpoint decide) |
 | `DOCS_OCR_DPI` | `300` | DPI for PDF page rendering |
