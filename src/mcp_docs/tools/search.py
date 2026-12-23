@@ -1,11 +1,4 @@
-"""Document search and similarity operations.
-
-Tools:
-- search_documents: Search documents using hybrid semantic search
-- keyword_search: Search documents for an exact word or phrase
-- find_similar_documents: Find documents similar to a given document
-- get_document_chunks: Get all indexed chunks for a document
-"""
+"""Search tools."""
 
 from mcp_docs.app import mcp
 from mcp_docs.ops import search as ops
@@ -29,16 +22,19 @@ async def search_documents(
     include_chunks: bool = True,
     modality: str = "text",
     image_path: str | None = None,
+    similar_to: str | None = None,
 ) -> list[dict] | dict:
     """
     Search documents using hybrid semantic search.
 
     Combines dense (meaning) and sparse (keyword) vectors for best results.
     Under an image-capable embedding profile it also searches page images of
-    PDFs and standalone images, by text or by a query image.
+    PDFs and standalone images, by text or by a query image. With similar_to it
+    ranks other documents by their best matching passage pair instead.
 
     Args:
-        query: Natural language search query (optional with image_path)
+        query: Natural language search query (optional with image_path,
+            not allowed with similar_to)
         limit: Maximum results to return (default 10)
         doc_type: Filter by document type (pdf, docx, txt, md, etc.)
         tags: Filter by tags (document must have ALL tags)
@@ -50,6 +46,8 @@ async def search_documents(
         image_path: Path to a query image (png, jpeg, webp). The query may then
             be empty; it is used as a caption when given. Searches visuals, or
             visuals and text with modality="all".
+        similar_to: Document UUID string to find similar documents for. Combine
+            only with limit; returns one result per document.
 
     Returns:
         List of search results with relevance scores, or an error dict on
@@ -63,6 +61,7 @@ async def search_documents(
         include_chunks=include_chunks,
         modality=modality,
         image_path=image_path,
+        similar_to=similar_to,
         deps=_deps(),
     )
 
@@ -70,7 +69,7 @@ async def search_documents(
 @mcp.tool()
 async def keyword_search(
     keyword: str,
-    limit: int = 100,
+    limit: int = 10,
     doc_type: str | None = None,
     search_filename: bool = True,
     search_content: bool = True,
@@ -85,7 +84,7 @@ async def keyword_search(
 
     Args:
         keyword: Word or phrase to search for (case-insensitive)
-        limit: Maximum results to return (default 100, max 1000)
+        limit: Maximum results to return (default 10, max 1000)
         doc_type: Filter by document type (pdf, docx, txt, md, etc.)
         search_filename: Search in filenames (default True)
         search_content: Search in document content (default True)
@@ -101,43 +100,3 @@ async def keyword_search(
         search_content=search_content,
         deps=_deps(),
     )
-
-
-@mcp.tool()
-async def find_similar_documents(
-    document_id: str,
-    limit: int = 5,
-) -> list[dict] | dict:
-    """
-    Find documents similar to a given document.
-
-    Compares every indexed source passage with other documents' passages.
-    Each document is ranked by its best passage-pair similarity; metadata
-    summaries are auxiliary and are not substituted for document content.
-
-    Args:
-        document_id: Document UUID string
-        limit: Maximum results to return (default 5)
-
-    Returns:
-        List of similar documents with similarity scores (empty when the
-        document is indexed but has no similar neighbors), or an error dict
-        when the document is not in the index.
-    """
-    return await ops.find_similar_documents(document_id, limit=limit, deps=_deps())
-
-
-@mcp.tool()
-async def get_document_chunks(document_id: str) -> list[dict] | dict:
-    """
-    Get all indexed chunks for a document.
-
-    Useful for seeing how a document was chunked for search.
-
-    Args:
-        document_id: Document UUID string
-
-    Returns:
-        List of document chunks ordered by position, or error dict
-    """
-    return await ops.get_document_chunks(document_id, deps=_deps())

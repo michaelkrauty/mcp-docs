@@ -12,12 +12,11 @@ from vector_core.storage.embedding_migration import (
     ensure_embedding_collection,
 )
 
-from mcp_docs import singletons
 from mcp_docs.embedding import document_embedding_text
 from mcp_docs.indexing import DocumentIndexer
+from mcp_docs.ops import indexing
 from mcp_docs.search import DocumentSearchEngine
 from mcp_docs.settings import settings
-from mcp_docs.tools import indexing
 
 PROFILES = """
 active = "shared"
@@ -124,21 +123,6 @@ async def test_server_profile_reaches_indexer_and_search(profiles):
             assert owner.storage.embedding_dim == 64
         finally:
             await owner.close()
-
-
-async def test_glossary_uses_the_indexers_scoped_client(profiles, monkeypatch):
-    indexer = DocumentIndexer(MagicMock(), global_vocab=MagicMock())
-    monkeypatch.setattr(singletons, "get_document_indexer", AsyncMock(return_value=indexer))
-    monkeypatch.setattr(singletons, "get_glossary_store", MagicMock())
-    monkeypatch.setattr(
-        singletons, "_glossary_indexer", singletons.AsyncSingleton("test_glossary_indexer")
-    )
-    glossary = await singletons.get_glossary_indexer()
-    try:
-        assert glossary.embedder is indexer.embedder
-        assert_docs_client(glossary.embedder)
-    finally:
-        await indexer.close()
 
 
 async def test_active_profile_applies_without_a_server_override(profiles):

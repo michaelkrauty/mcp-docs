@@ -88,18 +88,6 @@ async def list_document_roots(*, deps: Deps = DEFAULT_DEPS) -> list[dict]:
     return [r.to_dict() for r in roots]
 
 
-async def get_document_root(path: str, *, deps: Deps = DEFAULT_DEPS) -> dict:
-    """Get info about a specific document root."""
-    root_path = Path(path).resolve()
-    store = deps.store()
-
-    root = store.get_root(str(root_path))
-    if root is None:
-        return error_response(ErrorCode.NOT_FOUND, f"Root not found: {path}")
-
-    return root.to_dict()
-
-
 async def remove_document_root(
     path: str,
     delete_documents: bool = False,
@@ -174,6 +162,10 @@ async def _scan(deps: Deps, root: DocumentRoot | None = None) -> list[dict]:
 
     async def relocate_doc_index(doc_id: UUID, old_path: str, new_path: str) -> None:
         await indexer.update_document_path_in_index(doc_id, new_path)
+        if Path(old_path).name != Path(new_path).name:
+            document = deps.store().read(doc_id)
+            if document is not None:
+                await indexer.update_document_filename_in_index(document)
 
     async with indexer.collection_operation(write=True):
         if root is None:

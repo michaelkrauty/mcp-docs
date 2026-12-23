@@ -12,7 +12,7 @@ import pytest
 
 from mcp_docs import __version__, cli, singletons
 from mcp_docs.models import ExtractionStatus
-from mcp_docs.ops import glossary, indexing, search
+from mcp_docs.ops import documents, indexing, roots, search
 from mcp_docs.processing import DocumentProcessor
 from mcp_docs.settings import settings
 from mcp_docs.storage.database import DocumentStore
@@ -65,7 +65,7 @@ def test_no_mcp_needed_for_backend_and_graceful_missing_sdk():
 import sys
 sys.modules['mcp'] = None
 from mcp_docs import cli
-assert cli.main(['queue', 'ls', '--json']) == 0
+assert cli.main(['ls', '--json']) == 0
 assert 'mcp_docs.server' not in sys.modules
 assert cli.main(['mcp']) == 2
 """
@@ -85,17 +85,24 @@ assert cli.main(['mcp']) == 2
         ["grep", "x", "--name-only", "--content-only"],
         ["x", "-n", "0"],
         ["x", "--no-ch"],
-        ["doc", "ls", "--stat", "active"],
-        ["doc", "show"],
-        ["doc", "show", "x", "--hash", "y"],
+        ["ls", "--stat", "active"],
+        ["show"],
+        ["show", "x", "--hash", "y"],
+        ["show", "x", "--chunks", "--page", "1"],
+        ["show", "x", "--out", "page.png"],
+        ["show", "x", "--page", "0"],
         ["root", "scan"],
+        ["root", "show", "."],
         ["root", "scan", ".", "--all"],
         ["index", "id", "--force"],
         ["index"],
-        ["queue", "wait", "id", "--timeout", "nan"],
-        ["hash", "verify"],
-        ["gloss", "update", "x", "--alias", "y", "--clear-aliases"],
-        ["doc", "show", "bad-uuid"],
+        ["show", "bad-uuid"],
+        ["search", "--similar", " "],
+        ["--similar", "id", "query"],
+        ["--similar", "id", "--image", "photo.png"],
+        ["--similar", "id", "-t", "pdf"],
+        ["--similar", "id", "--tag", "a"],
+        ["--similar", "id", "--modality", "visual"],
         ["search", " "],
         ["search", "x", "--type", "invalid"],
     ],
@@ -132,6 +139,7 @@ def test_interleaved_search_flags(monkeypatch, capsys):
         include_chunks=False,
         modality="text",
         image_path=None,
+        similar_to=None,
     )
     assert run(capsys, "--", "status", "--literal")[0] == 0
     assert op.await_args.kwargs["query"] == "status --literal"
@@ -152,16 +160,16 @@ def test_globals_at_all_levels(monkeypatch, capsys):
     configure = MagicMock()
     monkeypatch.setattr(cli, "_configure_logging", configure)
 
-    async def capture(**kwargs):
+    async def capture():
         return {"collection": settings.collection_name}
 
-    monkeypatch.setattr(glossary, "list_glossary", capture)
+    monkeypatch.setattr(roots, "list_document_roots", capture)
     code, out, err = run(
         capsys,
         "-v",
         "--collection",
         "before",
-        "gloss",
+        "root",
         "-v",
         "--json",
         "ls",
@@ -179,32 +187,18 @@ def test_globals_at_all_levels(monkeypatch, capsys):
 @pytest.mark.parametrize(
     ("command", "operation"),
     [
-        ("similar id", "search.find_similar_documents"),
-        ("chunks id", "search.get_document_chunks"),
-        ("doc", "documents.list_documents"),
-        ("doc show id", "documents.get_document"),
-        ("doc show --hash abc", "documents.get_document_by_hash"),
-        ("doc tag id a b", "documents.update_document_tags"),
-        ("doc rm id", "documents.delete_document"),
+        ("--similar id -n 3 --files", "search.search_documents"),
+        ("ls", "documents.list_documents"),
+        ("show id", "documents.get_document"),
+        ("show --hash abc --chunks", "documents.get_document"),
+        ("tag id a b", "documents.update_document_tags"),
+        ("rm id", "documents.delete_document"),
         ("root", "roots.list_document_roots"),
-        ("root show path", "roots.get_document_root"),
         ("root rm path --delete-documents", "roots.remove_document_root"),
         ("root scan --all --no-wait", "roots.scan_all_roots"),
-        ("fs mv missing dest", "filesystem.move_file"),
-        ("fs mv . dest", "filesystem.move_directory"),
-        ("fs rename path name", "filesystem.rename_directory"),
-        ("fs mkdir path --parents", "filesystem.create_directory"),
-        ("fs rmdir path --recursive", "filesystem.delete_directory"),
         ("index id", "indexing.index_document"),
         ("index --all --force", "indexing.index_all_documents"),
-        ("gloss", "glossary.list_glossary"),
-        ("gloss lookup term", "glossary.lookup_term"),
-        ("gloss search some text", "glossary.search_glossary"),
-        ("gloss add t e d --alias a", "glossary.add_glossary_entry"),
-        ("gloss rm term", "glossary.delete_glossary_entry"),
-        ("hash lookup h", "hashes.lookup_hash"),
-        ("hash verify h --no-file", "hashes.verify_document_reference"),
-        ("hash verify a b --no-file", "hashes.batch_verify_references"),
+        ("status", "indexing.get_status"),
     ],
 )
 def test_dispatch(monkeypatch, capsys, command, operation):
@@ -215,13 +209,23 @@ def test_dispatch(monkeypatch, capsys, command, operation):
     op.assert_awaited_once()
 
 
-def test_gloss_update_only_requested_fields(monkeypatch, capsys):
-    op = AsyncMock(return_value={})
-    monkeypatch.setattr(glossary, "update_glossary_entry", op)
-    assert run(capsys, "gloss", "update", "t", "--clear-domain", "--clear-aliases")[0] == 0
-    op.assert_awaited_once_with("t", domain=None, aliases=[])
-    assert run(capsys, "gloss", "update", "t", "--definition", "new")[0] == 0
-    op.assert_awaited_with("t", definition="new")
+def test_removed_commands_start_a_search(monkeypatch, capsys):
+    op = AsyncMock(return_value=[])
+    monkeypatch.setattr(search, "search_documents", op)
+    for name in ("doc", "similar", "chunks", "fs", "queue", "gloss", "hash"):
+        assert run(capsys, name, "ls")[0] == 0
+        assert op.await_args.kwargs["query"] == f"{name} ls"
+
+
+@pytest.mark.parametrize(
+    "argv", [["--similar", "id"], ["--similar=id"], ["search", "--similar", "id"]]
+)
+def test_similar_routing(monkeypatch, capsys, argv):
+    op = AsyncMock(return_value=[])
+    monkeypatch.setattr(search, "find_similar_documents", op)
+    assert run(capsys, *argv, "-n", "3", "--json") == (0, "[]\n", "")
+    op.assert_awaited_once()
+    assert op.await_args.args == ("id",) and op.await_args.kwargs["limit"] == 3
 
 
 @pytest.mark.parametrize(
@@ -253,16 +257,16 @@ def test_error_response_and_cleanup_failure(monkeypatch, capsys):
     assert code == 1 and not out and "close" in err
 
 
-def test_no_wait_and_queue_use_persisted_state(monkeypatch, capsys, tmp_path):
+def test_no_wait_and_status_use_persisted_state(monkeypatch, capsys, tmp_path):
     start = AsyncMock(side_effect=AssertionError("unexpected recovery"))
     monkeypatch.setattr(DocumentProcessor, "start", start)
     path = tmp_path / "test.txt"
     path.write_text("test")
-    code, out, err = run(capsys, "doc", "add", str(path), "--no-wait", "--json")
+    code, out, err = run(capsys, "add", str(path), "--no-wait", "--json")
     assert code == 0 and not err and json.loads(out)["extraction_status"] == "queued"
     doc_id = json.loads(out)["id"]
-    assert json.loads(run(capsys, "queue", "ls", "--json")[1])[0]["document_id"] == doc_id
-    assert json.loads(run(capsys, "queue", "status", doc_id, "--json")[1])["status"] == "queued"
+    rows = json.loads(run(capsys, "ls", "--extraction-status", "queued", "--json")[1])
+    assert [row["id"] for row in rows] == [doc_id]
     monkeypatch.setattr(
         indexing, "get_embedding_status", AsyncMock(return_value={"embedding_dim": 8})
     )
@@ -273,40 +277,10 @@ def test_no_wait_and_queue_use_persisted_state(monkeypatch, capsys, tmp_path):
         "embedding": {"embedding_dim": 8},
         "visuals": {"documents": 0, "pages": 0},
     }
-    assert run(capsys, "queue", "wait", doc_id, "--timeout", "0.01")[0] == 1
-    assert run(capsys, "queue", "cancel", doc_id)[0] == 0
-    assert json.loads(run(capsys, "queue", "wait", doc_id, "--json")[1])["status"] == "cancelled"
-    assert json.loads(run(capsys, "queue", "--json")[1]) == []
     start.assert_not_awaited()
 
 
-def test_queue_wait_exits_nonzero_on_failed_processing_while_status_succeeds(
-    capsys, isolated, tmp_path
-):
-    doc_file = tmp_path / "broken.txt"
-    doc_file.write_text("hello", encoding="utf-8")
-    code, out, _ = run(capsys, "doc", "add", str(doc_file), "--no-wait", "--json")
-    assert code == 0
-    doc_id = json.loads(out)["id"]
-    from uuid import UUID
-
-    from mcp_docs import singletons
-
-    store = singletons.get_document_store()
-    attempt = store.start_processing_attempt(UUID(doc_id))
-    assert attempt is not None
-    store.fail_processing_attempt(UUID(doc_id), attempt, "OCR backend down")
-
-    status_code, status_out, _ = run(capsys, "queue", "status", doc_id, "--json")
-    assert status_code == 0
-    assert json.loads(status_out)["status"] == "failed"
-
-    wait_code, wait_out, wait_err = run(capsys, "queue", "wait", doc_id, "--json")
-    assert (wait_code, wait_out) == (1, "")
-    assert "OCR backend down" in wait_err
-
-
-@pytest.mark.parametrize("command", ["doc add", "root add", "root scan"])
+@pytest.mark.parametrize("command", ["add", "root add", "root scan"])
 def test_process_only_this_invocations_submissions(
     monkeypatch, capsys, isolated, tmp_path, command
 ):
@@ -336,7 +310,7 @@ def test_process_only_this_invocations_submissions(
     monkeypatch.setattr(DocumentProcessor, "_index_extracted_documents", recovery)
     if command == "root scan":
         store.add_root(str(root))
-    target = path if command == "doc add" else root
+    target = path if command == "add" else root
     code, out, err = run(capsys, *command.split(), str(target), "--json")
     assert code == 0, err
     assert "Processing" in err and json.loads(out)
@@ -345,9 +319,9 @@ def test_process_only_this_invocations_submissions(
     indexer.index_document.assert_awaited_once_with(new.id, "fresh report")
     recovery.assert_not_awaited()
     assert all(store.read(key).extraction_status == state for key, state in original.items())
-    if command == "doc add":
+    if command == "add":
         assert json.loads(out)["extraction_status"] == "indexed"
-        assert run(capsys, "doc", "add", str(path), "--json")[0] == 0
+        assert run(capsys, "add", str(path), "--json")[0] == 0
         assert indexer.index_document.await_count == 1
 
 
@@ -373,8 +347,8 @@ def test_scan_no_wait_persists_new_and_modified_documents(monkeypatch, isolated,
 
 def test_list_wrapped_backend_error(monkeypatch, capsys):
     op = AsyncMock(return_value=[{"error_code": "service_unavailable", "message": "offline"}])
-    monkeypatch.setattr(glossary, "search_glossary", op)
-    code, out, err = run(capsys, "gloss", "search", "term", "--json")
+    monkeypatch.setattr(search, "search_documents", op)
+    code, out, err = run(capsys, "search", "term", "--json")
     assert code == 1 and not out and "offline" in err
 
 
@@ -395,7 +369,7 @@ def test_indexing_failure_preserves_extracted_document(monkeypatch, isolated, tm
     monkeypatch.setattr(singletons, "get_document_indexer", AsyncMock(return_value=indexer))
     fail_attempt = MagicMock(wraps=isolated.fail_processing_attempt)
     monkeypatch.setattr(isolated, "fail_processing_attempt", fail_attempt)
-    code, out, err = run(capsys, "doc", "add", str(path), "--json")
+    code, out, err = run(capsys, "add", str(path), "--json")
     assert code == 1 and not out and "index offline" in err
     fail_attempt.assert_not_called()
     doc = isolated.get_by_path(str(path))
@@ -416,9 +390,9 @@ def test_passive_processor_never_allocates_executor(monkeypatch, tmp_path, capsy
     monkeypatch.setattr("mcp_docs.processing.queue.ThreadPoolExecutor", pool)
     path = tmp_path / "queued.txt"
     path.write_text("deferred")
-    code, out, _ = run(capsys, "doc", "add", str(path), "--no-wait", "--json")
+    code, out, _ = run(capsys, "add", str(path), "--no-wait", "--json")
     assert code == 0
-    assert run(capsys, "queue", "status", json.loads(out)["id"])[0] == 0
+    assert run(capsys, "show", json.loads(out)["id"])[0] == 0
     pool.assert_not_called()
 
 
@@ -428,24 +402,6 @@ def test_skill_path_sanitizes_surrogates(monkeypatch, capsys, suffix):
     code, out, err = run(capsys, "skill", "--path", *suffix)
     assert code == 0 and not err and "caf\u00e9\ufffd" in out
     assert (json.loads(out) if suffix else out.strip()) == "caf\u00e9\ufffd"
-
-
-@pytest.mark.parametrize(
-    "argv",
-    [
-        ["search", "  "],
-        ["add", "term", "expansion", "definition", "--domain", " "],
-        ["add", "term", "expansion", "definition", "--alias", " "],
-        ["update", "term", "--alias", " "],
-        ["update", " ", "--clear-aliases"],
-    ],
-)
-def test_blank_glossary_inputs_fail_before_backend(monkeypatch, capsys, argv):
-    helper = AsyncMock(side_effect=AssertionError)
-    monkeypatch.setattr(singletons, "get_glossary_helper", helper)
-    code, out, err = run(capsys, "gloss", *argv, "--json")
-    assert code == 2 and not out and err
-    helper.assert_not_awaited()
 
 
 def test_result_check_tolerates_nulls_and_non_dicts():
@@ -521,14 +477,14 @@ def test_index_all_surfaces_nested_visual_errors(monkeypatch, capsys):
 
 
 def test_visual_index_and_page_image(monkeypatch, capsys, tmp_path):
-    from mcp_docs.ops import documents
-
     op = AsyncMock(return_value={"success": True})
     monkeypatch.setattr(indexing, "index_document_visuals", op)
     assert run(capsys, "index", "abc", "--visuals", "--force")[0] == 0
-    op.assert_awaited_with("abc", force=True)
+    assert op.await_args.args == ("abc",) and op.await_args.kwargs["force"] is True
     assert run(capsys, "index", "--all", "--visuals")[0] == 0
-    op.assert_awaited_with(None, force=False)
+    assert op.await_args.args == (None,) and op.await_args.kwargs["force"] is False
+    lookup = AsyncMock(return_value={"id": "abc"})
+    monkeypatch.setattr(documents, "get_document", lookup)
     monkeypatch.setattr(
         documents,
         "get_document_page_image",
@@ -544,16 +500,16 @@ def test_visual_index_and_page_image(monkeypatch, capsys, tmp_path):
         ),
     )
     path = tmp_path / "page.png"
-    code, out, err = run(
-        capsys, "doc", "page-image", "abc", "--page", "2", "--out", str(path), "--json"
-    )
+    code, out, err = run(capsys, "show", "abc", "--page", "2", "--out", str(path), "--json")
     assert code == 0 and not err and path.read_bytes() == b"hello"
     assert "data_base64" not in json.loads(out) and "aGVsbG8=" not in out
-    assert run(capsys, "doc", "page-image", "abc", "--page", "2") == (
-        0, "Page 2: image/png, 12x8, 5 bytes\n", ""
+    assert run(capsys, "show", "abc", "--page", "2") == (
+        0,
+        "Page 2: image/png, 12x8, 5 bytes\n",
+        "",
     )
-    result = run(capsys, "doc", "page-image", "abc", "--json")
+    result = run(capsys, "show", "--hash", "sha", "--page", "1", "--json")
+    lookup.assert_awaited_with(None, content_hash="sha", include_chunks=False)
     documents.get_document_page_image.assert_awaited_with("abc", 1)
     assert result[0] == 0 and "out" not in json.loads(result[1])
     assert "aGVsbG8=" not in result[1]
-    assert run(capsys, "doc", "page-image", "abc", "--page", "0")[0] == 2

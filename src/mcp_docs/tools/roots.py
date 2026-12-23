@@ -1,25 +1,19 @@
-"""Document root management operations.
+"""Document root management tool."""
 
-Tools:
-- add_document_root: Add a document root directory for scanning
-- list_document_roots: List all registered document roots
-- get_document_root: Get info about a specific document root
-- remove_document_root: Remove a document root
-- scan_document_root: Trigger a scan of a document root
-- scan_all_roots: Trigger a scan of all enabled document roots
-"""
+from typing import Literal
+
+from vector_core.errors import ErrorCode, error_response
 
 from mcp_docs.app import mcp
 from mcp_docs.ops import roots as ops
 from mcp_docs.ops._common import Deps
-from mcp_docs.ops.roots import _enqueue_pending as _enqueue_pending  # noqa: PLC0414
 from mcp_docs.singletons import (
     get_document_indexer,
     get_document_processor,
     get_document_scanner,
     get_document_store,
+    get_integrity_manager,
 )
-from mcp_docs.tools import documents
 
 
 def _deps() -> Deps:
@@ -29,111 +23,52 @@ def _deps() -> Deps:
         get_document_processor=get_document_processor,
         get_document_scanner=get_document_scanner,
         get_document_store=get_document_store,
+        get_integrity_manager=get_integrity_manager,
     )
 
 
 @mcp.tool()
-async def add_document_root(
-    path: str,
+async def manage_roots(
+    action: Literal["list", "add", "remove", "scan"] = "list",
+    path: str | None = None,
     name: str | None = None,
     recursive: bool = True,
     auto_scan: bool = True,
-) -> dict:
-    """
-    Add a document root directory for scanning.
-
-    Document roots are directories that will be monitored for new documents.
-    All supported files in the directory will be registered and indexed.
-
-    Args:
-        path: Absolute path to the directory
-        name: Optional friendly name for the root
-        recursive: Whether to scan subdirectories (default True)
-        auto_scan: Whether to scan immediately after adding (default True)
-
-    Returns:
-        Created root info or error dict
-    """
-    return await ops.add_document_root(
-        path, name=name, recursive=recursive, auto_scan=auto_scan, deps=_deps()
-    )
-
-
-@mcp.tool()
-async def list_document_roots() -> list[dict]:
-    """
-    List all registered document roots.
-
-    Returns:
-        List of document root info dicts
-    """
-    return await ops.list_document_roots(deps=_deps())
-
-
-@mcp.tool()
-async def get_document_root(path: str) -> dict:
-    """
-    Get info about a specific document root.
-
-    Args:
-        path: Path to the document root
-
-    Returns:
-        Root info dict or error
-    """
-    return await ops.get_document_root(path, deps=_deps())
-
-
-@mcp.tool()
-async def remove_document_root(
-    path: str,
     delete_documents: bool = False,
-) -> dict:
+) -> list[dict] | dict:
     """
-    Remove a document root.
+    List, add, remove or scan document roots (directories of indexed files).
 
-    By default, keeps registered documents but they won't be monitored.
+    A scan registers new files, re-queues modified ones, follows moves and
+    renames by content hash, and marks missing files deleted.
 
     Args:
-        path: Path to the document root
-        delete_documents: If True, also delete all documents from this root
+        action: "list" all roots (default), "add", "remove" or "scan"
+        path: Root directory; required for add and remove. Omit it with scan
+            to scan every enabled root.
+        name: Optional friendly name (add)
+        recursive: Include subdirectories (add)
+        auto_scan: Scan immediately after adding (add)
+        delete_documents: Also unregister the root's documents (remove). Files
+            on disk are never deleted.
 
     Returns:
-        Success status or error
+        Root list, root info, removal counts or scan statistics, or error dict
     """
-    return await ops.remove_document_root(
-        path,
-        delete_documents=delete_documents,
-        deps=Deps(
-            get_document_store=get_document_store,
-            get_document_indexer=documents.get_document_indexer,
-            get_integrity_manager=documents.get_integrity_manager,
-        ),
-    )
-
-
-@mcp.tool()
-async def scan_document_root(path: str) -> dict:
-    """
-    Trigger a scan of a document root.
-
-    Finds new files, detects modified files, and marks deleted files.
-
-    Args:
-        path: Path to the document root to scan
-
-    Returns:
-        Scan result with statistics
-    """
-    return await ops.scan_document_root(path, deps=_deps())
-
-
-@mcp.tool()
-async def scan_all_roots() -> list[dict]:
-    """
-    Trigger a scan of all enabled document roots.
-
-    Returns:
-        List of scan results for each root
-    """
-    return await ops.scan_all_roots(deps=_deps())
+    if action == "list":
+        return await ops.list_document_roots(deps=_deps())
+    if action == "scan":
+        if path is None:
+            return await ops.scan_all_roots(deps=_deps())
+        if not path.strip():
+            return error_response(ErrorCode.INVALID_INPUT, "path cannot be empty")
+        return await ops.scan_document_root(path, deps=_deps())
+    if action not in {"add", "remove"}:
+        return error_response(ErrorCode.INVALID_INPUT, f"Unknown action: {action}")
+    if not path or not path.strip():
+        return error_response(ErrorCode.INVALID_INPUT, f"path is required to {action} a root")
+    if action == "add":
+        return await ops.add_document_root(
+            path, name=name, recursive=recursive, auto_scan=auto_scan, deps=_deps()
+        )
+    return await ops.remove_document_root(path, delete_documents=delete_documents, deps=_deps())

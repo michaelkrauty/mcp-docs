@@ -507,65 +507,6 @@ async def test_source_and_index_mutations_share_generation_lock(
     assert observed == [None] if tool == "delete_document" else observed[0].tags == ["updated"]
 
 
-@pytest.mark.parametrize("tool", ["move_file", "rename_directory", "move_directory"])
-async def test_filesystem_and_registry_move_under_generation_lock(
-    tool, document_store, tmp_path, monkeypatch
-):
-    from mcp_docs.tools import filesystem
-
-    source_dir = tmp_path / "source"
-    source_dir.mkdir()
-    source = source_dir / "document.txt"
-    source.write_text("Document content")
-    document_store.add_root(str(tmp_path))
-    doc = document_store.register(source)
-    storage, embedder, vocab = components()
-    storage.scroll_points.return_value = [{"path": str(source)}]
-    indexer = DocumentIndexer(document_store, storage, embedder, vocab, "documents")
-    held = False
-
-    @asynccontextmanager
-    async def lock(storage, logical_name):
-        nonlocal held
-        held = True
-        try:
-            yield
-        finally:
-            held = False
-
-    monkeypatch.setattr("mcp_docs.embedding.embedding_collection_lock", lock)
-    monkeypatch.setattr(
-        "mcp_docs.embedding.ensure_embedding_collection",
-        AsyncMock(return_value=SimpleNamespace(physical_name="documents_generation_new")),
-    )
-    monkeypatch.setattr(filesystem, "get_document_store", lambda: document_store)
-    monkeypatch.setattr(filesystem, "get_document_indexer", AsyncMock(return_value=indexer))
-    monkeypatch.setattr(filesystem, "get_document_processor", AsyncMock(return_value=AsyncMock()))
-    move = filesystem.shutil.move
-
-    def checked_move(*args):
-        assert held
-        return move(*args)
-
-    monkeypatch.setattr(filesystem.shutil, "move", checked_move)
-
-    async def checked_update(*args, **kwargs):
-        assert held
-        assert document_store.read(doc.id).path != str(source)
-        assert not source.exists()
-
-    storage.update_payload.side_effect = checked_update
-    if tool == "move_file":
-        result = await filesystem.move_file(str(source), str(tmp_path / "document.txt"))
-    elif tool == "rename_directory":
-        result = await filesystem.rename_directory(str(source_dir), "renamed")
-    else:
-        result = await filesystem.move_directory(str(source_dir), str(tmp_path / "moved"))
-    assert result["success"] is True
-    storage.update_payload.assert_awaited_once()
-    assert not held
-
-
 async def test_duplicate_relocation_preflights_before_registry_change(
     document_store, sample_text, tmp_path, monkeypatch
 ):
@@ -628,9 +569,9 @@ async def test_scan_locks_registry_changes_but_enqueues_after_unlock(
     monkeypatch.setattr(roots, "get_document_scanner", AsyncMock(return_value=scanner))
     monkeypatch.setattr(roots, "get_document_processor", AsyncMock(return_value=processor))
     if all_roots:
-        await roots.scan_all_roots()
+        await roots.manage_roots("scan")
     else:
-        await roots.scan_document_root(root.path)
+        await roots.manage_roots("scan", root.path)
     processor.enqueue.assert_awaited_once()
 
 
@@ -663,7 +604,7 @@ async def test_deleted_duplicate_is_enqueued_as_new_registration(
 
 
 async def test_deferred_enqueue_continues_after_failure(tmp_path):
-    from mcp_docs.tools.roots import _enqueue_pending
+    from mcp_docs.ops.roots import _enqueue_pending
 
     processor = AsyncMock()
     processor.enqueue.side_effect = [RuntimeError("queue failure"), None]
@@ -675,7 +616,7 @@ async def test_deferred_enqueue_continues_after_failure(tmp_path):
 
 
 async def test_deferred_queue_rejection_is_visible(tmp_path):
-    from mcp_docs.tools.roots import _enqueue_pending
+    from mcp_docs.ops.roots import _enqueue_pending
 
     processor = AsyncMock()
     processor.enqueue.side_effect = [False, True]
@@ -689,8 +630,8 @@ async def test_deferred_queue_rejection_is_visible(tmp_path):
 
 
 async def test_deferred_enqueue_errors_respect_scanner_cap(tmp_path, caplog):
+    from mcp_docs.ops.roots import _enqueue_pending
     from mcp_docs.scanning.scanner import MAX_ERRORS
-    from mcp_docs.tools.roots import _enqueue_pending
 
     processor = AsyncMock()
     processor.enqueue.return_value = False

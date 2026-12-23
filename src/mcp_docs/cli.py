@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import math
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -13,12 +12,13 @@ if TYPE_CHECKING:
     from mcp_docs.cli_format import Printer
     from mcp_docs.ops._common import Deps
 
-COMMANDS = frozenset(
-    "search grep similar chunks doc root fs index status queue gloss hash mcp skill".split()
+COMMANDS = frozenset("search grep ls show add tag rm root index status mcp skill".split())
+_VALUE_OPTIONS = frozenset(
+    "--collection -n --limit -t --type --tag --modality --image --similar".split()
 )
-_VALUE_OPTIONS = frozenset("--collection -n --limit -t --type --tag --modality --image".split())
 _SHORT_USAGE = """\
 usage: docs [search] [QUERY] [-n N] [-t TYPE] [--tag TAG] [--image PATH] [--json]
+       docs --similar DOC_ID [-n N]
        docs COMMAND [options]
 Run 'docs --help' for details.
 """
@@ -36,15 +36,15 @@ def route_argv(argv: Sequence[str]) -> list[str]:
     args = list(argv)
     command = "search"
     skip = False
-    has_image = False
+    implicit = False
     for i, arg in enumerate(args):
         if skip:
             skip = False
         elif arg == "--":
             break
         elif arg.startswith("-") and arg != "-":
-            if arg == "--image" or arg.startswith("--image="):
-                has_image = True
+            if arg.split("=", 1)[0] in ("--image", "--similar"):
+                implicit = True
             skip = _takes_value(arg)
         else:
             if arg in COMMANDS:
@@ -53,8 +53,8 @@ def route_argv(argv: Sequence[str]) -> list[str]:
                 command = args.pop(i)
             break
     else:
-        # An image query needs no terms: `docs --image photo.png`.
-        return ["search", *args] if has_image else args
+        # These searches need no terms: `docs --image photo.png`, `docs --similar ID`.
+        return ["search", *args] if implicit else args
 
     options = [command]
     terms: list[str] = []
@@ -79,13 +79,6 @@ def _positive(value: str) -> int:
     if number < 1:
         raise argparse.ArgumentTypeError("expected a positive integer")
     return number
-
-
-def _timeout(value: str) -> float:
-    seconds = float(value)
-    if not math.isfinite(seconds) or seconds <= 0:
-        raise argparse.ArgumentTypeError("expected a positive, finite timeout")
-    return seconds
 
 
 def _nonblank(value: str) -> str:
@@ -130,10 +123,6 @@ def build_parser() -> argparse.ArgumentParser:
         _globals(sub, 1 if group is commands else 2)
         return sub
 
-    def group(name: str, description: str, required: bool = False) -> Any:
-        sub = command(name, description)
-        return sub.add_subparsers(dest="action", metavar="ACTION", required=required)
-
     def limit(sub: argparse.ArgumentParser, default: int) -> None:
         sub.add_argument(
             "-n", "--limit", type=_positive, default=default, help=f"default {default}"
@@ -173,44 +162,47 @@ def build_parser() -> argparse.ArgumentParser:
                 help="text (default), visual (page images) or all",
             )
             sub.add_argument("--image", metavar="PATH", help="search by a query image")
+            sub.add_argument(
+                "--similar",
+                type=_nonblank,
+                metavar="DOC_ID",
+                help="find documents similar to this one, instead of a query",
+            )
         else:
             scope = sub.add_mutually_exclusive_group()
             scope.add_argument("--name-only", action="store_true")
             scope.add_argument("--content-only", action="store_true")
-    sub = command("similar", "Find similar documents")
-    doc_id(sub)
-    limit(sub, 5)
-    doc_id(command("chunks", "Show indexed passages"))
 
-    docs = group("doc", "Manage registered documents (default: ls)")
-    sub = command("ls", "List documents", docs)
+    sub = command("ls", "List registered documents")
     limit(sub, 50)
     filters(sub)
     tags(sub)
-    sub.add_argument("--status")
-    sub.add_argument("--extraction-status")
-    sub.add_argument("--root", dest="document_root")
-    sub = command("add", "Register, extract and index a file", docs)
+    sub.add_argument("--status", help="active, modified, relocated or deleted")
+    sub.add_argument("--extraction-status", help="e.g. queued, failed or indexed")
+    sub.add_argument("--root", dest="document_root", metavar="PATH")
+    sub = command("show", "Show a document, its indexed passages or a page image")
+    target = sub.add_mutually_exclusive_group(required=True)
+    target.add_argument("document_id", nargs="?", metavar="DOC_ID")
+    target.add_argument("--hash", dest="content_hash", metavar="SHA256")
+    view = sub.add_mutually_exclusive_group()
+    view.add_argument("--chunks", action="store_true", help="include indexed passages")
+    view.add_argument(
+        "--page", type=_positive, metavar="N", help="PDF page image (1 for a standalone image)"
+    )
+    sub.add_argument("--out", type=_nonblank, metavar="PATH", help="write the --page image here")
+    sub = command("add", "Register, extract and index a file")
     sub.add_argument("path")
     tags(sub)
     wait(sub)
-    target = command("show", "Show document metadata", docs).add_mutually_exclusive_group(
-        required=True
-    )
-    target.add_argument("document_id", nargs="?", metavar="DOC_ID")
-    target.add_argument("--hash", dest="content_hash", metavar="HASH")
-    sub = command("tag", "Replace document tags", docs)
+    sub = command("tag", "Replace document tags")
     doc_id(sub)
     sub.add_argument("tags", nargs="*", metavar="TAG", type=_nonblank)
-    doc_id(command("rm", "Unregister a document without deleting its file", docs))
-    sub = command("page-image", "Get one page image of a PDF or a standalone image", docs)
-    doc_id(sub)
-    sub.add_argument("--page", type=_positive, default=1, metavar="N", help="default 1")
-    sub.add_argument("--out", type=_nonblank, metavar="PATH", help="write the image to this file")
+    doc_id(command("rm", "Unregister a document without deleting its file"))
 
-    roots = group("root", "Manage document directories (default: ls)")
+    roots = command("root", "Manage document directories (default: ls)").add_subparsers(
+        dest="action", metavar="ACTION"
+    )
     command("ls", "List roots", roots)
-    command("show", "Show a root", roots).add_argument("path")
     sub = command("add", "Register a directory and scan it", roots)
     sub.add_argument("path")
     sub.add_argument("--name")
@@ -226,20 +218,6 @@ def build_parser() -> argparse.ArgumentParser:
     target.add_argument("--all", action="store_true")
     wait(sub)
 
-    fs = group("fs", "Manage files and directories within registered roots", required=True)
-    sub = command("mv", "Move a file or directory", fs)
-    sub.add_argument("source")
-    sub.add_argument("destination")
-    sub = command("mkdir", "Create a directory", fs)
-    sub.add_argument("path")
-    sub.add_argument("-p", "--parents", action="store_true")
-    sub = command("rename", "Rename a directory", fs)
-    sub.add_argument("path")
-    sub.add_argument("new_name")
-    sub = command("rmdir", "Remove an empty directory", fs)
-    sub.add_argument("path")
-    sub.add_argument("-r", "--recursive", action="store_true")
-
     sub = command("index", "Index one or all extracted documents")
     target = sub.add_mutually_exclusive_group(required=True)
     target.add_argument("document_id", nargs="?", metavar="DOC_ID")
@@ -249,44 +227,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub.add_argument("--visuals", action="store_true", help="embed page images and images")
     command("status", "Inspect embedding configuration and registry counts")
-    queue = group("queue", "Inspect queued work (default: ls)")
-    command("ls", "List queued and processing documents", queue)
-    doc_id(command("status", "Show persisted processing status", queue))
-    sub = command("wait", "Wait for another process to finish a document", queue)
-    doc_id(sub)
-    sub.add_argument("--timeout", type=_timeout, default=300.0, metavar="SECONDS")
-    doc_id(command("cancel", "Cancel a queued document", queue))
-
-    gloss = group("gloss", "Manage glossary terms (default: ls)")
-    sub = command("ls", "List glossary terms", gloss)
-    sub.add_argument("--domain")
-    limit(sub, 50)
-    command("lookup", "Look up a term or alias", gloss).add_argument("term", type=_nonblank)
-    sub = command("search", "Search definitions by meaning", gloss)
-    sub.add_argument("query", nargs="+")
-    sub.add_argument("--domain")
-    limit(sub, 10)
-    sub = command("add", "Define a term", gloss)
-    for field in ("term", "expansion", "definition"):
-        sub.add_argument(field, type=_nonblank)
-    sub.add_argument("--domain", type=_nonblank)
-    sub.add_argument("--alias", action="append", dest="aliases", type=_nonblank)
-    sub = command("update", "Edit a glossary entry", gloss)
-    sub.add_argument("term_or_id", type=_nonblank)
-    for field in ("term", "expansion", "definition"):
-        sub.add_argument(f"--{field}", type=_nonblank)
-    domain = sub.add_mutually_exclusive_group()
-    domain.add_argument("--domain", type=_nonblank)
-    domain.add_argument("--clear-domain", action="store_const", dest="domain", const=None)
-    aliases = sub.add_mutually_exclusive_group()
-    aliases.add_argument("--alias", action="append", dest="aliases", type=_nonblank)
-    aliases.add_argument("--clear-aliases", action="store_const", dest="aliases", const=[])
-    command("rm", "Remove an entry", gloss).add_argument("term_or_id")
-    hashes = group("hash", "Resolve and verify SHA-256 references", required=True)
-    command("lookup", "Resolve a hash", hashes).add_argument("content_hash", metavar="HASH")
-    sub = command("verify", "Check one or more hashes", hashes)
-    sub.add_argument("hashes", nargs="+", metavar="HASH")
-    sub.add_argument("--no-file", action="store_true", help="check only the registry")
     command("mcp", "Start the MCP server on stdio")
     command("skill", "Print the bundled usage guide").add_argument("--path", action="store_true")
     return parser
@@ -294,19 +234,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 async def _dispatch(args: argparse.Namespace, deps: Deps) -> Any:
     """Translate parsed arguments to transport-neutral operations."""
-    from mcp_docs.ops import (
-        documents,
-        filesystem,
-        glossary,
-        hashes,
-        indexing,
-        processing,
-        roots,
-        search,
-    )
+    from mcp_docs.ops import documents, indexing, roots, search
+    from mcp_docs.ops._common import is_error
 
     opts = vars(args)
-    action = opts.get("action") or "ls"
     match args.command:
         case "search":
             return await search.search_documents(
@@ -317,6 +248,7 @@ async def _dispatch(args: argparse.Namespace, deps: Deps) -> Any:
                 include_chunks=not opts.get("no_chunks"),
                 modality=args.modality,
                 image_path=opts.get("image"),
+                similar_to=opts.get("similar"),
             )
         case "grep":
             return await search.keyword_search(
@@ -326,38 +258,34 @@ async def _dispatch(args: argparse.Namespace, deps: Deps) -> Any:
                 search_filename=not opts.get("content_only"),
                 search_content=not opts.get("name_only"),
             )
-        case "similar":
-            return await search.find_similar_documents(args.document_id, limit=args.limit)
-        case "chunks":
-            return await search.get_document_chunks(args.document_id)
-        case "doc":
-            if action == "ls":
-                return await documents.list_documents(
-                    tags=opts.get("tags"),
-                    status=opts.get("status"),
-                    extraction_status=opts.get("extraction_status"),
-                    doc_type=opts.get("doc_type"),
-                    document_root=opts.get("document_root"),
-                    limit=opts.get("limit", 50),
-                )
-            if action == "add":
-                return await documents.register_document(
-                    args.path, tags=opts.get("tags"), deps=deps
-                )
-            if action == "show":
-                if "content_hash" in opts:
-                    return await documents.get_document_by_hash(args.content_hash)
-                return await documents.get_document(args.document_id)
-            if action == "tag":
-                return await documents.update_document_tags(args.document_id, opts.get("tags", []))
-            if action == "page-image":
-                return await _page_image(args, documents)
+        case "ls":
+            return await documents.list_documents(
+                tags=opts.get("tags"),
+                status=opts.get("status"),
+                extraction_status=opts.get("extraction_status"),
+                doc_type=opts.get("doc_type"),
+                document_root=opts.get("document_root"),
+                limit=args.limit,
+            )
+        case "show":
+            result = await documents.get_document(
+                opts.get("document_id"),
+                content_hash=opts.get("content_hash"),
+                include_chunks=opts.get("chunks", False),
+            )
+            if "page" in opts and not is_error(result):
+                return await _page_image(result["id"], args.page, opts.get("out"))
+            return result
+        case "add":
+            return await documents.register_document(args.path, tags=opts.get("tags"), deps=deps)
+        case "tag":
+            return await documents.update_document_tags(args.document_id, opts.get("tags", []))
+        case "rm":
             return await documents.delete_document(args.document_id)
         case "root":
+            action = opts.get("action") or "ls"
             if action == "ls":
                 return await roots.list_document_roots()
-            if action == "show":
-                return await roots.get_document_root(args.path)
             if action == "add":
                 return await roots.add_document_root(
                     args.path,
@@ -373,105 +301,29 @@ async def _dispatch(args: argparse.Namespace, deps: Deps) -> Any:
             if opts.get("all"):
                 return await roots.scan_all_roots(deps=deps)
             return await roots.scan_document_root(args.path, deps=deps)
-        case "fs":
-            if action == "mv":
-                move = (
-                    filesystem.move_directory
-                    if Path(args.source).is_dir()
-                    else filesystem.move_file
-                )
-                return await move(args.source, args.destination, deps=deps)
-            if action == "mkdir":
-                return await filesystem.create_directory(
-                    args.path, parents=opts.get("parents", False)
-                )
-            if action == "rename":
-                return await filesystem.rename_directory(args.path, args.new_name, deps=deps)
-            return await filesystem.delete_directory(
-                args.path, recursive=opts.get("recursive", False)
-            )
         case "index":
-            if opts.get("visuals"):
-                return await indexing.index_document_visuals(
-                    None if opts.get("all") else args.document_id, force=opts.get("force", False)
-                )
-            if opts.get("all"):
-                return await indexing.index_all_documents(force=opts.get("force", False))
-            return await indexing.index_document(args.document_id)
-        case "status":
-            from mcp_docs.ops._common import is_error
-
-            embedding = await indexing.get_embedding_status()
-            if is_error(embedding):
-                return embedding
-            store = deps.store()
-            return {
-                "embedding": embedding,
-                "documents": store.count(),
-                "queue": store.queue_counts(),
-                "visuals": store.count_visuals(),
-            }
-        case "queue":
-            if action == "ls":
-                from mcp_docs.cli_processing import queued_documents
-
-                return queued_documents(deps.store())
-            if action == "status":
-                return await processing.get_processing_status(args.document_id, deps=deps)
-            if action == "wait":
-                result = await processing.wait_for_document(
-                    args.document_id, args.timeout, deps=deps
-                )
-                if isinstance(result, dict) and result.get("status") == "failed":
-                    raise RuntimeError(result.get("error") or "Document processing failed")
-                return result
-            return await processing.cancel_processing(args.document_id, deps=deps)
-        case "gloss":
-            if action == "ls":
-                return await glossary.list_glossary(
-                    domain=opts.get("domain"), limit=opts.get("limit", 50)
-                )
-            if action == "lookup":
-                return await glossary.lookup_term(args.term)
-            if action == "search":
-                return await glossary.search_glossary(
-                    " ".join(args.query), domain=opts.get("domain"), limit=args.limit
-                )
-            fields = {
-                key: opts[key]
-                for key in ("term", "expansion", "definition", "domain", "aliases")
-                if key in opts
-            }
-            if action == "add":
-                return await glossary.add_glossary_entry(**fields)
-            if action == "update":
-                return await glossary.update_glossary_entry(args.term_or_id, **fields)
-            return await glossary.delete_glossary_entry(args.term_or_id)
-        case "hash":
-            if action == "lookup":
-                return await hashes.lookup_hash(args.content_hash)
-            if len(args.hashes) == 1:
-                return await hashes.verify_document_reference(
-                    args.hashes[0], check_file=not opts.get("no_file")
-                )
-            return await hashes.batch_verify_references(
-                args.hashes, check_files=not opts.get("no_file")
+            return await indexing.index_documents(
+                opts.get("document_id"),
+                force=opts.get("force", False),
+                visuals=opts.get("visuals", False),
             )
+        case "status":
+            return await indexing.get_status(deps=deps)
     raise ValueError(f"Unknown command: {args.command}")
 
 
-async def _page_image(args: argparse.Namespace, documents: Any) -> Any:
+async def _page_image(document_id: str, page: int, out: str | None) -> Any:
     """Fetch a page image; write its bytes to --out and never print them."""
     import base64
 
     from mcp_docs.ops._common import is_error
+    from mcp_docs.ops.documents import get_document_page_image
 
-    result = await documents.get_document_page_image(args.document_id, args.page)
+    result = await get_document_page_image(document_id, page)
     if is_error(result):
         return result
     result = dict(result)
     data = base64.b64decode(result.pop("data_base64"), validate=True)
-    out = getattr(args, "out", None)
     if out:
         path = Path(out).expanduser()
         path.write_bytes(data)
@@ -519,7 +371,7 @@ async def _execute(args: argparse.Namespace, out: Printer) -> Any:
         result = await _dispatch(args, Deps(get_document_processor=get_processor))
         if processor is not None and processor.pending and not getattr(args, "no_wait", False):
             await processor.drain()
-            if args.command == "doc" and "id" in result:
+            if args.command == "add" and "id" in result:
                 from mcp_docs.ops.documents import get_document
 
                 result = await get_document(result["id"])
@@ -606,18 +458,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command is None:
             sys.stderr.write(_SHORT_USAGE)
             return 2
-        if (
-            getattr(args, "force", False)
-            and not getattr(args, "all", False)
-            and not getattr(args, "visuals", False)
-        ):
-            parser.error("--force requires --all or --visuals")
+        if hasattr(args, "out") and not hasattr(args, "page"):
+            parser.error("--out requires --page")
         if (
             args.command == "search"
             and not " ".join(getattr(args, "query", [])).strip()
             and not getattr(args, "image", None)
+            and not hasattr(args, "similar")
         ):
-            parser.error("a QUERY or --image PATH is required")
+            parser.error("a QUERY, --image PATH or --similar DOC_ID is required")
         if args.command == "skill":
             from mcp_docs.cli_format import clean_text
 

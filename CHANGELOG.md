@@ -1,5 +1,33 @@
 # Changelog
 
+## [2.0.0] - 2026-12-22
+
+The MCP server now exposes 11 tools instead of 39, and document commands moved to the top level of the `docs` CLI. Stored data and configuration are unchanged.
+
+### Changed
+
+- **Breaking:** MCP tools were merged:
+  - `find_similar_documents` is now `search_documents(similar_to=...)`, with a default limit of 10 instead of 5.
+  - `get_document_by_hash`, `lookup_hash` and `get_document_chunks` are now `get_document(content_hash=...)` and `get_document(include_chunks=True)`.
+  - `list_document_roots`, `add_document_root`, `remove_document_root`, `scan_document_root` and `scan_all_roots` are now `manage_roots(action=...)`. A scan without a path covers all roots.
+  - `index_document`, `index_all_documents` and `index_document_visuals` are now `index_documents`.
+  - `get_embedding_status` is now `get_status`, which nests the same report under `embedding` and adds document, queue and visual counts.
+- **Breaking:** `docs doc ls|show|add|tag|rm` are now `docs ls|show|add|tag|rm`. `docs similar ID` is `docs --similar ID`, `docs chunks ID` is `docs show ID --chunks`, and `docs doc page-image ID` is `docs show ID --page N`. Old command names now start a search, and a search beginning with a new command name needs `docs -- QUERY`.
+- `keyword_search` returns up to 10 results by default instead of 100. `docs grep` still defaults to 100.
+- The bundled skill is a short list of common commands; `docs COMMAND --help` has the rest.
+
+### Removed
+
+- **Breaking:** glossary tools and `docs gloss`. mcp-notes manages the shared glossary.
+- **Breaking:** filesystem tools and `docs fs`. Use shell commands followed by `docs root scan`.
+- **Breaking:** processing tools and `docs queue`. `docs add` and root scans wait for their documents, and `docs status` counts queued ones.
+- **Breaking:** `verify_document_reference`, `batch_verify_references` and `docs hash`. Use `docs show --hash` to find a document by content; mcp-notes verifies fact sources.
+- **Breaking:** `get_document_root` and `docs root show`. Listing roots returns the same fields.
+
+### Fixed
+
+- Root scans update the filename of a renamed document in the registry and the index, not only its path.
+
 ## [1.9.1] - 2026-12-22
 
 ### Fixed
