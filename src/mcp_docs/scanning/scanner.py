@@ -239,6 +239,15 @@ class DocumentScanner:
 
                 # Skip unsupported files
                 if not self.is_supported(file_path):
+                    # Preserve registered images when the active profile cannot
+                    # index images, without discovering or processing new ones.
+                    if (
+                        file_path.suffix.lower() in IMAGE_EXTENSIONS
+                        and self._is_safe_path(file_path, root_path)
+                    ):
+                        path_str = str(file_path.resolve())
+                        if path_str in existing_docs:
+                            seen_paths.add(path_str)
                     result.files_skipped += 1
                     continue
 

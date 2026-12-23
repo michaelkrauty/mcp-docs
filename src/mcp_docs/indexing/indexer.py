@@ -252,6 +252,8 @@ class DocumentIndexer(EmbeddingCollection):
         document_id: UUID,
         content: str,
         expected_content_hash: str | None = None,
+        *,
+        mark_indexed: bool = True,
     ) -> int:
         """
         Index a single document.
@@ -266,6 +268,7 @@ class DocumentIndexer(EmbeddingCollection):
             expected_content_hash: Registered hash of the source ``content`` was
                 extracted from. When given, the registration and the file on
                 disk must still match it, checked under the write lock.
+            mark_indexed: Leave false when publishing required visuals next.
 
         Returns:
             Number of points indexed
@@ -315,17 +318,38 @@ class DocumentIndexer(EmbeddingCollection):
                 await self._revert_vocabulary_update(document_id, added)
             raise
 
-        # Update status to indexed
-        self.document_store.update(
-            document_id,
-            extraction_status=ExtractionStatus.INDEXED,
-        )
+        if mark_indexed:
+            self.document_store.update(document_id, extraction_status=ExtractionStatus.INDEXED)
         logger.info(f"Indexed document {document_id}: {len(points)} points")
 
         return len(points)
 
+    async def index_all(self, force: bool = False, *, include_visuals: bool = False) -> dict:
+        """Index text, then publish required visuals outside the text write lock."""
+        pending: list[tuple[Document, str]] = []
+        result = await self._index_all_text(force, pending)
+        # Backfill only already-indexed documents. Required jobs are still
+        # EXTRACTED, so --force cannot render them twice.
+        if include_visuals and await self.supports_images():
+            result["visuals"] = await self.index_all_visuals(force=force)
+        if pending:
+            visuals = result.setdefault("visuals", {"documents": 0, "pages": 0, "errors": None})
+            for document, attempt in pending:
+                try:
+                    written = await self.index_document_visuals(document, force=True)
+                    self.document_store.complete_visual_indexing(document, attempt)
+                except Exception as e:
+                    self.document_store.finish_indexing_attempt(document.id, attempt, str(e))
+                    visuals["errors"] = visuals["errors"] or []
+                    visuals["errors"].append(f"{document.filename}: {e}")
+                else:
+                    result["indexed"] += 1
+                    visuals["documents"] += 1
+                    visuals["pages"] += written
+        return result
+
     @embedding_operation(write=True)
-    async def index_all(self, force: bool = False) -> dict:
+    async def _index_all_text(self, force: bool, pending: list[tuple[Document, str]]) -> dict:
         """
         Index all extracted documents using two-pass GlobalVocabulary pattern.
 
@@ -470,10 +494,11 @@ class DocumentIndexer(EmbeddingCollection):
                 await self._replace_document_points(doc.id, points)
 
                 total_points += len(points)
-                indexed_count += 1
                 logger.debug(f"Indexed {doc.filename}: {len(points)} points")
 
-                # Update status to indexed
+                if doc.requires_visuals():
+                    pending.append((doc, self.document_store.start_visual_indexing(doc)))
+                    continue
                 if doc.id in text_metadata:
                     self.document_store.update(
                         doc.id,
@@ -490,6 +515,7 @@ class DocumentIndexer(EmbeddingCollection):
                     )
                 else:
                     self.document_store.update(doc.id, extraction_status=ExtractionStatus.INDEXED)
+                indexed_count += 1
 
             except Exception as e:
                 logger.error(f"Failed to index document {doc.id}: {e}")
@@ -1142,6 +1168,8 @@ class DocumentIndexer(EmbeddingCollection):
         else:
             await self._verify_registered_source(document)
             pages = await asyncio.to_thread(visual_pages, document, extraction_method)
+        if not pages and document.requires_visuals(extraction_method):
+            raise ExtractionError(f"No visual pages selected for {document.filename}")
         if not force and await self._visuals_current(document, pages):
             return 0
         rendered = await asyncio.to_thread(render_visuals, document, pages) if pages else []

@@ -9,7 +9,7 @@ import pytest
 from mcp_docs import singletons
 from mcp_docs.cli_format import Printer
 from mcp_docs.cli_processing import CliProcessor
-from mcp_docs.models import ExtractionStatus
+from mcp_docs.models import ExtractedContent, ExtractionStatus
 from mcp_docs.processing import DocumentProcessor, ProcessingStatus
 from mcp_docs.storage.database import DocumentStore
 
@@ -92,6 +92,72 @@ async def test_cli_wait_includes_automatic_indexing(registry, fail):
         else:
             assert result.status == ProcessingStatus.COMPLETED
             assert store.read(doc_id).extraction_status == ExtractionStatus.INDEXED
+    finally:
+        release.set()
+        await server.stop()
+
+
+@pytest.mark.parametrize(("suffix", "method"), [("png", "image"), ("pdf", "visual_only")])
+@pytest.mark.parametrize("outcome", ["success", "error", "interrupted"])
+async def test_required_visual_indexing_stays_pending(registry, suffix, method, outcome):
+    store, cli, _, path = registry
+    path = path.with_suffix(f".{suffix}")
+    path.write_bytes(b"visual document")
+    doc_id = store.register(path).id
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def index(document_id, text, *, mark_indexed=True):
+        if mark_indexed:
+            store.update(document_id, extraction_status=ExtractionStatus.INDEXED)
+        return 1
+
+    async def visuals(document, **kwargs):
+        started.set()
+        await release.wait()
+        if outcome == "error":
+            raise RuntimeError("render unavailable")
+        return 1
+
+    indexer = MagicMock()
+    indexer.collection_operation.return_value = nullcontext()
+    indexer.index_document = index
+    indexer.index_document_visuals = visuals
+    indexer.supports_images = AsyncMock(return_value=True)
+    extractor = MagicMock()
+    extractor.extract.return_value = ExtractedContent(
+        text="", title=None, page_count=1, word_count=0, extraction_method=method
+    )
+    server = DocumentProcessor(store, max_workers=1, indexer=indexer, extractor=extractor)
+    await server.start(recover=False)
+    try:
+        await server.enqueue(doc_id, path)
+        await asyncio.wait_for(started.wait(), timeout=2)
+        snapshot = singletons.get_document_store().processing_snapshot(doc_id)
+        assert snapshot.extraction_status == ExtractionStatus.EXTRACTED
+        assert snapshot.indexing
+        assert cli.get_status(doc_id)["status"] == "processing"
+        assert await cli.wait_for(doc_id, timeout=0.01) is None
+        assert await server.wait_for(doc_id, timeout=0.01) is None
+
+        if outcome == "interrupted":
+            await server.stop(timeout=0.01)
+            assert singletons.get_document_store().read(doc_id).extraction_status == (
+                ExtractionStatus.EXTRACTED
+            )
+        else:
+            waiter = asyncio.create_task(cli.wait_for(doc_id, timeout=2))
+            release.set()
+            result = await waiter
+            assert result is not None
+            expected = (
+                ProcessingStatus.COMPLETED if outcome == "success" else ProcessingStatus.FAILED
+            )
+            assert result.status == expected
+            status = (
+                ExtractionStatus.INDEXED if outcome == "success" else ExtractionStatus.EXTRACTED
+            )
+            assert singletons.get_document_store().read(doc_id).extraction_status == status
     finally:
         release.set()
         await server.stop()

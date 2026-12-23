@@ -20,6 +20,7 @@ from mcp_docs.models import (
     DocumentSummary,
     DocumentType,
     ExtractionStatus,
+    SourceChangedError,
 )
 from mcp_docs.settings import settings
 
@@ -497,6 +498,49 @@ class DocumentStore(ThreadSafeSQLiteStore):
                     (str(document_id), token),
                 )
         return token
+
+    def start_visual_indexing(self, document: Document) -> str:
+        """Keep manual and recovery jobs pending like an automatic indexing attempt."""
+        conn = self._get_conn()
+        token = str(uuid4())
+        with conn:
+            cursor = conn.execute(
+                "UPDATE documents SET extraction_status = 'extracted', indexed_at = ?, "
+                "word_count = ?, page_count = ? WHERE id = ? AND content_hash = ? "
+                "AND extraction_status IN ('extracted', 'indexed')",
+                (
+                    datetime.now(UTC).isoformat(),
+                    document.word_count,
+                    document.page_count,
+                    str(document.id),
+                    document.content_hash,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise SourceChangedError("Document changed before visual indexing")
+            conn.execute(
+                "INSERT OR REPLACE INTO automatic_indexing(document_id, token) VALUES (?, ?)",
+                (str(document.id), token),
+            )
+        return token
+
+    def complete_visual_indexing(self, document: Document, attempt: str) -> None:
+        """Publish completion only for the version and attempt that wrote the visuals."""
+        conn = self._get_conn()
+        with conn:
+            cursor = conn.execute(
+                "UPDATE documents SET extraction_status = 'indexed', indexed_at = ? "
+                "WHERE id = ? AND content_hash = ? AND extraction_status = 'extracted' "
+                "AND EXISTS (SELECT 1 FROM automatic_indexing WHERE document_id = documents.id "
+                "AND token = ?)",
+                (datetime.now(UTC).isoformat(), str(document.id), document.content_hash, attempt),
+            )
+            if cursor.rowcount != 1:
+                raise SourceChangedError("Document changed during visual indexing")
+            conn.execute(
+                "DELETE FROM automatic_indexing WHERE document_id = ? AND token = ?",
+                (str(document.id), attempt),
+            )
 
     def finish_indexing_attempt(self, document_id: UUID, attempt: str, error: str | None) -> None:
         """Only the current attempt can resolve its automatic indexing marker."""

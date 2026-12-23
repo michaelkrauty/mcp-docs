@@ -62,6 +62,7 @@ async def index_document(document_id: str, *, deps: Deps = DEFAULT_DEPS) -> dict
             "Wait for extraction to complete, or call wait_for_document first.",
         )
 
+    attempt = None
     try:
         indexer = await deps.indexer()
 
@@ -92,12 +93,15 @@ async def index_document(document_id: str, *, deps: Deps = DEFAULT_DEPS) -> dict
                 ErrorCode.VALIDATION_FAILED,
                 "Visual indexing requires an image-capable embedding profile",
             )
+        if required:
+            attempt = store.start_visual_indexing(document)
         points = await indexer.index_document(
-            uuid, extracted.text, expected_content_hash=document.content_hash
+            uuid,
+            extracted.text,
+            expected_content_hash=document.content_hash,
+            mark_indexed=not required,
         )
 
-        # The indexer publishes INDEXED under the collection lock. A later
-        # rescan may already have queued a newer version by the time we return.
         result = {
             "success": True,
             "document_id": document_id,
@@ -109,19 +113,24 @@ async def index_document(document_id: str, *, deps: Deps = DEFAULT_DEPS) -> dict
                 result["visuals_indexed"] = await indexer.index_document_visuals(
                     document, force=True, extraction_method=extracted.extraction_method
                 )
+                if attempt is not None:
+                    store.complete_visual_indexing(document, attempt)
             except SourceChangedError:
                 raise
             except Exception as e:
                 if required:
-                    store.revert_failed_visuals(uuid, document.content_hash)
                     raise
                 logger.warning(f"Visual indexing failed for {document_id}, text kept: {e}")
                 result["visual_error"] = str(e)
         return result
     except SourceChangedError as e:
+        if attempt is not None:
+            store.finish_indexing_attempt(uuid, attempt, str(e))
         logger.warning(f"Failed to index document {document_id}: {e}")
         return error_response(ErrorCode.CONFLICT, f"Indexing failed: {e}")
     except Exception as e:
+        if attempt is not None:
+            store.finish_indexing_attempt(uuid, attempt, str(e))
         logger.error(f"Failed to index document {document_id}: {e}")
         return error_response(ErrorCode.INTERNAL_ERROR, f"Indexing failed: {e}")
 
@@ -130,10 +139,7 @@ async def index_all_documents(force: bool = False, *, deps: Deps = DEFAULT_DEPS)
     """Index extracted and previously indexed documents from available source files."""
     try:
         indexer = await deps.indexer()
-        result = await indexer.index_all(force=force)
-        if await indexer.supports_images():
-            result["visuals"] = await indexer.index_all_visuals(force=force)
-        return result
+        return await indexer.index_all(force=force, include_visuals=True)
     except Exception as e:
         logger.error(f"Failed to index documents: {e}")
         return error_response(ErrorCode.INTERNAL_ERROR, f"Indexing failed: {e}")

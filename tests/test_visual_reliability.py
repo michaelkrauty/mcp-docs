@@ -136,7 +136,8 @@ async def test_required_visual_failures(indexer, tmp_path, monkeypatch, method, 
     indexer.index_document_visuals = fail
     if route == "queue":
         processor = DocumentProcessor(store, indexer=indexer)
-        assert await processor._index_visuals(doc.id, method)
+        extracted_doc = store.update(doc.id, extraction_status=ExtractionStatus.EXTRACTED)
+        assert await processor._index_visuals(extracted_doc, method)
     else:
         extracted = ExtractedContent(
             text="", title=None, word_count=0, page_count=2, extraction_method=method
@@ -173,3 +174,60 @@ async def test_refresh_visual_sparse_paginates(indexer, tmp_path):
     await indexer._refresh_visual_sparse(doc)
     assert [call.kwargs["offset"] for call in client.scroll.await_args_list] == [None, 2]
     assert [call.kwargs["points"][0].id for call in client.update_vectors.await_args_list] == [1, 2]
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+async def test_required_visual_retry_after_summary_publication(
+    indexer, tmp_path, monkeypatch, bulk
+):
+    doc = registered(indexer, tmp_path / "scan.pdf")
+    store = indexer.document_store
+    # Simulate an interruption after the summary was written. Its matching
+    # layout hash must not suppress a recovery attempt.
+    store.start_visual_indexing(doc)
+    await indexer.index_document(doc.id, "", mark_indexed=False)
+    assert store.processing_snapshot(doc.id).indexing
+    assert indexer._doc_hash(doc) in await indexer._get_indexed_hashes()
+    extracted = ExtractedContent(
+        text="", title=None, word_count=0, page_count=2, extraction_method="visual_only"
+    )
+    monkeypatch.setattr("mcp_docs.extraction.extractor.extract_content", lambda *_: extracted)
+    monkeypatch.setattr("mcp_docs.indexing.indexer.extract_content", lambda *_: extracted)
+
+    async def publish(document, **kwargs):
+        assert document.id == doc.id
+        assert indexer.active_collection_name() is None
+        snapshot = store.processing_snapshot(doc.id)
+        assert snapshot.indexing and snapshot.extraction_status == ExtractionStatus.EXTRACTED
+        return 2
+
+    indexer.index_document_visuals = AsyncMock(side_effect=publish)
+    deps = Deps(
+        get_document_store=lambda: store, get_document_indexer=AsyncMock(return_value=indexer)
+    )
+    if bulk:
+        result = await indexing.index_all_documents(deps=deps)
+        assert result["indexed"] == 1 and result["visuals"]["pages"] == 2
+    else:
+        result = await indexing.index_document(str(doc.id), deps=deps)
+        assert result["success"] and result["visuals_indexed"] == 2
+    indexer.index_document_visuals.assert_awaited_once()
+    snapshot = store.processing_snapshot(doc.id)
+    assert not snapshot.indexing and snapshot.extraction_status == ExtractionStatus.INDEXED
+
+
+@pytest.mark.parametrize("change", ["hash", "queued", "superseded"])
+def test_visual_completion_cannot_publish_a_stale_attempt(indexer, tmp_path, change):
+    doc = registered(indexer, tmp_path / "scan.pdf")
+    store = indexer.document_store
+    attempt = store.start_visual_indexing(doc)
+    if change == "hash":
+        store.update(doc.id, content_hash="changed")
+    elif change == "queued":
+        store.update(doc.id, extraction_status=ExtractionStatus.QUEUED)
+    else:
+        store.start_visual_indexing(doc)
+    before = store.processing_snapshot(doc.id)
+    with pytest.raises(SourceChangedError):
+        store.complete_visual_indexing(doc, attempt)
+    assert store.processing_snapshot(doc.id) == before
