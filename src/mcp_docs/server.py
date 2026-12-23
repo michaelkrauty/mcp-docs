@@ -56,6 +56,7 @@ EXPECTED_TOOLS = [
     "update_document_tags",
     "delete_document",
     "list_documents",
+    "get_document_page_image",
     # Filesystem
     "move_file",
     "create_directory",
@@ -76,6 +77,7 @@ EXPECTED_TOOLS = [
     # Indexing
     "index_document",
     "index_all_documents",
+    "index_document_visuals",
     "get_embedding_status",
     # Processing
     "get_processing_status",
@@ -101,6 +103,7 @@ from mcp_docs.tools.documents import (  # noqa: E402, F401
     delete_document,
     get_document,
     get_document_by_hash,
+    get_document_page_image,
     list_documents,
     register_document,
     update_document_tags,
@@ -129,6 +132,7 @@ from mcp_docs.tools.indexing import (  # noqa: E402, F401
     get_embedding_status,
     index_all_documents,
     index_document,
+    index_document_visuals,
 )
 from mcp_docs.tools.processing import (  # noqa: E402, F401
     cancel_processing,

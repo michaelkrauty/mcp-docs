@@ -84,3 +84,55 @@ async def test_stdio_entrypoint_supports_modern_and_legacy_wire_protocols(
         assert client.server_info.version == __version__
         assert [tool.name for tool in (await client.list_tools()).tools] == EXPECTED_TOOLS
         await assert_safe_tool_dispatch(client)
+
+
+def test_expected_tools_include_visual_operations() -> None:
+    assert len(EXPECTED_TOOLS) == len(set(EXPECTED_TOOLS)) == 39
+    assert {"get_document_page_image", "index_document_visuals"} <= set(EXPECTED_TOOLS)
+
+
+@pytest.mark.asyncio
+async def test_page_image_mcp_content(monkeypatch) -> None:
+    import json
+    from unittest.mock import AsyncMock
+
+    from mcp.types import ImageContent
+
+    from mcp_docs.tools import documents
+
+    payload = {"document_id": "doc", "page_number": 1, "mime": "image/png", "data_base64": "YWJj"}
+    monkeypatch.setattr(documents.ops, "get_document_page_image", AsyncMock(return_value=payload))
+    async with Client(mcp, cache=None) as client:
+        result = await client.call_tool("get_document_page_image", {"document_id": "doc"})
+    assert not result.is_error
+    assert len(result.content) == 2
+    assert isinstance(result.content[0], TextContent)
+    assert json.loads(result.content[0].text) == {
+        "document_id": "doc",
+        "page_number": 1,
+        "mime": "image/png",
+    }
+    assert isinstance(result.content[1], ImageContent)
+    assert result.content[1].data == "YWJj"
+    assert result.content[1].mime_type == "image/png"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "document_id,force", [(None, False), (None, True), ("doc", False), ("doc", True)]
+)
+async def test_index_visuals_mcp_dispatch(monkeypatch, document_id, force) -> None:
+    from unittest.mock import AsyncMock
+
+    from mcp_docs.tools import indexing
+
+    operation = AsyncMock(return_value={"success": True})
+    monkeypatch.setattr(indexing.ops, "index_document_visuals", operation)
+    async with Client(mcp, cache=None) as client:
+        result = await client.call_tool(
+            "index_document_visuals", {"document_id": document_id, "force": force}
+        )
+    assert not result.is_error
+    operation.assert_awaited_once()
+    assert operation.await_args.args == (document_id,)
+    assert operation.await_args.kwargs["force"] is force

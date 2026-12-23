@@ -131,7 +131,7 @@ class TestDocumentSearchEngineSearch:
 
         # Check filter conditions
         conditions = call_kwargs.get("filter_conditions", [])
-        assert len(conditions) == 3  # type=document, doc_type, tag
+        assert len(conditions) == 4  # text types, visual exclusion, doc_type, tag
 
     @pytest.mark.asyncio
     async def test_search_uses_vectorize_query(self) -> None:

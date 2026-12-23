@@ -4,8 +4,9 @@ import os
 import tomllib
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Annotated, Any, ClassVar, Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 from vector_core.settings import VectorCoreSettingsMixin
 from vector_core.settings import settings as vector_settings
@@ -94,6 +95,15 @@ class DocsSettings(VectorCoreSettingsMixin, BaseSettings):
     ocr_cache_enabled: bool = True  # Cache OCR results and page progress by file metadata
     ocr_max_page_attempts: int = 3  # Failed OCR attempts charged to a page before giving up on it
     ocr_concurrency: int = 4  # Max concurrent OCR page requests
+
+    # Visual page indexing (needs an image-capable embedding profile).
+    # off: never embed PDF pages; auto: only scanned, image-bearing or text-thin
+    # PDFs; all: every PDF. Standalone images are always embedded.
+    visual_pages: Literal["off", "auto", "all"] = "auto"
+    visual_max_pages: Annotated[int, Field(ge=0)] = 20  # Leading pages embedded per PDF
+    visual_dpi: Annotated[int, Field(ge=50, le=300)] = 110  # Page render resolution
+    # Scanned PDFs: ocr (text only), visual (page images only, no OCR) or both.
+    scanned_pdf_mode: Literal["ocr", "visual", "both"] = "both"
 
     # Chunking thresholds
     max_chunk_chars: int = 80000  # ~20k tokens

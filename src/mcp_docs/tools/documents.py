@@ -7,7 +7,12 @@ Tools:
 - update_document_tags: Update tags for a document
 - delete_document: Delete a document from the registry
 - list_documents: List registered documents with filters
+- get_document_page_image: Return one page image of a PDF or a standalone image
 """
+
+import json
+
+from mcp.types import ImageContent, TextContent
 
 from mcp_docs.app import mcp
 from mcp_docs.ops import documents as ops
@@ -149,3 +154,30 @@ async def list_documents(
         limit=limit,
         deps=_deps(),
     )
+
+
+@mcp.tool(structured_output=False)
+async def get_document_page_image(
+    document_id: str, page: int = 1
+) -> list[TextContent | ImageContent] | dict:
+    """
+    Return one page image of a PDF, or a standalone image, so it can be viewed.
+
+    Serves the image indexed for visual search when there is one, and otherwise
+    renders the page from the registered file.
+
+    Args:
+        document_id: Document UUID string
+        page: 1-based page number (default 1; standalone images have one page)
+
+    Returns:
+        A text block with the image metadata followed by the image, or error dict
+    """
+    result = await ops.get_document_page_image(document_id, page, deps=_deps())
+    if "data_base64" not in result:
+        return result
+    data = result.pop("data_base64")
+    return [
+        TextContent(type="text", text=json.dumps(result)),
+        ImageContent(type="image", data=data, mime_type=result["mime"]),
+    ]

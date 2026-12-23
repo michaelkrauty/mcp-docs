@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from mcp_docs.extraction import ContentExtractor
-from mcp_docs.models import ExtractionStatus
+from mcp_docs.models import DocumentType, ExtractionStatus, SourceChangedError
 from mcp_docs.settings import settings
 from mcp_docs.storage.database import DocumentStore, ProcessingSnapshot
 
@@ -379,6 +379,9 @@ class DocumentProcessor:
             logger.info("Found extracted documents pending indexing, running index_all")
             result = await self.indexer.index_all(force=False)
             logger.info(f"Background index_all completed: {result}")
+            if await self.indexer.supports_images():
+                visuals = await self.indexer.index_all_visuals()
+                logger.info(f"Background visual indexing completed: {visuals}")
 
         except Exception as e:
             logger.error(f"Failed to index extracted documents: {e}")
@@ -917,8 +920,9 @@ class DocumentProcessor:
                 if self.indexer is not None
                 else nullcontext()
             )
+            indexed = False
             async with operation:
-                self.document_store.update(
+                extracted = self.document_store.update(
                     task.document_id,
                     title=content.title,
                     page_count=content.page_count,
@@ -934,7 +938,9 @@ class DocumentProcessor:
                         self.document_store.finish_indexing_attempt(
                             task.document_id, attempt, str(e)
                         )
-                        if self.require_indexing:
+                        if self.require_indexing or extracted.requires_visuals(
+                            content.extraction_method
+                        ):
                             # The extraction succeeded. Keep it eligible for `docs index`.
                             return ProcessingResult(
                                 document_id=task.document_id,
@@ -945,7 +951,21 @@ class DocumentProcessor:
                             )
                         logger.warning(f"Auto-indexing failed for {task.document_id}: {e}")
                     else:
-                        self.document_store.finish_indexing_attempt(task.document_id, attempt, None)
+                        indexed = True
+
+            # Visuals render and embed outside the write lock; the attempt
+            # stays pending until they are done.
+            if indexed:
+                error = await self._index_visuals(task.document_id, content.extraction_method)
+                self.document_store.finish_indexing_attempt(task.document_id, attempt, error)
+                if error is not None:
+                    return ProcessingResult(
+                        document_id=task.document_id,
+                        status=ProcessingStatus.FAILED,
+                        started_at=started_at,
+                        completed_at=datetime.now(UTC),
+                        error=error,
+                    )
 
             completed_at = datetime.now(UTC)
             logger.info(
@@ -977,6 +997,29 @@ class DocumentProcessor:
                 completed_at=datetime.now(UTC),
                 error=error_msg,
             )
+
+    async def _index_visuals(self, document_id: UUID, extraction_method: str) -> str | None:
+        """Keep searchable PDF text, but surface failures for visual-only documents."""
+        assert self.indexer is not None
+        document = self.document_store.read(document_id)
+        if document is None or document.doc_type not in {DocumentType.IMAGE, DocumentType.PDF}:
+            return None
+        required = document.requires_visuals(extraction_method)
+        try:
+            if required and not await self.indexer.supports_images():
+                raise ValueError("Visual indexing requires an image-capable embedding profile")
+            await self.indexer.index_document_visuals(
+                document, force=True, extraction_method=extraction_method
+            )
+        except SourceChangedError as e:
+            return f"Visual indexing failed: {e}"
+        except Exception as e:
+            if not required:
+                logger.warning(f"Visual indexing failed for {document_id}, text kept: {e}")
+                return None
+            self.document_store.revert_failed_visuals(document_id, document.content_hash)
+            return f"Visual indexing failed: {e}"
+        return None
 
     @property
     def is_running(self) -> bool:

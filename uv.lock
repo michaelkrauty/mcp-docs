@@ -1002,7 +1002,7 @@ wheels = [
 
 [[package]]
 name = "mcp-docs"
-version = "1.8.0"
+version = "1.9.0"
 source = { editable = "." }
 dependencies = [
     { name = "charset-normalizer" },
@@ -1019,9 +1019,13 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+media = [
+    { name = "vector-core", extra = ["media"] },
+]
 ocr = [
     { name = "pdf2image" },
     { name = "pillow" },
+    { name = "vector-core", extra = ["media"] },
 ]
 tokenizer = [
     { name = "vector-core", extra = ["tokenizer"] },
@@ -1045,17 +1049,19 @@ requires-dist = [
     { name = "markitdown", extras = ["all"], specifier = ">=0.1.5,<0.2" },
     { name = "mcp", specifier = "~=2.0.0" },
     { name = "pdf2image", marker = "extra == 'ocr'", specifier = "~=1.16" },
-    { name = "pillow", marker = "extra == 'ocr'", specifier = "~=10.0" },
+    { name = "pillow", marker = "extra == 'ocr'", specifier = ">=10.0,<13" },
     { name = "pydantic", specifier = "~=2.0" },
     { name = "pydantic-settings", specifier = "~=2.0" },
     { name = "pypdf", specifier = "~=5.0" },
     { name = "python-docx", specifier = "~=1.0" },
     { name = "python-pptx", specifier = "~=1.0" },
     { name = "striprtf", specifier = "~=0.0.26" },
-    { name = "vector-core", git = "https://github.com/michaelkrauty/vector-core?tag=v1.13.0" },
-    { name = "vector-core", extras = ["tokenizer"], marker = "extra == 'tokenizer'", git = "https://github.com/michaelkrauty/vector-core?tag=v1.13.0" },
+    { name = "vector-core", git = "https://github.com/michaelkrauty/vector-core?tag=v1.14.0" },
+    { name = "vector-core", extras = ["media"], marker = "extra == 'media'", git = "https://github.com/michaelkrauty/vector-core?tag=v1.14.0" },
+    { name = "vector-core", extras = ["media"], marker = "extra == 'ocr'", git = "https://github.com/michaelkrauty/vector-core?tag=v1.14.0" },
+    { name = "vector-core", extras = ["tokenizer"], marker = "extra == 'tokenizer'", git = "https://github.com/michaelkrauty/vector-core?tag=v1.14.0" },
 ]
-provides-extras = ["tokenizer", "ocr"]
+provides-extras = ["tokenizer", "ocr", "media"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -2281,8 +2287,8 @@ wheels = [
 
 [[package]]
 name = "vector-core"
-version = "1.13.0"
-source = { git = "https://github.com/michaelkrauty/vector-core?tag=v1.13.0#0a333570c66621defd8d15c3bf1c098593a1d9b5" }
+version = "1.14.0"
+source = { git = "https://github.com/michaelkrauty/vector-core?tag=v1.14.0#22bb13103c70a0b25a733a7f8dd8a8c3af7d8333" }
 dependencies = [
     { name = "httpx" },
     { name = "pathspec" },
@@ -2293,6 +2299,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+media = [
+    { name = "pillow" },
+]
 tokenizer = [
     { name = "tokenizers" },
 ]

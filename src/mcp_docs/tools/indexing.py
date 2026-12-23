@@ -3,6 +3,7 @@
 Tools:
 - index_document: Index a single document for search
 - index_all_documents: Index all extracted documents
+- index_document_visuals: Embed PDF page images and standalone images
 - get_embedding_status: Inspect the embedding configuration and index generations
 """
 
@@ -63,6 +64,24 @@ async def index_all_documents(force: bool = False) -> dict:
         Missing originals keep their retained searchable index unchanged.
     """
     return await ops.index_all_documents(force=force, deps=_deps())
+
+
+@mcp.tool()
+async def index_document_visuals(document_id: str | None = None, force: bool = False) -> dict:
+    """
+    Embed page images of PDFs and standalone images for visual search.
+
+    Requires an image-capable embedding profile. PDF pages are chosen by the
+    visual_pages setting (off, auto or all) up to visual_max_pages.
+
+    Args:
+        document_id: One indexed document, or omit for every indexed PDF and image
+        force: Re-embed even when the stored visuals are current
+
+    Returns:
+        Counts of documents and pages embedded, or error dict
+    """
+    return await ops.index_document_visuals(document_id, force=force, deps=_deps())
 
 
 @mcp.tool()

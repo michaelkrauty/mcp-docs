@@ -92,6 +92,8 @@ class ContentExtractor:
             return extract_xml(path)
         elif doc_type == DocumentType.IPYNB:
             return extract_ipynb(path)
+        elif doc_type == DocumentType.IMAGE:
+            return _extract_image(path)
         elif doc_type == DocumentType.ODT:
             raise ExtractionError(
                 f"ODT format not directly supported: {path.name}. Please convert to DOCX format."
@@ -123,6 +125,19 @@ class ContentExtractor:
 
         # 2. Check if we got enough text
         if _has_sufficient_text(result):
+            result.extraction_method = "text"
+            return result
+
+        # Page images can stand in for OCR under an image-capable profile.
+        visual = (
+            "image" in settings.embedding_modalities
+            and settings.scanned_pdf_mode != "ocr"
+            and settings.visual_pages != "off"
+            and settings.visual_max_pages > 0
+        )
+        if visual and settings.scanned_pdf_mode == "visual":
+            logger.info(f"Thin text for {path.name}; indexing page images instead of OCR")
+            result.extraction_method = "visual_only"
             return result
 
         # 3. Insufficient text — likely scanned. Try OCR fallback.
@@ -137,6 +152,9 @@ class ContentExtractor:
                     f"OCR not configured (DOCS_OCR_VISION_URL not set). "
                     f"Returning thin extraction for {path.name}."
                 )
+                return result
+            if visual:
+                result.extraction_method = "empty"
                 return result
             raise ExtractionError(
                 f"No text could be extracted from {path.name}. "
@@ -160,6 +178,9 @@ class ContentExtractor:
             logger.warning(f"OCR fallback failed for {path.name}: {e}")
             if result.word_count > 0:
                 return result
+            if visual:
+                result.extraction_method = "empty"
+                return result
             raise ExtractionError(
                 f"No text could be extracted from {path.name} and OCR fallback failed: {e}. "
                 "The PDF may be scanned/image-based. Check that your vision endpoint "
@@ -177,6 +198,9 @@ class ContentExtractor:
             )
             if result.word_count > 0:
                 return result
+            if visual:
+                result.extraction_method = "empty"
+                return result
             raise ExtractionError(
                 f"No text could be extracted from {path.name}: markitdown found "
                 "no usable text and OCR failed for every page. The PDF may be "
@@ -190,6 +214,7 @@ class ContentExtractor:
                 f"OCR extracted {ocr_result.word_count} words "
                 f"(vs {result.word_count} from markitdown)"
             )
+            ocr_result.extraction_method = "ocr"
             return ocr_result
 
         logger.info("OCR didn't improve extraction, using markitdown result")
@@ -220,8 +245,34 @@ class ContentExtractor:
             DocumentType.EPUB,
             DocumentType.XML,
             DocumentType.IPYNB,
+            DocumentType.IMAGE,
         }
         return doc_type in supported
+
+
+def _extract_image(path: Path) -> ExtractedContent:
+    """Validate a standalone image; its searchable content is its page visual."""
+    try:
+        from PIL import Image
+    except ImportError as e:
+        raise ExtractionError(
+            f"Image documents need Pillow: install mcp-docs[media] to index {path.name}"
+        ) from e
+    try:
+        with Image.open(path) as image:
+            width, height = image.size
+            mime = Image.MIME.get(image.format or "", "application/octet-stream")
+            image.verify()
+    except (OSError, SyntaxError, ValueError) as e:
+        raise ExtractionError(f"Cannot read image {path.name}: {e}") from e
+    return ExtractedContent(
+        text=path.stem,
+        title=None,
+        page_count=1,
+        word_count=0,
+        metadata={"width": width, "height": height, "mime": mime},
+        extraction_method="image",
+    )
 
 
 def _has_sufficient_text(result: ExtractedContent) -> bool:

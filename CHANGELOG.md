@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.9.0] - 2026-12-22
+
+### Added
+
+- Register and search standalone PNG, JPEG and WebP images, and selectively index PDF page images with an image-capable embedding profile.
+- Search text, visuals or both with `--modality`; use `--image` with an optional caption query. Reindex visuals with `docs index --visuals` or `index_document_visuals`, and view pages with `docs doc page-image` or `get_document_page_image`. `docs status` includes visual counts.
+- Configure PDF visual selection and rendering with `DOCS_VISUAL_PAGES`, `DOCS_VISUAL_MAX_PAGES` and `DOCS_VISUAL_DPI`, and scanned PDF processing with `DOCS_SCANNED_PDF_MODE`.
+
+### Changed
+
+- Pin vector-core to v1.14.0 for multimodal embedding support.
+
 ## [1.8.0] - 2026-12-22
 
 ### Added

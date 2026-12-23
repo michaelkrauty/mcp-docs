@@ -1,6 +1,6 @@
 [project]
 name = "mcp-docs"
-version = "1.8.0"
+version = "1.9.0"
 description = "CLI and MCP server for document management with vector search"
 readme = "README.md"
 authors = [
@@ -12,7 +12,7 @@ dependencies = [
     "mcp~=2.0.0",
     "pydantic~=2.0",
     "pydantic-settings~=2.0",
-    "vector-core @ git+https://github.com/michaelkrauty/vector-core.git@v1.13.0",
+    "vector-core @ git+https://github.com/michaelkrauty/vector-core.git@v1.14.0",
     # Extraction dependencies
     "pypdf~=5.0",
     "python-docx~=1.0",
@@ -33,8 +33,12 @@ tokenizer = ["vector-core[tokenizer]"]
 # not tooling for working on this package.
 ocr = [
     "pdf2image~=1.16",
-    "Pillow~=10.0",
+    "Pillow>=10.0,<13",
+    "vector-core[media]",
 ]
+# Image normalization for multimodal embedding profiles (standalone images,
+# PDF page visuals, and image queries).
+media = ["vector-core[media]"]
 
 # A dependency group rather than an extra: `uv sync` installs it by default,
 # so `uv run pytest` finds pytest in the project environment. As an extra it
@@ -75,7 +79,7 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 
 [tool.uv.sources]
-vector-core = { git = "https://github.com/michaelkrauty/vector-core", tag = "v1.13.0" }
+vector-core = { git = "https://github.com/michaelkrauty/vector-core", tag = "v1.14.0" }
 
 [tool.mypy]
 python_version = "3.12"

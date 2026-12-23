@@ -40,3 +40,16 @@ def test_empty_and_notes() -> None:
 def test_color_and_cleaning() -> None:
     assert clean_text("x\udcff") == "x\ufffd"
     assert not use_color(False, io.StringIO())
+
+
+def test_visual_hit_label_and_json():
+    hits = [
+        {"point_type": "doc_page", "page_number": 3, "path": "a"},
+        {"point_type": "doc_image", "page_number": 1, "path": "b"},
+    ]
+    out = io.StringIO()
+    Printer(out=out).result(hits)
+    assert "[visual p.3]" in out.getvalue() and "[visual p.1]" in out.getvalue()
+    out = io.StringIO()
+    Printer(fmt="json", out=out).result(hits)
+    assert json.loads(out.getvalue()) == hits

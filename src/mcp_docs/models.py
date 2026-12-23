@@ -25,6 +25,7 @@ class DocumentType(str, Enum):
     EPUB = "epub"
     XML = "xml"
     IPYNB = "ipynb"
+    IMAGE = "image"
     UNKNOWN = "unknown"
 
     @classmethod
@@ -50,6 +51,10 @@ class DocumentType(str, Enum):
             "epub": cls.EPUB,
             "xml": cls.XML,
             "ipynb": cls.IPYNB,
+            "png": cls.IMAGE,
+            "jpg": cls.IMAGE,
+            "jpeg": cls.IMAGE,
+            "webp": cls.IMAGE,
         }
         return mapping.get(ext, cls.UNKNOWN)
 
@@ -130,6 +135,17 @@ class Document(BaseModel):
     last_verified: datetime | None
     created_at: datetime
 
+    def requires_visuals(self, extraction_method: str = "") -> bool:
+        """Whether a summary alone would leave the document without searchable content.
+
+        Backfills only know the stored word count, not the extraction method.
+        """
+        return self.doc_type == DocumentType.IMAGE or (
+            self.doc_type == DocumentType.PDF
+            and self.word_count == 0
+            and extraction_method in {"", "visual_only", "empty"}
+        )
+
     def to_dict(self) -> dict:
         """Convert to dictionary for serialization (backward compatibility)."""
         return self.model_dump(mode="json")
@@ -194,3 +210,6 @@ class ExtractedContent(BaseModel):
     page_count: int | None
     word_count: int
     metadata: dict = Field(default_factory=dict)
+    # How the text was obtained, when it matters to visual indexing:
+    # "text", "ocr", "visual_only", "empty" or "image". Empty means unknown.
+    extraction_method: str = ""
