@@ -30,5 +30,6 @@ DOCUMENT_PAYLOAD_INDEXES: list[tuple[str, PayloadIndexSchema]] = [
     ("content_hash", PayloadSchemaType.KEYWORD),
     ("doc_type", PayloadSchemaType.KEYWORD),
     ("tags", PayloadSchemaType.KEYWORD),
+    ("modality", PayloadSchemaType.KEYWORD),
     *KEYWORD_SEARCH_INDEXES,
 ]

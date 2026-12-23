@@ -62,6 +62,7 @@ async def index_document(document_id: str, *, deps: Deps = DEFAULT_DEPS) -> dict
             "Wait for extraction to complete, or call wait_for_document first.",
         )
 
+    attempt = None
     try:
         indexer = await deps.indexer()
 
@@ -80,23 +81,56 @@ async def index_document(document_id: str, *, deps: Deps = DEFAULT_DEPS) -> dict
         extracted = await asyncio.get_running_loop().run_in_executor(
             _get_extraction_pool(), extract_content, path, DocumentType(document.doc_type)
         )
+        document.word_count = extracted.word_count
+        document.page_count = extracted.page_count
+        required = document.requires_visuals(extracted.extraction_method)
+        visual = document.doc_type in {DocumentType.IMAGE, DocumentType.PDF} and (
+            await indexer.supports_images()
+        )
+        if required and not visual:
+            store.revert_failed_visuals(uuid, document.content_hash)
+            return error_response(
+                ErrorCode.VALIDATION_FAILED,
+                "Visual indexing requires an image-capable embedding profile",
+            )
+        if required:
+            attempt = store.start_visual_indexing(document)
         points = await indexer.index_document(
-            uuid, extracted.text, expected_content_hash=document.content_hash
+            uuid,
+            extracted.text,
+            expected_content_hash=document.content_hash,
+            mark_indexed=not required,
         )
 
-        # Update status
-        store.update(uuid, extraction_status=ExtractionStatus.INDEXED)
-
-        return {
+        result = {
             "success": True,
             "document_id": document_id,
             "points_indexed": points,
             "status": "indexed",
         }
+        if visual:
+            try:
+                result["visuals_indexed"] = await indexer.index_document_visuals(
+                    document, force=True, extraction_method=extracted.extraction_method
+                )
+                if attempt is not None:
+                    store.complete_visual_indexing(document, attempt)
+            except SourceChangedError:
+                raise
+            except Exception as e:
+                if required:
+                    raise
+                logger.warning(f"Visual indexing failed for {document_id}, text kept: {e}")
+                result["visual_error"] = str(e)
+        return result
     except SourceChangedError as e:
+        if attempt is not None:
+            store.finish_indexing_attempt(uuid, attempt, str(e))
         logger.warning(f"Failed to index document {document_id}: {e}")
         return error_response(ErrorCode.CONFLICT, f"Indexing failed: {e}")
     except Exception as e:
+        if attempt is not None:
+            store.finish_indexing_attempt(uuid, attempt, str(e))
         logger.error(f"Failed to index document {document_id}: {e}")
         return error_response(ErrorCode.INTERNAL_ERROR, f"Indexing failed: {e}")
 
@@ -105,11 +139,59 @@ async def index_all_documents(force: bool = False, *, deps: Deps = DEFAULT_DEPS)
     """Index extracted and previously indexed documents from available source files."""
     try:
         indexer = await deps.indexer()
-        result = await indexer.index_all(force=force)
-        return result
+        return await indexer.index_all(force=force, include_visuals=True)
     except Exception as e:
         logger.error(f"Failed to index documents: {e}")
         return error_response(ErrorCode.INTERNAL_ERROR, f"Indexing failed: {e}")
+
+
+async def index_document_visuals(
+    document_id: str | None = None, force: bool = False, *, deps: Deps = DEFAULT_DEPS
+) -> dict:
+    """Embed page images (PDFs) and standalone images: one document, or all when None."""
+    uuid = None
+    if document_id is not None:
+        uuid = parse_uuid_or_none(document_id)
+        if uuid is None:
+            return error_response(ErrorCode.INVALID_UUID, f"Invalid document ID: {document_id}")
+    try:
+        indexer = await deps.indexer()
+        if not await indexer.supports_images():
+            return error_response(
+                ErrorCode.VALIDATION_FAILED,
+                "Visual indexing requires an image-capable embedding profile",
+            )
+        if uuid is None:
+            return await indexer.index_all_visuals(force=force)
+        document = deps.store().read(uuid)
+        if document is None:
+            return error_response(ErrorCode.NOT_FOUND, f"Document not found: {document_id}")
+        if document.extraction_status != ExtractionStatus.INDEXED:
+            return error_response(
+                ErrorCode.CONFLICT,
+                f"Document not indexed (status: {document.extraction_status}); index it first",
+            )
+        disabled = document.doc_type == DocumentType.PDF and (
+            settings.visual_pages == "off" or settings.visual_max_pages == 0
+        )
+        if not disabled and not Path(document.path).is_file():
+            return error_response(
+                ErrorCode.FILE_NOT_FOUND, f"Document file not found: {document.path}"
+            )
+        try:
+            pages = await indexer.index_document_visuals(document, force=force)
+        except SourceChangedError:
+            raise
+        except Exception:
+            if document.requires_visuals():
+                deps.store().revert_failed_visuals(uuid, document.content_hash)
+            raise
+        return {"success": True, "document_id": document_id, "visuals_indexed": pages}
+    except SourceChangedError as e:
+        return error_response(ErrorCode.CONFLICT, f"Visual indexing failed: {e}")
+    except Exception as e:
+        logger.error(f"Failed to index visuals: {e}")
+        return error_response(ErrorCode.INTERNAL_ERROR, f"Visual indexing failed: {e}")
 
 
 async def get_embedding_status(*, deps: Deps = DEFAULT_DEPS) -> dict:

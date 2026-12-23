@@ -11,6 +11,7 @@ from uuid import UUID
 
 from mcp_docs.extraction import ContentExtractor
 from mcp_docs.models import DocumentRoot, DocumentStatus, ExtractionStatus
+from mcp_docs.settings import settings
 from mcp_docs.storage.database import DocumentStore, compute_file_hash
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,9 @@ SUPPORTED_EXTENSIONS = {
     ".xml",
     ".ipynb",
 }
+
+# Standalone images, discovered only under an image-capable embedding profile.
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 
 # Maximum number of errors to collect (prevents memory exhaustion)
 MAX_ERRORS = 1000
@@ -107,7 +111,10 @@ class DocumentScanner:
 
     def is_supported(self, path: Path) -> bool:
         """Check if file extension is supported."""
-        return path.suffix.lower() in SUPPORTED_EXTENSIONS
+        suffix = path.suffix.lower()
+        if suffix in IMAGE_EXTENSIONS:
+            return "image" in settings.embedding_modalities
+        return suffix in SUPPORTED_EXTENSIONS
 
     def _is_safe_path(self, file_path: Path, root_path: Path) -> bool:
         """
@@ -232,6 +239,15 @@ class DocumentScanner:
 
                 # Skip unsupported files
                 if not self.is_supported(file_path):
+                    # Preserve registered images when the active profile cannot
+                    # index images, without discovering or processing new ones.
+                    if (
+                        file_path.suffix.lower() in IMAGE_EXTENSIONS
+                        and self._is_safe_path(file_path, root_path)
+                    ):
+                        path_str = str(file_path.resolve())
+                        if path_str in existing_docs:
+                            seen_paths.add(path_str)
                     result.files_skipped += 1
                     continue
 

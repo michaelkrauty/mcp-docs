@@ -16,9 +16,9 @@ if TYPE_CHECKING:
 COMMANDS = frozenset(
     "search grep similar chunks doc root fs index status queue gloss hash mcp skill".split()
 )
-_VALUE_OPTIONS = frozenset("--collection -n --limit -t --type --tag".split())
+_VALUE_OPTIONS = frozenset("--collection -n --limit -t --type --tag --modality --image".split())
 _SHORT_USAGE = """\
-usage: docs [search] QUERY [-n N] [-t TYPE] [--tag TAG] [--json]
+usage: docs [search] [QUERY] [-n N] [-t TYPE] [--tag TAG] [--image PATH] [--json]
        docs COMMAND [options]
 Run 'docs --help' for details.
 """
@@ -36,12 +36,15 @@ def route_argv(argv: Sequence[str]) -> list[str]:
     args = list(argv)
     command = "search"
     skip = False
+    has_image = False
     for i, arg in enumerate(args):
         if skip:
             skip = False
         elif arg == "--":
             break
         elif arg.startswith("-") and arg != "-":
+            if arg == "--image" or arg.startswith("--image="):
+                has_image = True
             skip = _takes_value(arg)
         else:
             if arg in COMMANDS:
@@ -50,7 +53,8 @@ def route_argv(argv: Sequence[str]) -> list[str]:
                 command = args.pop(i)
             break
     else:
-        return args
+        # An image query needs no terms: `docs --image photo.png`.
+        return ["search", *args] if has_image else args
 
     options = [command]
     terms: list[str] = []
@@ -152,13 +156,23 @@ def build_parser() -> argparse.ArgumentParser:
         ("grep", "Match a whole word or phrase, ignoring case", 100),
     ):
         sub = command(name, description)
-        sub.add_argument("query", nargs="+", metavar="QUERY" if name == "search" else "KEYWORD")
+        if name == "search":
+            sub.add_argument("query", nargs="*", metavar="QUERY")
+        else:
+            sub.add_argument("query", nargs="+", metavar="KEYWORD")
         limit(sub, count)
         filters(sub)
         sub.add_argument("--files", action="store_true", help="print matching paths only")
         if name == "search":
             tags(sub)
             sub.add_argument("--no-chunks", action="store_true", help="one hit per document")
+            sub.add_argument(
+                "--modality",
+                choices=("text", "visual", "all"),
+                default="text",
+                help="text (default), visual (page images) or all",
+            )
+            sub.add_argument("--image", metavar="PATH", help="search by a query image")
         else:
             scope = sub.add_mutually_exclusive_group()
             scope.add_argument("--name-only", action="store_true")
@@ -189,6 +203,10 @@ def build_parser() -> argparse.ArgumentParser:
     doc_id(sub)
     sub.add_argument("tags", nargs="*", metavar="TAG", type=_nonblank)
     doc_id(command("rm", "Unregister a document without deleting its file", docs))
+    sub = command("page-image", "Get one page image of a PDF or a standalone image", docs)
+    doc_id(sub)
+    sub.add_argument("--page", type=_positive, default=1, metavar="N", help="default 1")
+    sub.add_argument("--out", type=_nonblank, metavar="PATH", help="write the image to this file")
 
     roots = group("root", "Manage document directories (default: ls)")
     command("ls", "List roots", roots)
@@ -226,7 +244,10 @@ def build_parser() -> argparse.ArgumentParser:
     target = sub.add_mutually_exclusive_group(required=True)
     target.add_argument("document_id", nargs="?", metavar="DOC_ID")
     target.add_argument("--all", action="store_true")
-    sub.add_argument("--force", action="store_true", help="rebuild all documents (requires --all)")
+    sub.add_argument(
+        "--force", action="store_true", help="rebuild all documents (requires --all or --visuals)"
+    )
+    sub.add_argument("--visuals", action="store_true", help="embed page images and images")
     command("status", "Inspect embedding configuration and registry counts")
     queue = group("queue", "Inspect queued work (default: ls)")
     command("ls", "List queued and processing documents", queue)
@@ -289,11 +310,13 @@ async def _dispatch(args: argparse.Namespace, deps: Deps) -> Any:
     match args.command:
         case "search":
             return await search.search_documents(
-                query=" ".join(args.query),
+                query=" ".join(opts.get("query", [])),
                 limit=args.limit,
                 doc_type=opts.get("doc_type"),
                 tags=opts.get("tags"),
                 include_chunks=not opts.get("no_chunks"),
+                modality=args.modality,
+                image_path=opts.get("image"),
             )
         case "grep":
             return await search.keyword_search(
@@ -327,6 +350,8 @@ async def _dispatch(args: argparse.Namespace, deps: Deps) -> Any:
                 return await documents.get_document(args.document_id)
             if action == "tag":
                 return await documents.update_document_tags(args.document_id, opts.get("tags", []))
+            if action == "page-image":
+                return await _page_image(args, documents)
             return await documents.delete_document(args.document_id)
         case "root":
             if action == "ls":
@@ -366,6 +391,10 @@ async def _dispatch(args: argparse.Namespace, deps: Deps) -> Any:
                 args.path, recursive=opts.get("recursive", False)
             )
         case "index":
+            if opts.get("visuals"):
+                return await indexing.index_document_visuals(
+                    None if opts.get("all") else args.document_id, force=opts.get("force", False)
+                )
             if opts.get("all"):
                 return await indexing.index_all_documents(force=opts.get("force", False))
             return await indexing.index_document(args.document_id)
@@ -380,6 +409,7 @@ async def _dispatch(args: argparse.Namespace, deps: Deps) -> Any:
                 "embedding": embedding,
                 "documents": store.count(),
                 "queue": store.queue_counts(),
+                "visuals": store.count_visuals(),
             }
         case "queue":
             if action == "ls":
@@ -430,6 +460,26 @@ async def _dispatch(args: argparse.Namespace, deps: Deps) -> Any:
     raise ValueError(f"Unknown command: {args.command}")
 
 
+async def _page_image(args: argparse.Namespace, documents: Any) -> Any:
+    """Fetch a page image; write its bytes to --out and never print them."""
+    import base64
+
+    from mcp_docs.ops._common import is_error
+
+    result = await documents.get_document_page_image(args.document_id, args.page)
+    if is_error(result):
+        return result
+    result = dict(result)
+    data = base64.b64decode(result.pop("data_base64"), validate=True)
+    out = getattr(args, "out", None)
+    if out:
+        path = Path(out).expanduser()
+        path.write_bytes(data)
+        result["out"] = str(path)
+    result["bytes"] = len(data)
+    return result
+
+
 class UsageError(Exception):
     """An operation rejected a CLI argument."""
 
@@ -447,6 +497,7 @@ def _check_result(result: Any) -> None:
         if row.get("scan_error"):
             raise RuntimeError(row["scan_error"])
         errors = (row.get("scan_result") or row).get("errors")
+        errors = errors or (row.get("visuals") or {}).get("errors")
         if errors:
             raise RuntimeError("\n".join(map(str, errors)))
 
@@ -555,8 +606,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command is None:
             sys.stderr.write(_SHORT_USAGE)
             return 2
-        if getattr(args, "force", False) and not getattr(args, "all", False):
-            parser.error("--force requires --all")
+        if (
+            getattr(args, "force", False)
+            and not getattr(args, "all", False)
+            and not getattr(args, "visuals", False)
+        ):
+            parser.error("--force requires --all or --visuals")
+        if (
+            args.command == "search"
+            and not " ".join(getattr(args, "query", [])).strip()
+            and not getattr(args, "image", None)
+        ):
+            parser.error("a QUERY or --image PATH is required")
         if args.command == "skill":
             from mcp_docs.cli_format import clean_text
 

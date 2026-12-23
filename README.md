@@ -18,7 +18,7 @@ Supports stateless MCP `2026-07-28` requests and legacy MCP clients from the sam
 Requires [vector-core](https://github.com/michaelkrauty/vector-core).
 
 ```bash
-pip install git+https://github.com/michaelkrauty/vector-core.git@v1.13.0
+pip install git+https://github.com/michaelkrauty/vector-core.git@v1.14.0
 pip install git+https://github.com/michaelkrauty/mcp-docs.git
 ```
 
@@ -50,6 +50,25 @@ docs status --json
 `doc add`, `root add` and `root scan` wait for the documents they submit, with progress on stderr. `--no-wait` leaves those documents queued in SQLite for the next MCP processor startup. It does not launch a background service. `docs queue ls` reads the registry and `docs queue wait DOC_ID` watches work being done by another process. CLI commands never recover unrelated work from earlier runs.
 
 Use `--json` before or after a command for one JSON value on stdout. Lists with no results return `[]`. `-q` hides progress, `-v` enables logging, and `-vv` enables debug logs. Exit codes are `0` for success, `1` for runtime failure, `2` for invalid arguments and `130` for interruption. Errors go to stderr and leave stdout empty.
+
+### Visual search
+
+Standalone PNG, JPEG and WebP files can be registered and searched alongside selectively indexed PDF pages. Install the `media` extra for image normalization; PDF rendering also needs the `ocr` extra and Poppler. Configure an image-capable vector-core embedding profile and a compatible endpoint. A text-only profile cannot index standalone images or perform visual searches. OCR is separate and requires a configured vision endpoint.
+
+```bash
+docs doc add photo.png
+docs index --all --visuals
+docs index DOC_ID --visuals --force
+docs search "a mountain" --modality visual
+docs search "sunset" --image photo.png --modality all
+docs --image photo.png
+docs doc page-image DOC_ID --page 1 --out page.png
+docs status --json
+```
+
+`--modality` selects `text` (default), `visual`, or `all` (fused rankings). An image query searches visuals by default; an optional query supplies its caption. `--modality all` also searches text. `docs doc page-image` returns metadata and writes image bytes only when `--out` is supplied. Pages are numbered from 1; standalone images have one page. The MCP equivalents are `search_documents`, `index_document_visuals` and `get_document_page_image`, which returns image content. The indexed image is used when available; otherwise the source is rendered. `docs status` reports visual counts in addition to document and queue counts.
+
+PDF visual selection and scanned PDF processing are configurable below. `auto` selects leading pages of scanned, text-thin or image-bearing PDFs, not individual illustrated pages. Standalone images are not affected by the PDF page policy.
 
 ### MCP server
 
@@ -92,9 +111,9 @@ claude mcp add docs \
 - **Filesystem Operations**: Move files/directories with automatic registry updates
 - **Glossary**: Shared term definitions (same store as mcp-notes)
 
-## Tools (37 total)
+## Tools (39 total)
 
-### Documents (6)
+### Documents (7)
 | Tool | Description |
 |------|-------------|
 | `register_document` | Register file for indexing with deduplication |
@@ -103,6 +122,7 @@ claude mcp add docs \
 | `update_document_tags` | Modify document tags |
 | `delete_document` | Remove from registry |
 | `list_documents` | List with tag/status/type/root filters |
+| `get_document_page_image` | View a PDF page or standalone image |
 
 ### Processing (4)
 | Tool | Description |
@@ -120,11 +140,12 @@ claude mcp add docs \
 | `find_similar_documents` | Content-based similarity matching |
 | `get_document_chunks` | Retrieve indexed chunks |
 
-### Indexing (3)
+### Indexing (4)
 | Tool | Description |
 |------|-------------|
 | `index_document` | Index single document |
 | `index_all_documents` | Batch index with two-pass vocabulary |
+| `index_document_visuals` | Index visual pages and standalone images |
 | `get_embedding_status` | Embedding configuration, index generations, and whether they match (read-only) |
 
 ### Root Management (6)
@@ -167,7 +188,8 @@ claude mcp add docs \
 
 | Format | Extensions | Notes |
 |--------|------------|-------|
-| PDF | `.pdf` | Text extraction via MarkItDown; automatic OCR fallback via vision LLM for scanned/image-based PDFs |
+| PDF | `.pdf` | Text extraction, optional OCR and selective page image indexing |
+| Image | `.png`, `.jpg`, `.jpeg`, `.webp` | Visual indexing with an image-capable profile |
 | Word | `.docx` | Full text via MarkItDown + metadata via python-docx |
 | Word (legacy) | `.doc` | RTF-disguised files only; true DOC requires conversion |
 | PowerPoint | `.pptx` | Slide text via MarkItDown + metadata via python-pptx |
@@ -259,6 +281,10 @@ max_workers = 2
 | `DOCS_OCR_CACHE_ENABLED` | `true` | Cache OCR results and per-page progress by file metadata |
 | `DOCS_OCR_MAX_PAGE_ATTEMPTS` | `3` | Failed OCR attempts per page before keeping a `[OCR failed for page N]` placeholder (endpoint outages are not counted; raising it retries pages already given up on) |
 | `DOCS_OCR_CONCURRENCY` | `4` | Max concurrent OCR page requests |
+| `DOCS_VISUAL_PAGES` | `auto` | PDF page selection: `off`, `auto` for scanned, text-thin or image-bearing PDFs, or `all` |
+| `DOCS_VISUAL_MAX_PAGES` | `20` | Maximum leading PDF pages to index visually; `0` disables PDF visual pages |
+| `DOCS_VISUAL_DPI` | `110` | PDF visual rendering resolution, from 50 to 300 DPI |
+| `DOCS_SCANNED_PDF_MODE` | `both` | Process scanned PDFs with `ocr`, `visual`, or `both` |
 | `DOCS_MAX_CHUNK_CHARS` | `80000` | Chunk size (~20k tokens) |
 | `DOCS_CHUNK_OVERLAP_CHARS` | `500` | Overlap between chunks |
 | `DOCS_MAX_WORKERS` | `2` | Background processing workers, and the most `index_document` extractions run at once |

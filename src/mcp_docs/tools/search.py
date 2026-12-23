@@ -22,25 +22,34 @@ def _deps() -> Deps:
 
 @mcp.tool()
 async def search_documents(
-    query: str,
+    query: str = "",
     limit: int = 10,
     doc_type: str | None = None,
     tags: list[str] | None = None,
     include_chunks: bool = True,
+    modality: str = "text",
+    image_path: str | None = None,
 ) -> list[dict] | dict:
     """
     Search documents using hybrid semantic search.
 
     Combines dense (meaning) and sparse (keyword) vectors for best results.
+    Under an image-capable embedding profile it also searches page images of
+    PDFs and standalone images, by text or by a query image.
 
     Args:
-        query: Natural language search query
+        query: Natural language search query (optional with image_path)
         limit: Maximum results to return (default 10)
         doc_type: Filter by document type (pdf, docx, txt, md, etc.)
         tags: Filter by tags (document must have ALL tags)
         include_chunks: If True, return matching passages and auxiliary metadata.
             If False, return one best matching passage or metadata result per
             document. Both modes search document content.
+        modality: "text" (default) searches text, "visual" searches page images
+            and standalone images, "all" fuses both rankings.
+        image_path: Path to a query image (png, jpeg, webp). The query may then
+            be empty; it is used as a caption when given. Searches visuals, or
+            visuals and text with modality="all".
 
     Returns:
         List of search results with relevance scores, or an error dict on
@@ -52,6 +61,8 @@ async def search_documents(
         doc_type=doc_type,
         tags=tags,
         include_chunks=include_chunks,
+        modality=modality,
+        image_path=image_path,
         deps=_deps(),
     )
 

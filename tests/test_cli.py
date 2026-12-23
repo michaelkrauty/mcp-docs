@@ -125,7 +125,13 @@ def test_interleaved_search_flags(monkeypatch, capsys):
     )
     assert result == (0, "[]\n", "")
     op.assert_awaited_once_with(
-        query="tax return", limit=3, doc_type="pdf", tags=["a", "b"], include_chunks=False
+        query="tax return",
+        limit=3,
+        doc_type="pdf",
+        tags=["a", "b"],
+        include_chunks=False,
+        modality="text",
+        image_path=None,
     )
     assert run(capsys, "--", "status", "--literal")[0] == 0
     assert op.await_args.kwargs["query"] == "status --literal"
@@ -261,7 +267,12 @@ def test_no_wait_and_queue_use_persisted_state(monkeypatch, capsys, tmp_path):
         indexing, "get_embedding_status", AsyncMock(return_value={"embedding_dim": 8})
     )
     summary = json.loads(run(capsys, "status", "--json")[1])
-    assert summary == {"documents": 1, "queue": {"queued": 1}, "embedding": {"embedding_dim": 8}}
+    assert summary == {
+        "documents": 1,
+        "queue": {"queued": 1},
+        "embedding": {"embedding_dim": 8},
+        "visuals": {"documents": 0, "pages": 0},
+    }
     assert run(capsys, "queue", "wait", doc_id, "--timeout", "0.01")[0] == 1
     assert run(capsys, "queue", "cancel", doc_id)[0] == 0
     assert json.loads(run(capsys, "queue", "wait", doc_id, "--json")[1])["status"] == "cancelled"
@@ -390,7 +401,12 @@ def test_indexing_failure_preserves_extracted_document(monkeypatch, isolated, tm
     doc = isolated.get_by_path(str(path))
     assert doc.extraction_status == ExtractionStatus.EXTRACTED
     assert doc.extraction_error is None
-    indexer.index_document = AsyncMock(return_value=1)
+
+    async def publish(doc_id, *args, **kwargs):
+        isolated.update(doc_id, extraction_status=ExtractionStatus.INDEXED)
+        return 1
+
+    indexer.index_document = publish
     assert run(capsys, "index", str(doc.id))[0] == 0
     assert isolated.read(doc.id).extraction_status == ExtractionStatus.INDEXED
 
@@ -436,6 +452,8 @@ def test_result_check_tolerates_nulls_and_non_dicts():
     cli._check_result([None, 3, "message", {"scan_result": None}])
     with pytest.raises(RuntimeError, match="scan failed"):
         cli._check_result({"scan_result": None, "errors": ["scan failed"]})
+    with pytest.raises(RuntimeError, match="visual failed"):
+        cli._check_result({"visuals": {"errors": ["visual failed"]}})
 
 
 def test_both_cleanup_phases_fail(monkeypatch, capsys):
@@ -475,3 +493,67 @@ def test_query_bundles(bundle, value, attr, expected):
     assert args.command == "search" and args.query == ["foo"]
     assert getattr(args, attr) == expected
     assert args.quiet if "q" in bundle else args.verbose_1 == 1
+
+
+@pytest.mark.parametrize("image_args", [["--image", "photo.png"], ["--image=photo.png"]])
+def test_image_search_routing(monkeypatch, capsys, image_args):
+    op = AsyncMock(return_value=[])
+    monkeypatch.setattr(search, "search_documents", op)
+    assert run(capsys, *image_args, "--json") == (0, "[]\n", "")
+    assert op.await_args.kwargs["image_path"] == "photo.png"
+    assert op.await_args.kwargs["query"] == ""
+    assert run(capsys, "search", "first", "--modality", "all", "second", *image_args)[0] == 0
+    assert op.await_args.kwargs["query"] == "first second"
+    assert op.await_args.kwargs["modality"] == "all"
+
+
+def test_image_option_value_does_not_trigger_search_routing(capsys):
+    args = ["--collection", "--image"]
+    assert cli.route_argv(args) == args
+    assert run(capsys, *args)[:2] == (2, "")
+
+
+def test_index_all_surfaces_nested_visual_errors(monkeypatch, capsys):
+    result = {"indexed": 1, "errors": None, "visuals": {"errors": ["visual failed"]}}
+    monkeypatch.setattr(indexing, "index_all_documents", AsyncMock(return_value=result))
+    code, out, err = run(capsys, "index", "--all", "--json")
+    assert code == 1 and not out and "visual failed" in err
+
+
+def test_visual_index_and_page_image(monkeypatch, capsys, tmp_path):
+    from mcp_docs.ops import documents
+
+    op = AsyncMock(return_value={"success": True})
+    monkeypatch.setattr(indexing, "index_document_visuals", op)
+    assert run(capsys, "index", "abc", "--visuals", "--force")[0] == 0
+    op.assert_awaited_with("abc", force=True)
+    assert run(capsys, "index", "--all", "--visuals")[0] == 0
+    op.assert_awaited_with(None, force=False)
+    monkeypatch.setattr(
+        documents,
+        "get_document_page_image",
+        AsyncMock(
+            return_value={
+                "document_id": "abc",
+                "page_number": 2,
+                "data_base64": "aGVsbG8=",
+                "mime": "image/png",
+                "width": 12,
+                "height": 8,
+            }
+        ),
+    )
+    path = tmp_path / "page.png"
+    code, out, err = run(
+        capsys, "doc", "page-image", "abc", "--page", "2", "--out", str(path), "--json"
+    )
+    assert code == 0 and not err and path.read_bytes() == b"hello"
+    assert "data_base64" not in json.loads(out) and "aGVsbG8=" not in out
+    assert run(capsys, "doc", "page-image", "abc", "--page", "2") == (
+        0, "Page 2: image/png, 12x8, 5 bytes\n", ""
+    )
+    result = run(capsys, "doc", "page-image", "abc", "--json")
+    documents.get_document_page_image.assert_awaited_with("abc", 1)
+    assert result[0] == 0 and "out" not in json.loads(result[1])
+    assert "aGVsbG8=" not in result[1]
+    assert run(capsys, "doc", "page-image", "abc", "--page", "0")[0] == 2

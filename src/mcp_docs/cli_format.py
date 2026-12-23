@@ -37,6 +37,18 @@ def _render(value: Any, color: bool, indent: int = 0) -> list[str]:
     prefix = " " * indent
     if isinstance(value, dict):
         lines: list[str] = []
+        if {"page_number", "bytes", "mime"} <= value.keys():
+            size = ""
+            if "width" in value and "height" in value:
+                size = f"{value['width']}x{value['height']}, "
+            destination = f" -> {value['out']}" if value.get("out") else ""
+            return [
+                f"{prefix}Page {value['page_number']}: {value['mime']}, "
+                f"{size}{value['bytes']} bytes{destination}"
+            ]
+        if value.get("point_type") in {"doc_image", "doc_page"}:
+            page = value.get("page_number")
+            lines.append(f"{prefix}[visual p.{page}]" if page is not None else f"{prefix}[visual]")
         for key, raw in value.items():
             item = raw
             label = f"\033[1m{key}\033[0m" if color else key

@@ -1,5 +1,7 @@
 """Document registry operations: register, read, tag, delete, and list."""
 
+import asyncio
+import base64
 import logging
 from pathlib import Path
 from uuid import UUID
@@ -7,9 +9,10 @@ from uuid import UUID
 from vector_core import parse_uuid_or_none, validate_limit
 from vector_core.errors import ErrorCode, error_response
 
-from mcp_docs.models import DocumentStatus, ExtractionStatus
+from mcp_docs.models import DocumentStatus, DocumentType, ExtractionStatus
 from mcp_docs.ops._common import DEFAULT_DEPS, Deps
 from mcp_docs.ops._validation import validate_doc_type
+from mcp_docs.settings import settings
 from mcp_docs.storage.database import DocumentStore, compute_file_hash
 
 logger = logging.getLogger(__name__)
@@ -29,6 +32,15 @@ async def register_document(
 
     if not file_path.is_file():
         return error_response(ErrorCode.INVALID_INPUT, f"Not a file: {path}")
+
+    if (
+        DocumentType.from_extension(file_path.suffix) == DocumentType.IMAGE
+        and "image" not in settings.embedding_modalities
+    ):
+        return error_response(
+            ErrorCode.VALIDATION_FAILED,
+            "Image documents require an image-capable embedding profile",
+        )
 
     store = deps.store()
 
@@ -179,8 +191,72 @@ async def delete_document_artifacts(
         except Exception as e:
             logger.warning(f"Failed to delete document index: {e}")
 
+        store.delete_visuals(document_id)
         store.delete(document_id)
     return sources_marked
+
+
+async def get_document_page_image(
+    document_id: str, page: int = 1, *, deps: Deps = DEFAULT_DEPS
+) -> dict:
+    """One page image of a PDF, or a standalone image, as base64.
+
+    Serves the stored visual when the page was indexed, and otherwise renders
+    it from the registered source file.
+    """
+    uuid = parse_uuid_or_none(document_id)
+    if uuid is None:
+        return error_response(ErrorCode.INVALID_UUID, f"Invalid document ID: {document_id}")
+    if isinstance(page, bool) or not isinstance(page, int) or page < 1:
+        return error_response(ErrorCode.VALIDATION_FAILED, "page must be an integer >= 1")
+    store = deps.store()
+    document = store.read(uuid)
+    if document is None:
+        return error_response(ErrorCode.NOT_FOUND, f"Document not found: {document_id}")
+    if document.doc_type not in {DocumentType.PDF, DocumentType.IMAGE}:
+        return error_response(
+            ErrorCode.VALIDATION_FAILED, f"{document.doc_type} documents have no page images"
+        )
+
+    from mcp_docs.indexing.visuals import media_store, render_page
+
+    try:
+        visual = store.get_visual(uuid, page)
+        data = None
+        if visual is not None and (
+            not visual.content_hash or visual.content_hash == document.content_hash
+        ):
+            try:
+                data = await asyncio.to_thread(media_store().read_bytes, visual.media_sha256)
+            except FileNotFoundError:
+                pass
+            else:
+                sha256, mime = visual.media_sha256, visual.mime
+                width, height = visual.width, visual.height
+        if data is None:
+            if not Path(document.path).is_file():
+                return error_response(
+                    ErrorCode.FILE_NOT_FOUND, f"Document file not found: {document.path}"
+                )
+            image = await asyncio.to_thread(render_page, document, page)
+            if image is None:
+                return error_response(
+                    ErrorCode.VALIDATION_FAILED, f"Page {page} is out of range for {document_id}"
+                )
+            data, sha256, mime = image.data, image.sha256, image.mime
+            width, height = image.width, image.height
+    except Exception as e:
+        logger.warning(f"Failed to load page {page} of {document_id}: {e}")
+        return error_response(ErrorCode.INTERNAL_ERROR, f"Page image failed: {e}")
+    return {
+        "document_id": str(uuid),
+        "page_number": page,
+        "media_sha256": sha256,
+        "mime": mime,
+        "width": width,
+        "height": height,
+        "data_base64": base64.b64encode(data).decode("ascii"),
+    }
 
 
 async def delete_document(document_id: str, *, deps: Deps = DEFAULT_DEPS) -> dict:

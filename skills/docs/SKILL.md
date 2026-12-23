@@ -13,6 +13,9 @@ docs root add ./reports --name reports
 docs root scan --all
 docs "tax return" -t pdf --tag finance -n 5
 docs search estimated payments --no-chunks --files
+docs search "diagram" --modality visual
+docs search "sunset" --image photo.png --modality all
+docs --image photo.png
 docs grep annual report --name-only
 docs similar DOC_ID -n 5
 docs chunks DOC_ID
@@ -26,6 +29,7 @@ Queries can be unquoted. To search for a command name, use `docs -- status`. Rep
 ```bash
 docs doc ls [-t TYPE] [--tag TAG] [--status STATUS] [--extraction-status STATE] [--root PATH]
 docs doc show DOC_ID                 # or: docs doc show --hash SHA256
+docs doc page-image DOC_ID --page 1 --out page.png
 docs doc tag DOC_ID TAG ...          # replace tags
 docs doc rm DOC_ID                   # unregister, keep original file
 docs root ls
@@ -39,6 +43,8 @@ docs queue wait DOC_ID [--timeout SECONDS]
 docs queue cancel DOC_ID
 docs index DOC_ID                    # reindex an extracted document
 docs index --all [--force]
+docs index --all --visuals [--force]
+docs index DOC_ID --visuals [--force]
 docs fs mv SOURCE DESTINATION
 docs fs mkdir PATH [--parents]
 docs fs rename PATH NEW_NAME
@@ -46,6 +52,14 @@ docs fs rmdir PATH [--recursive]
 ```
 
 `doc add`, `root add` and `root scan` wait for their own new or changed documents. Use `--no-wait` to leave work queued in SQLite for the next server processor startup. No CLI command drains an existing backlog. `queue wait` watches persisted state; it does not start a worker. Filesystem commands operate within registered roots. `rmdir` only removes empty directories.
+
+## Visual search
+
+Register standalone PNG, JPEG or WebP images like other documents. Visual indexing and search require an image-capable vector-core embedding profile and the `media` extra; PDF page rendering also requires the `ocr` extra and Poppler. OCR requires a separate configured vision endpoint. `--modality` selects `text` (default), `visual`, or `all` (fused rankings). With `--image`, the text query is optional and serves as a caption; the image searches visuals by default, or both modalities with `--modality all`.
+
+`DOCS_VISUAL_PAGES` selects PDF pages: `off`, `auto` (default, scanned, text-thin or image-bearing PDFs), or `all`. `DOCS_VISUAL_MAX_PAGES` limits leading pages (default 20; 0 disables PDF visuals), and `DOCS_VISUAL_DPI` controls rendering (default 110, range 50 to 300). `DOCS_SCANNED_PDF_MODE` chooses `ocr`, `visual`, or `both` (default). The PDF page policy does not apply to standalone images.
+
+`docs doc page-image` uses 1-based pages and writes image bytes only with `--out`; standalone images have one page. It serves indexed images when available and otherwise renders the source. `docs status` includes visual counts. MCP clients can use `search_documents`, `index_document_visuals`, and `get_document_page_image`.
 
 ## Glossary and hashes
 

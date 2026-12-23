@@ -11,10 +11,12 @@ from uuid import UUID
 from qdrant_client.models import (
     FieldCondition,
     Filter,
+    HasIdCondition,
     MatchAny,
     MatchValue,
     PointIdsList,
     PointStruct,
+    PointVectors,
     SparseVector,
     WriteOrdering,
 )
@@ -24,6 +26,13 @@ from vector_core import (
     QdrantStorage,
     create_hybrid_point_with_key,
 )
+from vector_core.embeddings.media import (
+    ImagePart,
+    MultimodalInput,
+    TextPart,
+    build_embedding_source,
+)
+from vector_core.indexing.points import sparse_to_qdrant
 from vector_core.storage.embedding_fragments import (
     fragment_marker,
     fragment_point,
@@ -35,6 +44,7 @@ from vector_core.utils.hashing import compute_file_hash
 from mcp_docs.embedding import EmbeddingCollection, embedding_operation
 from mcp_docs.extraction.extractor import extract_content
 from mcp_docs.indexing.chunker import DocumentChunker, chunk_document
+from mcp_docs.indexing.visuals import media_store, render_visuals, visual_pages
 from mcp_docs.models import (
     Document,
     DocumentChunk,
@@ -46,13 +56,15 @@ from mcp_docs.models import (
 )
 from mcp_docs.payload_indexes import DOCUMENT_PAYLOAD_INDEXES
 from mcp_docs.settings import settings
-from mcp_docs.storage.database import DocumentStore
+from mcp_docs.storage.database import DocumentStore, DocumentVisual
 
 logger = logging.getLogger(__name__)
 
 # Codebase ID for GlobalVocabulary registration
 DOCS_CODEBASE_ID = "docs"
 SOURCE_LAYOUT_VERSION = 2
+TEXT_POINT_TYPES = ["document", "doc_chunk"]
+VISUAL_FILTER = FieldCondition(key="modality", match=MatchValue(value="visual"))
 
 
 class DocumentIndexer(EmbeddingCollection):
@@ -67,6 +79,8 @@ class DocumentIndexer(EmbeddingCollection):
     Documents are indexed as:
     - type="document" for document-level summary
     - type="doc_chunk" for individual chunks
+    - type="doc_image" / "doc_page" (modality="visual") for a standalone image
+      or a PDF page image, under an image-capable embedding profile
     """
 
     def __init__(
@@ -165,6 +179,7 @@ class DocumentIndexer(EmbeddingCollection):
             self.collection_name,
             filter_conditions=[
                 FieldCondition(key="document_id", match=MatchValue(value=str(document_id))),
+                FieldCondition(key="type", match=MatchAny(any=TEXT_POINT_TYPES)),
             ],
             payload_fields=["content", "embedding_fragment"],
             max_results=0,
@@ -237,6 +252,8 @@ class DocumentIndexer(EmbeddingCollection):
         document_id: UUID,
         content: str,
         expected_content_hash: str | None = None,
+        *,
+        mark_indexed: bool = True,
     ) -> int:
         """
         Index a single document.
@@ -251,6 +268,7 @@ class DocumentIndexer(EmbeddingCollection):
             expected_content_hash: Registered hash of the source ``content`` was
                 extracted from. When given, the registration and the file on
                 disk must still match it, checked under the write lock.
+            mark_indexed: Leave false when publishing required visuals next.
 
         Returns:
             Number of points indexed
@@ -277,6 +295,10 @@ class DocumentIndexer(EmbeddingCollection):
                 )
             await self._verify_registered_source(document)
 
+        if document.doc_type == DocumentType.IMAGE and not await self.supports_images():
+            self.document_store.revert_failed_visuals(document.id, document.content_hash)
+            raise ValueError("Image documents require an image-capable embedding profile")
+
         summary, chunks = self._split_document(document, content)
         added = self._token_set([summary, *(chunk.content for chunk in chunks)])
         was_indexed, previous = await self._indexed_token_set(document_id)
@@ -296,17 +318,38 @@ class DocumentIndexer(EmbeddingCollection):
                 await self._revert_vocabulary_update(document_id, added)
             raise
 
-        # Update status to indexed
-        self.document_store.update(
-            document_id,
-            extraction_status=ExtractionStatus.INDEXED,
-        )
+        if mark_indexed:
+            self.document_store.update(document_id, extraction_status=ExtractionStatus.INDEXED)
         logger.info(f"Indexed document {document_id}: {len(points)} points")
 
         return len(points)
 
+    async def index_all(self, force: bool = False, *, include_visuals: bool = False) -> dict:
+        """Index text, then publish required visuals outside the text write lock."""
+        pending: list[tuple[Document, str]] = []
+        result = await self._index_all_text(force, pending)
+        # Backfill only already-indexed documents. Required jobs are still
+        # EXTRACTED, so --force cannot render them twice.
+        if include_visuals and await self.supports_images():
+            result["visuals"] = await self.index_all_visuals(force=force)
+        if pending:
+            visuals = result.setdefault("visuals", {"documents": 0, "pages": 0, "errors": None})
+            for document, attempt in pending:
+                try:
+                    written = await self.index_document_visuals(document, force=True)
+                    self.document_store.complete_visual_indexing(document, attempt)
+                except Exception as e:
+                    self.document_store.finish_indexing_attempt(document.id, attempt, str(e))
+                    visuals["errors"] = visuals["errors"] or []
+                    visuals["errors"].append(f"{document.filename}: {e}")
+                else:
+                    result["indexed"] += 1
+                    visuals["documents"] += 1
+                    visuals["pages"] += written
+        return result
+
     @embedding_operation(write=True)
-    async def index_all(self, force: bool = False) -> dict:
+    async def _index_all_text(self, force: bool, pending: list[tuple[Document, str]]) -> dict:
         """
         Index all extracted documents using two-pass GlobalVocabulary pattern.
 
@@ -339,7 +382,10 @@ class DocumentIndexer(EmbeddingCollection):
         if not force:
             indexed_hashes = await self._get_indexed_hashes()
             docs_to_index = [
-                doc for doc in docs_to_index if self._doc_hash(doc) not in indexed_hashes
+                doc
+                for doc in docs_to_index
+                if self._doc_hash(doc) not in indexed_hashes
+                or (doc.extraction_status == ExtractionStatus.EXTRACTED and doc.requires_visuals())
             ]
 
         if not docs_to_index:
@@ -358,6 +404,11 @@ class DocumentIndexer(EmbeddingCollection):
 
         for doc in docs_to_index:
             try:
+                if doc.doc_type == DocumentType.IMAGE and not await self.supports_images():
+                    self.document_store.revert_failed_visuals(doc.id, doc.content_hash)
+                    raise ExtractionError(
+                        "Image documents require an image-capable embedding profile"
+                    )
                 path = Path(doc.path)
                 if not path.exists():
                     logger.warning(f"Document file not found: {doc.path}")
@@ -381,7 +432,15 @@ class DocumentIndexer(EmbeddingCollection):
                 )
                 if doc.extraction_status == ExtractionStatus.INDEXED:
                     await self._verify_registered_source(doc)
-                if doc.doc_type in {DocumentType.TXT, DocumentType.MD}:
+                if doc.doc_type == DocumentType.PDF:
+                    doc.word_count = extracted.word_count
+                    doc.page_count = extracted.page_count
+                    if doc.requires_visuals(extracted.extraction_method) and not (
+                        await self.supports_images()
+                    ):
+                        self.document_store.revert_failed_visuals(doc.id, doc.content_hash)
+                        raise ExtractionError("PDF requires an image-capable embedding profile")
+                elif doc.doc_type in {DocumentType.TXT, DocumentType.MD}:
                     text_metadata[doc.id] = extracted
                     if doc.doc_type == DocumentType.MD and not doc.title:
                         doc.title = extracted.title
@@ -435,10 +494,11 @@ class DocumentIndexer(EmbeddingCollection):
                 await self._replace_document_points(doc.id, points)
 
                 total_points += len(points)
-                indexed_count += 1
                 logger.debug(f"Indexed {doc.filename}: {len(points)} points")
 
-                # Update status to indexed
+                if doc.requires_visuals():
+                    pending.append((doc, self.document_store.start_visual_indexing(doc)))
+                    continue
                 if doc.id in text_metadata:
                     self.document_store.update(
                         doc.id,
@@ -446,8 +506,16 @@ class DocumentIndexer(EmbeddingCollection):
                         word_count=text_metadata[doc.id].word_count,
                         extraction_status=ExtractionStatus.INDEXED,
                     )
+                elif doc.doc_type == DocumentType.PDF:
+                    self.document_store.update(
+                        doc.id,
+                        word_count=doc.word_count,
+                        page_count=doc.page_count,
+                        extraction_status=ExtractionStatus.INDEXED,
+                    )
                 else:
                     self.document_store.update(doc.id, extraction_status=ExtractionStatus.INDEXED)
+                indexed_count += 1
 
             except Exception as e:
                 logger.error(f"Failed to index document {doc.id}: {e}")
@@ -555,6 +623,8 @@ class DocumentIndexer(EmbeddingCollection):
         """
         was_indexed, tokens = await self._indexed_token_set_safe(document_id)
         deleted = await self._delete_document_points(document_id)
+        if deleted:
+            self.document_store.delete_visuals(document_id)
         if was_indexed and deleted:
             self._update_vocabulary(
                 added_tokens=[],
@@ -588,8 +658,10 @@ class DocumentIndexer(EmbeddingCollection):
 
         Returns the summary text and the chunks that will be stored, so callers
         can derive the document's vocabulary token set without embedding
-        anything.
+        anything. A standalone image has no body text, only its summary.
         """
+        if document.doc_type == DocumentType.IMAGE:
+            return self._generate_doc_summary(document), []
         chunks = chunk_document(document.id, content, document.page_count)
 
         return self._generate_doc_summary(document), chunks
@@ -805,6 +877,7 @@ class DocumentIndexer(EmbeddingCollection):
             self.collection_name,
             filter_conditions=[
                 FieldCondition(key="document_id", match=MatchValue(value=str(document_id))),
+                FieldCondition(key="type", match=MatchAny(any=TEXT_POINT_TYPES)),
             ],
             payload_fields=["content", "type", "embedding_fragment"],
             max_results=0,
@@ -948,16 +1021,31 @@ class DocumentIndexer(EmbeddingCollection):
                 await upsert_fragment_group(self.storage, self.collection_name, group)
 
         client = await self.storage.get_client()
+        # Text-only reindexing must also retire visuals from older source bytes.
+        # Keep same-hash visuals until a replacement has been prepared.
+        content_hash = (points[0].payload or {}).get("content_hash")
+        prune_types = list(TEXT_POINT_TYPES)
+        preserve = None
+        if content_hash:
+            prune_types.extend(["doc_image", "doc_page"])
+            preserve = Filter(
+                must=[
+                    VISUAL_FILTER,
+                    FieldCondition(key="content_hash", match=MatchValue(value=content_hash)),
+                ]
+            )
+        prune = Filter(
+            must=[
+                FieldCondition(key="document_id", match=MatchValue(value=str(document_id))),
+                FieldCondition(key="type", match=MatchAny(any=prune_types)),
+            ],
+            must_not=[preserve] if preserve else None,
+        )
         offset = None
         while True:
             existing, offset = await client.scroll(
                 self.collection_name,
-                scroll_filter=Filter(
-                    must=[
-                        FieldCondition(key="document_id", match=MatchValue(value=str(document_id))),
-                        FieldCondition(key="type", match=MatchAny(any=["document", "doc_chunk"])),
-                    ]
-                ),
+                scroll_filter=prune,
                 offset=offset,
                 limit=128,
                 with_payload=False,
@@ -973,8 +1061,241 @@ class DocumentIndexer(EmbeddingCollection):
                 )
             if offset is None:
                 break
+        if content_hash:
+            self.document_store.delete_stale_visuals(document_id, content_hash)
         for group in summaries:
             await upsert_fragment_group(self.storage, self.collection_name, group)
+
+    # ------------------------------------------------------------------
+    # Visual points
+    #
+    # A visual point embeds one image (a standalone image, or a rendered PDF
+    # page) with a short caption. Its multimodal source is kept in
+    # ``embedding_source`` and its pixels in the shared MediaStore, so a model
+    # swap can re-embed it. It carries no ``content``: the vocabulary
+    # contribution stays the text points' alone, and its sparse vector reuses
+    # the summary's terms (filename, title, tags), which are registered already.
+    #
+    # Rendering, normalization and embedding run before the write lock is
+    # taken; the lock covers only the point swap and the registry rows.
+    # ------------------------------------------------------------------
+
+    async def supports_images(self) -> bool:
+        """Whether the active embedding profile embeds images."""
+        await self._ensure_components()
+        assert self.embedder is not None
+        return self.embedder.supports_modality("image")
+
+    async def _visuals_current(self, document: Document, pages: list[int]) -> bool:
+        """Whether the stored visuals already cover these pages of this content."""
+        rows = self.document_store.list_visuals(document.id)
+        if [row.page_number for row in rows] != pages or any(
+            row.content_hash != document.content_hash for row in rows
+        ):
+            return False
+        async with self.collection_operation(write=False):
+            assert self.storage is not None
+            payloads = await self.storage.scroll_points(
+                self.collection_name,
+                filter_conditions=[
+                    FieldCondition(key="document_id", match=MatchValue(value=str(document.id))),
+                    VISUAL_FILTER,
+                ],
+                payload_fields=["content_hash"],
+                max_results=0,
+            )
+        return len(payloads) == len(pages) and all(
+            p.get("content_hash") == document.content_hash for p in payloads
+        )
+
+    def _visual_point(
+        self,
+        document: Document,
+        page: int,
+        part: ImagePart,
+        item: MultimodalInput,
+        vector: list[float],
+    ) -> PointStruct:
+        assert self.global_vocab is not None
+        assert self.embedder is not None
+        point_type = "doc_image" if document.doc_type == DocumentType.IMAGE else "doc_page"
+        payload = {
+            "type": point_type,
+            "modality": "visual",
+            "page_number": page,
+            "document_id": str(document.id),
+            "content_hash": document.content_hash,
+            "filename": document.filename,
+            "path": document.path,
+            "title": document.title,
+            "doc_type": document.doc_type,
+            "tags": document.tags,
+            "media_sha256": part.sha256,
+            "media_mime": part.mime,
+            "media_width": part.width,
+            "media_height": part.height,
+            "embedding_source": build_embedding_source(
+                item, prep=self.embedder.media_preprocessing
+            ),
+            "indexed_at": datetime.now(UTC).isoformat(),
+        }
+        sparse = self.global_vocab.vectorize_document(self._generate_doc_summary(document))
+        return create_hybrid_point_with_key(
+            f"{point_type}:{document.id}:{page}", vector, sparse, payload
+        )
+
+    async def index_document_visuals(
+        self, document: Document, *, force: bool = False, extraction_method: str = ""
+    ) -> int:
+        """Embed a standalone image or selected PDF pages as visual points.
+
+        Returns the number of points written. A text-only profile skips optional
+        PDF visuals but cannot index a visual-only document. Pages no longer
+        selected by the policy are removed, even without ``force``.
+        """
+        if document.doc_type not in {DocumentType.IMAGE, DocumentType.PDF}:
+            return 0
+        if not await self.supports_images():
+            if document.requires_visuals(extraction_method):
+                raise ValueError("Visual indexing requires an image-capable embedding profile")
+            return 0
+        assert self.embedder is not None
+        disabled = document.doc_type == DocumentType.PDF and (
+            settings.visual_pages == "off" or settings.visual_max_pages == 0
+        )
+        if disabled:
+            pages = []
+        else:
+            await self._verify_registered_source(document)
+            pages = await asyncio.to_thread(visual_pages, document, extraction_method)
+        if not pages and document.requires_visuals(extraction_method):
+            raise ExtractionError(f"No visual pages selected for {document.filename}")
+        if not force and await self._visuals_current(document, pages):
+            return 0
+        rendered = await asyncio.to_thread(render_visuals, document, pages) if pages else []
+        if pages and not rendered:
+            raise ExtractionError(f"Could not render any selected pages of {document.filename}")
+
+        store = media_store()
+        points: list[PointStruct] = []
+        rows: list[DocumentVisual] = []
+        for page, image in rendered:
+            part = await asyncio.to_thread(store.put_normalized, image)
+            caption = document.title or document.filename
+            if document.doc_type == DocumentType.PDF:
+                caption = f"{caption} (page {page})"
+            item = MultimodalInput((TextPart(caption), part))
+            vector = await self.embedder.embed_multimodal_single_cached(item, media_store=store)
+            points.append(self._visual_point(document, page, part, item, vector))
+            assert part.width is not None and part.height is not None
+            rows.append(
+                DocumentVisual(
+                    document_id=str(document.id),
+                    page_number=page,
+                    media_sha256=part.sha256,
+                    mime=part.mime,
+                    width=part.width,
+                    height=part.height,
+                    status="indexed",
+                    indexed_at=datetime.now(UTC).isoformat(),
+                    content_hash=document.content_hash,
+                )
+            )
+
+        if not disabled:
+            await self._verify_registered_source(document)
+        async with self.collection_operation(write=True):
+            current = self.document_store.read(document.id)
+            if (
+                current is None
+                or current.content_hash != document.content_hash
+                or current.path != document.path
+                or current.tags != document.tags
+                or current.title != document.title
+                or current.filename != document.filename
+            ):
+                raise SourceChangedError("Document changed while its visuals were prepared")
+            await self.ensure_collection()
+            assert self.storage is not None
+            if points:
+                await self.storage.upsert_batch(self.collection_name, points)
+            client = await self.storage.get_client()
+            keep: list[int | str | UUID] = [point.id for point in points]
+            await client.delete(
+                self.collection_name,
+                points_selector=Filter(
+                    must=[
+                        FieldCondition(key="document_id", match=MatchValue(value=str(document.id))),
+                        VISUAL_FILTER,
+                    ],
+                    must_not=[HasIdCondition(has_id=keep)] if keep else None,
+                ),
+                wait=True,
+                ordering=WriteOrdering.STRONG,
+            )
+            self.document_store.replace_visuals(document.id, rows)
+        logger.info(f"Indexed {len(points)} visuals for document {document.id}")
+        return len(points)
+
+    async def index_all_visuals(self, *, force: bool = False) -> dict:
+        """Visually index every indexed PDF and standalone image."""
+        documents = pages = 0
+        errors: list[str] = []
+        for document in self.document_store.iter_all(extraction_status=ExtractionStatus.INDEXED):
+            if document.doc_type not in {DocumentType.IMAGE, DocumentType.PDF}:
+                continue
+            try:
+                written = await self.index_document_visuals(document, force=force)
+            except Exception as e:
+                if document.requires_visuals() and not isinstance(e, SourceChangedError):
+                    self.document_store.revert_failed_visuals(document.id, document.content_hash)
+                logger.warning(f"Visual indexing failed for {document.filename}: {e}")
+                errors.append(f"{document.filename}: {e}")
+                continue
+            if written:
+                documents += 1
+                pages += written
+        return {"documents": documents, "pages": pages, "errors": errors or None}
+
+    async def _refresh_visual_sparse(self, document: Document) -> None:
+        """Re-derive visual points' sparse vectors from the current summary terms."""
+        assert self.storage is not None
+        assert self.global_vocab is not None
+        try:
+            client = await self.storage.get_client()
+            condition = Filter(
+                must=[
+                    FieldCondition(key="document_id", match=MatchValue(value=str(document.id))),
+                    VISUAL_FILTER,
+                ]
+            )
+            offset = None
+            sparse = None
+            while True:
+                records, offset = await client.scroll(
+                    self.collection_name,
+                    scroll_filter=condition,
+                    offset=offset,
+                    limit=256,
+                    with_payload=False,
+                    with_vectors=False,
+                )
+                if records:
+                    if sparse is None:
+                        sparse = sparse_to_qdrant(
+                            self.global_vocab.vectorize_document(
+                                self._generate_doc_summary(document)
+                            )
+                        )
+                    await client.update_vectors(
+                        self.collection_name,
+                        points=[PointVectors(id=r.id, vector={"sparse": sparse}) for r in records],
+                        wait=True,
+                    )
+                if offset is None:
+                    break
+        except Exception as e:
+            logger.warning(f"Failed to refresh visual points for document {document.id}: {e}")
 
     @embedding_operation(write=True)
     async def update_document_path_in_index(self, document_id: UUID, new_path: str) -> None:
@@ -1039,6 +1360,7 @@ class DocumentIndexer(EmbeddingCollection):
             logger.warning(f"Failed to update tags payload for document {document_id}: {e}")
 
         await self._refresh_indexed_summary(document)
+        await self._refresh_visual_sparse(document)
 
     @embedding_operation(write=True)
     async def update_document_filename_in_index(self, document: Document) -> None:
@@ -1079,6 +1401,7 @@ class DocumentIndexer(EmbeddingCollection):
             logger.warning(f"Failed to update filename payload for document {document_id}: {e}")
 
         await self._refresh_indexed_summary(document)
+        await self._refresh_visual_sparse(document)
 
     @embedding_operation(write=True)
     async def update_paths_batch_in_index(self, old_prefix: str, new_prefix: str) -> int:

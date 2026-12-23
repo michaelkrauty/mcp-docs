@@ -66,10 +66,10 @@ class FakeStorage:
         for point_id in points_selector.points:
             self.points.pop(point_id, None)
 
-    async def scroll(self, collection, scroll_filter=None, offset=None, limit=128, **kwargs):
+    def _filtered(self, scroll_filter):
         from qdrant_client.local.payload_filters import check_filter
 
-        points = [
+        return [
             point
             for point in self.points.values()
             if scroll_filter is None
@@ -80,6 +80,9 @@ class FakeStorage:
                 dict.fromkeys(point.vector, True) if isinstance(point.vector, dict) else {},
             )
         ]
+
+    async def scroll(self, collection, scroll_filter=None, offset=None, limit=128, **kwargs):
+        points = self._filtered(scroll_filter)
         start = offset or 0
         end = min(start + limit, len(points))
         return points[start:end], end if end < len(points) else None
@@ -101,12 +104,8 @@ class FakeStorage:
         limit: int = 5000,
         max_results: int | None = None,
     ) -> list[dict[str, Any]]:
-        wanted = {c.key: c.match.value for c in (filter_conditions or [])}  # type: ignore[union-attr]
-        matches = [
-            dict(point.payload or {})
-            for point in self.points.values()
-            if all((point.payload or {}).get(key) == value for key, value in wanted.items())
-        ]
+        points = self._filtered(Filter(must=filter_conditions))
+        matches = [dict(point.payload or {}) for point in points]
         if payload_fields is not None:
             matches = [{k: p[k] for k in payload_fields if k in p} for p in matches]
         return matches

@@ -1,6 +1,9 @@
 """Search operations: hybrid, keyword, similarity, and chunk listing."""
 
+import asyncio
 import logging
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, cast
 
 from qdrant_client.models import FieldCondition, Filter, MatchAny, MatchPhrase, MatchValue
 from vector_core import parse_uuid_or_none, validate_limit
@@ -10,35 +13,83 @@ from mcp_docs.models import DocumentNotFoundError
 from mcp_docs.ops._common import DEFAULT_DEPS, Deps
 from mcp_docs.ops._validation import validate_doc_type
 
+if TYPE_CHECKING:
+    from mcp_docs.search.engine import Modality
+
 logger = logging.getLogger(__name__)
+
+MODALITIES: tuple[Literal["text", "visual", "all"], ...] = ("text", "visual", "all")
+MAX_QUERY_IMAGE_BYTES = 50 * 1024 * 1024
 
 
 async def search_documents(
-    query: str,
+    query: str = "",
     limit: int = 10,
     doc_type: str | None = None,
     tags: list[str] | None = None,
     include_chunks: bool = True,
+    modality: str = "text",
+    image_path: str | None = None,
     *,
     deps: Deps = DEFAULT_DEPS,
 ) -> list[dict] | dict:
-    """Search documents using hybrid semantic search."""
-    if not query.strip():
+    """Search documents using hybrid semantic search, by text, image, or both."""
+    if modality not in MODALITIES:
+        return error_response(
+            ErrorCode.VALIDATION_FAILED,
+            f"Invalid modality: {modality}. Valid values: {', '.join(MODALITIES)}",
+        )
+    if image_path is None and not query.strip():
         return error_response(ErrorCode.VALIDATION_FAILED, "Search query cannot be blank")
     doc_type_value, doc_type_error = validate_doc_type(doc_type)
     if doc_type_error is not None:
         return doc_type_error
 
-    engine = await deps.search_engine()
+    image = None
+    engine = None
+    if image_path is not None:
+        path = Path(image_path).expanduser()
+        if not image_path.strip() or not path.is_file():
+            return error_response(
+                ErrorCode.VALIDATION_FAILED, f"Query image is not a readable file: {image_path}"
+            )
+        engine = await deps.search_engine()
+        if not await engine.supports_images():
+            return error_response(
+                ErrorCode.VALIDATION_FAILED,
+                "Visual search requires an image-capable embedding profile",
+            )
+        try:
+            if path.stat().st_size > MAX_QUERY_IMAGE_BYTES:
+                return error_response(
+                    ErrorCode.VALIDATION_FAILED, "Query image exceeds the 50 MiB size limit"
+                )
+        except OSError as e:
+            return error_response(ErrorCode.VALIDATION_FAILED, f"Cannot read query image: {e}")
+        from mcp_docs.indexing.visuals import normalize
+
+        try:
+            # Query images stay in memory; only indexed images enter the MediaStore.
+            image = await asyncio.to_thread(normalize, path)
+        except (OSError, ValueError, ImportError) as e:
+            return error_response(ErrorCode.VALIDATION_FAILED, f"Cannot read query image: {e}")
+
+    if engine is None:
+        engine = await deps.search_engine()
     limit = validate_limit(limit)
 
-    results = await engine.search(
-        query=query,
-        limit=limit,
-        doc_type=doc_type_value,
-        tags=tags,
-        include_chunks=include_chunks,
-    )
+    try:
+        results = await engine.search(
+            query=query,
+            limit=limit,
+            doc_type=doc_type_value,
+            tags=tags,
+            include_chunks=include_chunks,
+            modality=cast("Modality", modality),
+            image=image,
+        )
+    except ValueError as e:
+        return error_response(ErrorCode.VALIDATION_FAILED, str(e))
 
     return [r.to_dict() for r in results]
 

@@ -20,6 +20,7 @@ from mcp_docs.models import (
     DocumentSummary,
     DocumentType,
     ExtractionStatus,
+    SourceChangedError,
 )
 from mcp_docs.settings import settings
 
@@ -38,6 +39,20 @@ class ProcessingSnapshot(NamedTuple):
     indexing: bool
 
 
+class DocumentVisual(NamedTuple):
+    """One indexed page image (or standalone image) of a document."""
+
+    document_id: str
+    page_number: int
+    media_sha256: str
+    mime: str
+    width: int
+    height: int
+    status: str
+    indexed_at: str
+    content_hash: str = ""
+
+
 class DocumentStore(ThreadSafeSQLiteStore):
     """
     SQLite-based document storage with thread-safe operations.
@@ -53,6 +68,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
     - documents: Core document metadata
     - document_tags: Tags (one-to-many with documents)
     - document_roots: Scanned root directories
+    - document_visuals: Indexed page images and standalone images
     """
 
     # Column list shared by list_summaries and iter_summaries so both build
@@ -146,6 +162,29 @@ class DocumentStore(ThreadSafeSQLiteStore):
                 file_count INTEGER DEFAULT 0
             )
         """)
+
+        # Visual embeddings: one row per indexed page image or standalone image.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS document_visuals (
+                document_id TEXT NOT NULL,
+                page_number INTEGER NOT NULL,
+                media_sha256 TEXT NOT NULL,
+                mime TEXT NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'indexed',
+                indexed_at TEXT NOT NULL,
+                content_hash TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (document_id, page_number),
+                FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+            )
+        """)
+
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(document_visuals)")}
+        if "content_hash" not in columns:
+            conn.execute(
+                "ALTER TABLE document_visuals ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''"
+            )
 
         # Indexes
         conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(content_hash)")
@@ -460,6 +499,49 @@ class DocumentStore(ThreadSafeSQLiteStore):
                 )
         return token
 
+    def start_visual_indexing(self, document: Document) -> str:
+        """Keep manual and recovery jobs pending like an automatic indexing attempt."""
+        conn = self._get_conn()
+        token = str(uuid4())
+        with conn:
+            cursor = conn.execute(
+                "UPDATE documents SET extraction_status = 'extracted', indexed_at = ?, "
+                "word_count = ?, page_count = ? WHERE id = ? AND content_hash = ? "
+                "AND extraction_status IN ('extracted', 'indexed')",
+                (
+                    datetime.now(UTC).isoformat(),
+                    document.word_count,
+                    document.page_count,
+                    str(document.id),
+                    document.content_hash,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise SourceChangedError("Document changed before visual indexing")
+            conn.execute(
+                "INSERT OR REPLACE INTO automatic_indexing(document_id, token) VALUES (?, ?)",
+                (str(document.id), token),
+            )
+        return token
+
+    def complete_visual_indexing(self, document: Document, attempt: str) -> None:
+        """Publish completion only for the version and attempt that wrote the visuals."""
+        conn = self._get_conn()
+        with conn:
+            cursor = conn.execute(
+                "UPDATE documents SET extraction_status = 'indexed', indexed_at = ? "
+                "WHERE id = ? AND content_hash = ? AND extraction_status = 'extracted' "
+                "AND EXISTS (SELECT 1 FROM automatic_indexing WHERE document_id = documents.id "
+                "AND token = ?)",
+                (datetime.now(UTC).isoformat(), str(document.id), document.content_hash, attempt),
+            )
+            if cursor.rowcount != 1:
+                raise SourceChangedError("Document changed during visual indexing")
+            conn.execute(
+                "DELETE FROM automatic_indexing WHERE document_id = ? AND token = ?",
+                (str(document.id), attempt),
+            )
+
     def finish_indexing_attempt(self, document_id: UUID, attempt: str, error: str | None) -> None:
         """Only the current attempt can resolve its automatic indexing marker."""
         conn = self._get_conn()
@@ -574,6 +656,117 @@ class DocumentStore(ThreadSafeSQLiteStore):
         conn = self._get_conn()
         conn.execute("DELETE FROM documents WHERE id = ?", (str(document_id),))
         conn.commit()
+
+    def upsert_visual(
+        self,
+        document_id: UUID,
+        page_number: int,
+        *,
+        media_sha256: str,
+        mime: str,
+        width: int,
+        height: int,
+        status: str = "indexed",
+        content_hash: str = "",
+    ) -> None:
+        """Record one indexed visual, replacing any previous row for that page."""
+        conn = self._get_conn()
+        with conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO document_visuals (document_id, page_number, "
+                "media_sha256, mime, width, height, status, indexed_at, content_hash) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    str(document_id),
+                    page_number,
+                    media_sha256,
+                    mime,
+                    width,
+                    height,
+                    status,
+                    datetime.now(UTC).isoformat(),
+                    content_hash,
+                ),
+            )
+
+    def replace_visuals(self, document_id: UUID, rows: list[DocumentVisual]) -> None:
+        """Replace all visuals atomically, rejecting rows for another document."""
+        if any(row.document_id != str(document_id) for row in rows):
+            raise ValueError("Visual document ID does not match")
+        conn = self._get_conn()
+        with conn:
+            conn.execute("DELETE FROM document_visuals WHERE document_id = ?", (str(document_id),))
+            conn.executemany(
+                "INSERT INTO document_visuals (document_id, page_number, media_sha256, mime, "
+                "width, height, status, indexed_at, content_hash) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+
+    def delete_stale_visuals(self, document_id: UUID, content_hash: str) -> int:
+        """Delete visual rows belonging to other content versions."""
+        conn = self._get_conn()
+        with conn:
+            cursor = conn.execute(
+                "DELETE FROM document_visuals WHERE document_id = ? AND content_hash != ?",
+                (str(document_id), content_hash),
+            )
+        return int(cursor.rowcount)
+
+    def revert_failed_visuals(self, document_id: UUID, content_hash: str) -> bool:
+        """Revert indexing only if the document is still the same version."""
+        conn = self._get_conn()
+        with conn:
+            cursor = conn.execute(
+                "UPDATE documents SET extraction_status = ?, indexed_at = ? "
+                "WHERE id = ? AND content_hash = ? AND extraction_status = ?",
+                (
+                    ExtractionStatus.EXTRACTED.value,
+                    datetime.now(UTC).isoformat(),
+                    str(document_id),
+                    content_hash,
+                    ExtractionStatus.INDEXED.value,
+                ),
+            )
+        return bool(cursor.rowcount)
+
+    def get_visual(self, document_id: UUID, page_number: int) -> DocumentVisual | None:
+        """The recorded visual for one page, if any."""
+        row = (
+            self._get_conn()
+            .execute(
+                "SELECT * FROM document_visuals WHERE document_id = ? AND page_number = ?",
+                (str(document_id), page_number),
+            )
+            .fetchone()
+        )
+        return DocumentVisual(*row) if row else None
+
+    def list_visuals(self, document_id: UUID) -> list[DocumentVisual]:
+        """Every recorded visual of a document, in page order."""
+        rows = self._get_conn().execute(
+            "SELECT * FROM document_visuals WHERE document_id = ? ORDER BY page_number",
+            (str(document_id),),
+        )
+        return [DocumentVisual(*row) for row in rows]
+
+    def delete_visuals(self, document_id: UUID) -> int:
+        """Forget every recorded visual of a document."""
+        conn = self._get_conn()
+        with conn:
+            cursor = conn.execute(
+                "DELETE FROM document_visuals WHERE document_id = ?", (str(document_id),)
+            )
+        return int(cursor.rowcount)
+
+    def count_visuals(self) -> dict[str, int]:
+        """Visual totals: indexed pages and the documents they belong to."""
+        pages, documents = (
+            self._get_conn()
+            .execute("SELECT COUNT(*), COUNT(DISTINCT document_id) FROM document_visuals")
+            .fetchone()
+        )
+        return {"pages": int(pages), "documents": int(documents)}
 
     def query(
         self,

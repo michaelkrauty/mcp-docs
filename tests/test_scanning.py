@@ -3,6 +3,7 @@
 import os
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
@@ -48,6 +49,56 @@ def document_root(temp_dir: Path) -> Path:
 
 class TestDocumentScanner:
     """Tests for DocumentScanner."""
+
+    @pytest.mark.asyncio
+    async def test_text_only_scan_preserves_existing_images(
+        self, store: DocumentStore, temp_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root_path = temp_dir / "images"
+        root_path.mkdir()
+        existing = root_path / "existing.png"
+        missing = root_path / "missing.jpg"
+        existing.write_bytes(b"existing image")
+        missing.write_bytes(b"missing image")
+        root = store.add_root(str(root_path))
+        scanner = DocumentScanner(store)
+        monkeypatch.setattr(
+            "mcp_docs.scanning.scanner.settings",
+            SimpleNamespace(embedding_modalities=["text", "image"]),
+        )
+        await scanner.scan_root(root)
+        registered = {doc.path: doc for doc in store.iter_summaries(document_root=root.path)}
+        existing_doc = registered[str(existing.resolve())]
+        missing_doc = registered[str(missing.resolve())]
+
+        missing.unlink()
+        new_image = root_path / "new.webp"
+        new_image.write_bytes(b"new image")
+        monkeypatch.setattr(
+            "mcp_docs.scanning.scanner.settings",
+            SimpleNamespace(embedding_modalities=["text"]),
+        )
+        deleted_ids: list[UUID] = []
+        enqueued_ids: list[UUID] = []
+
+        async def delete_callback(doc_id: UUID) -> None:
+            deleted_ids.append(doc_id)
+
+        async def enqueue_callback(doc_id: UUID, path: Path) -> None:
+            enqueued_ids.append(doc_id)
+
+        result = await scanner.scan_root(root, enqueue_callback, delete_callback)
+
+        assert result.complete
+        assert result.files_new == 0
+        assert result.files_deleted == 1
+        assert deleted_ids == [missing_doc.id]
+        assert enqueued_ids == []
+        assert store.read(existing_doc.id).status != DocumentStatus.DELETED
+        assert store.read(missing_doc.id).status == DocumentStatus.DELETED
+        assert str(new_image.resolve()) not in {
+            doc.path for doc in store.iter_summaries(document_root=root.path)
+        }
 
     def test_is_supported(self, store: DocumentStore) -> None:
         """is_supported correctly identifies supported extensions."""

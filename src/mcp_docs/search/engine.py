@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 from dataclasses import dataclass
+from typing import Literal, cast
 from uuid import UUID
 
 from qdrant_client.models import FieldCondition, Filter, MatchAny, MatchValue
@@ -13,6 +14,9 @@ from vector_core import (
     QdrantStorage,
 )
 from vector_core.embeddings.global_vocab import GlobalVocabulary
+from vector_core.embeddings.media import ImagePart, MultimodalInput, NormalizedImage, TextPart
+from vector_core.embeddings.sparse import SparseVector
+from vector_core.search.rank_fusion import reciprocal_rank_fusion
 from vector_core.storage.embedding_fragments import is_derived_fragment
 from vector_core.storage.embedding_sources import stored_embedding_text
 
@@ -22,6 +26,27 @@ from mcp_docs.payload_indexes import KEYWORD_SEARCH_INDEXES
 from mcp_docs.settings import settings
 
 logger = logging.getLogger(__name__)
+
+Modality = Literal["text", "visual", "all"]
+TEXT_TYPES = FieldCondition(key="type", match=MatchAny(any=["document", "doc_chunk"]))
+VISUAL_MODALITY = FieldCondition(key="modality", match=MatchValue(value="visual"))
+VISUAL_FILTERS = [
+    FieldCondition(key="type", match=MatchAny(any=["doc_image", "doc_page"])),
+    VISUAL_MODALITY,
+]
+# Exclude visuals rather than requiring modality=text: legacy text points omit it.
+TEXT_FILTERS: list[FieldCondition | Filter] = [TEXT_TYPES, Filter(must_not=[VISUAL_MODALITY])]
+NO_SPARSE = SparseVector(indices=[], values=[])
+
+
+def _caption(payload: dict) -> str:
+    """The text part a visual point was embedded with."""
+    source = payload.get("embedding_source")
+    parts = source.get("parts") if isinstance(source, dict) else None
+    for part in parts if isinstance(parts, list) else []:
+        if isinstance(part, dict) and part.get("type") == "text":
+            return str(part.get("text", ""))
+    return ""
 
 
 def _matched_payload(payload: dict, query: str | None = None) -> dict:
@@ -77,7 +102,7 @@ class SearchResult:
     document_id: UUID
     score: float
     content: str
-    point_type: str  # "document" or "doc_chunk"
+    point_type: str  # document, doc_chunk, doc_image or doc_page
     filename: str
     path: str
     title: str | None
@@ -90,6 +115,9 @@ class SearchResult:
     embedding_span: dict[str, int] | None = None
     evidence_span: dict[str, int] | None = None
     evidence_kind: str | None = None
+    modality: str | None = None
+    page_number: int | None = None
+    media_sha256: str | None = None
 
     def to_dict(self) -> dict:
         """Convert to dictionary."""
@@ -116,6 +144,12 @@ class SearchResult:
             result["embedding_span"] = self.embedding_span
             result["evidence_span"] = self.evidence_span
             result["evidence_kind"] = self.evidence_kind
+        if self.modality is not None:
+            result["modality"] = self.modality
+        if self.page_number is not None:
+            result["page_number"] = self.page_number
+        if self.media_sha256 is not None:
+            result["media_sha256"] = self.media_sha256
         return result
 
 
@@ -174,6 +208,12 @@ class DocumentSearchEngine(EmbeddingCollection):
         if self._searcher is None:
             self._searcher = HybridSearcher(storage=self.storage)
 
+    async def supports_images(self) -> bool:
+        """Whether the active embedding profile embeds images."""
+        await self._ensure_components()
+        assert self.embedder is not None
+        return self.embedder.supports_modality("image")
+
     @property
     def collection_name(self) -> str:
         """Get collection name."""
@@ -207,54 +247,156 @@ class DocumentSearchEngine(EmbeddingCollection):
         doc_type: str | None = None,
         tags: list[str] | None = None,
         include_chunks: bool = True,
+        modality: Modality = "text",
+        image: NormalizedImage | None = None,
     ) -> list[SearchResult]:
         """
         Search documents with hybrid search.
 
         Args:
-            query: Natural language search query
+            query: Natural language search query (may be blank with ``image``)
             limit: Maximum results to return
             doc_type: Filter by document type
             tags: Filter by tags (document must have ALL tags)
             include_chunks: If True, return matching passages and auxiliary metadata.
                 If False, group content matches into one result per document.
+            modality: "text" searches text points, "visual" page images and
+                standalone images, "all" both, fused by rank. With ``image``,
+                "text" means visual.
+            image: A normalized query image, embedded with ``query`` as its caption.
 
         Returns:
             List of SearchResult ordered by relevance
+
+        Raises:
+            ValueError: For a blank text query, or visual search under a text-only profile
         """
         await self._ensure_components()
+        assert self.embedder is not None
 
-        if not query.strip():
+        if image is None and not query.strip():
             raise ValueError("Search query cannot be blank")
+        images = (image is not None or modality != "text") and self.embedder.supports_modality(
+            "image"
+        )
+        if (image is not None or modality == "visual") and not images:
+            raise ValueError("Visual search requires an image-capable embedding profile")
 
-        # Build filter conditions
-        filter_conditions: list[FieldCondition] = [
-            FieldCondition(key="type", match=MatchAny(any=["document", "doc_chunk"]))
-        ]
-
+        filter_conditions: list[FieldCondition] = []
         if doc_type:
             filter_conditions.append(
                 FieldCondition(key="doc_type", match=MatchValue(value=doc_type))
             )
-
         if tags:
             for tag in _normalize_tag_filters(tags):
                 filter_conditions.append(FieldCondition(key="tags", match=MatchValue(value=tag)))
 
-        # Generate query vectors
-        assert self.embedder is not None
-        dense_vector = await self.embedder.embed_single_cached(query, role="query")
-        sparse_vector = self.global_vocab.vectorize_query(query)
+        if image is not None:
+            parts: list[TextPart | ImagePart] = [TextPart(query)] if query.strip() else []
+            parts.append(ImagePart(image.sha256, image.mime, image.width, image.height))
+            dense = await self.embedder.embed_multimodal_single(
+                MultimodalInput(tuple(parts)),
+                is_query=True,
+                inline_bytes={image.sha256: image.data},
+            )
+            lists = [
+                await self._query(
+                    dense,
+                    NO_SPARSE,
+                    [*VISUAL_FILTERS, *filter_conditions],
+                    limit,
+                    include_chunks,
+                    query,
+                    sparse_weight=0.0,
+                )
+            ]
+            if modality == "all":
+                lists.append(
+                    await self._query(
+                        dense,
+                        NO_SPARSE,
+                        [*TEXT_FILTERS, *filter_conditions],
+                        limit,
+                        include_chunks,
+                        query,
+                        sparse_weight=0.0,
+                    )
+                )
+            return self._fuse(lists, limit, include_chunks)
 
-        # Perform hybrid search using HybridSearcher
+        sparse = self.global_vocab.vectorize_query(query)
+        lists = []
+        if modality in ("text", "all"):
+            dense = await self.embedder.embed_single_cached(query, role="query")
+            lists.append(
+                await self._query(
+                    dense, sparse, [*TEXT_FILTERS, *filter_conditions], limit, include_chunks, query
+                )
+            )
+        if modality in ("visual", "all") and images:
+            dense = await self.embedder.embed_single_cached(
+                query, role="query", instruction=settings.embedding_visual_query_instruction or None
+            )
+            lists.append(
+                await self._query(
+                    dense,
+                    sparse,
+                    [*VISUAL_FILTERS, *filter_conditions],
+                    limit,
+                    include_chunks,
+                    query,
+                )
+            )
+        return self._fuse(lists, limit, include_chunks)
+
+    @staticmethod
+    def _fuse(
+        lists: list[list[SearchResult]], limit: int, include_chunks: bool
+    ) -> list[SearchResult]:
+        """Fuse per-modality rankings by rank, since their scores are not comparable."""
+        if len(lists) == 1:
+            return lists[0]
+
+        def key(result: SearchResult) -> tuple:
+            if not include_chunks:
+                return (str(result.document_id),)
+            return (
+                str(result.document_id),
+                result.point_type,
+                result.chunk_index,
+                result.page_number,
+                result.char_start,
+            )
+
+        fused = reciprocal_rank_fusion(lists, key=key, limit=limit)
+        results = []
+        for entry in fused:
+            entry.item.score = entry.score
+            results.append(entry.item)
+        return results
+
+    async def _query(
+        self,
+        dense_vector: list[float],
+        sparse_vector: SparseVector,
+        filter_conditions: list[FieldCondition | Filter],
+        limit: int,
+        include_chunks: bool,
+        query: str,
+        sparse_weight: float | None = None,
+    ) -> list[SearchResult]:
+        """Run one ranked search over the active collection."""
         if self._searcher is None:
             raise RuntimeError("Search engine not initialized. Call _ensure_components() first.")
         results = await self._searcher.search(
             collection=self.collection_name,
             dense_query=dense_vector,
             sparse_query=sparse_vector,
-            filter_conditions=filter_conditions if filter_conditions else None,
+            # vector-core 1.14 passes these directly to Filter.must, which accepts
+            # nested filters as well as the annotated field conditions.
+            filter_conditions=cast(list[FieldCondition], filter_conditions),
             limit=limit,
+            sparse_weight=sparse_weight,
             group_by=None if include_chunks else "document_id",
         )
 
@@ -272,7 +414,7 @@ class DocumentSearchEngine(EmbeddingCollection):
                 SearchResult(
                     document_id=doc_id,
                     score=result.score,
-                    content=payload.get("content", ""),
+                    content=payload.get("content") or _caption(payload),
                     point_type=payload.get("type", "unknown"),
                     filename=payload.get("filename", ""),
                     path=payload.get("path", ""),
@@ -286,6 +428,9 @@ class DocumentSearchEngine(EmbeddingCollection):
                     embedding_span=payload.get("embedding_span"),
                     evidence_span=payload.get("evidence_span"),
                     evidence_kind=payload.get("evidence_kind"),
+                    modality=payload.get("modality"),
+                    page_number=payload.get("page_number"),
+                    media_sha256=payload.get("media_sha256"),
                 )
             )
 
