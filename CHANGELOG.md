@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.9.1] - 2026-12-22
+
+### Fixed
+
+- Skip hidden subdirectories (names starting with `.`) and package/cache noise directories (`node_modules`, `__pycache__`) during recursive document root scans while still allowing an explicitly registered hidden root directory.
+
 ## [1.9.0] - 2026-12-22
 
 ### Added
