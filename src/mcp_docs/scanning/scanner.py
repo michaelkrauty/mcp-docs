@@ -40,6 +40,13 @@ SUPPORTED_EXTENSIONS = {
 # Standalone images, discovered only under an image-capable embedding profile.
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 
+# Non-hidden subdirectory names skipped during recursive root scans.
+# Hidden subdirectories (names starting with ".") are also skipped.
+IGNORED_DIRECTORIES = frozenset({
+    "node_modules",
+    "__pycache__",
+})
+
 # Maximum number of errors to collect (prevents memory exhaustion)
 MAX_ERRORS = 1000
 
@@ -214,6 +221,15 @@ class DocumentScanner:
                     # self.recursive in the condition preserves the instance-level
                     # override for direct callers of DocumentScanner.
                     dirnames[:] = []
+                else:
+                    # Skip hidden subdirectories (e.g., .git, .venv) and package
+                    # or cache noise directories without blocking an explicit
+                    # hidden root path.
+                    dirnames[:] = [
+                        name
+                        for name in dirnames
+                        if not name.startswith(".") and name not in IGNORED_DIRECTORIES
+                    ]
 
         # Scan directory
         try:

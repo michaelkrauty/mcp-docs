@@ -715,6 +715,112 @@ class TestIncompleteScanDeletionSafety:
         assert results[0].complete is False
 
 
+class TestIgnoredDirectories:
+    """Tests for skipping hidden and package/cache directories during scans."""
+
+    @pytest.mark.asyncio
+    async def test_scan_root_skips_hidden_and_ignored_directories(
+        self,
+        store: DocumentStore,
+        tmp_path: Path,
+    ) -> None:
+        """Recursive scans skip hidden subdirectories and package/cache noise dirs."""
+        root_dir = tmp_path / "corpus"
+        root_dir.mkdir()
+        (root_dir / "keep.md").write_text("visible document")
+        (root_dir / "sub").mkdir()
+        (root_dir / "sub" / "nested.txt").write_text("visible nested document")
+
+        for rel in (
+            ".git/README.md",
+            ".hidden/nested/secret.txt",
+            "node_modules/pkg/README.md",
+            "sub/node_modules/other/guide.md",
+            "__pycache__/notes.txt",
+        ):
+            p = root_dir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(f"ignored content for {rel}")
+
+        unreadable = root_dir / ".hidden" / "locked"
+        unreadable.mkdir(parents=True, exist_ok=True)
+        unreadable.chmod(0o000)
+        try:
+            root = store.add_root(str(root_dir))
+            scanner = DocumentScanner(store, recursive=True)
+            result = await scanner.scan_root(root)
+        finally:
+            unreadable.chmod(0o755)
+
+        assert result.complete is True
+        assert result.errors == []
+        assert result.files_found == 2
+        assert result.files_new == 2
+        registered = sorted(Path(d.path).name for d in store.iter_summaries())
+        assert registered == ["keep.md", "nested.txt"]
+
+    @pytest.mark.asyncio
+    async def test_scan_root_allows_hidden_root_directory(
+        self,
+        store: DocumentStore,
+        tmp_path: Path,
+    ) -> None:
+        """An explicitly registered hidden root directory is still scanned."""
+        hidden_root = tmp_path / ".private_docs"
+        hidden_root.mkdir()
+        (hidden_root / "top.md").write_text("top level")
+        (hidden_root / "notes").mkdir()
+        (hidden_root / "notes" / "child.txt").write_text("nested child")
+        (hidden_root / ".internal").mkdir()
+        (hidden_root / ".internal" / "skip.md").write_text("skipped child")
+
+        root = store.add_root(str(hidden_root))
+        scanner = DocumentScanner(store, recursive=True)
+        result = await scanner.scan_root(root)
+
+        assert result.complete is True
+        assert result.files_found == 2
+        registered = sorted(Path(d.path).name for d in store.iter_summaries())
+        assert registered == ["child.txt", "top.md"]
+
+    @pytest.mark.asyncio
+    async def test_scan_root_reconciles_existing_docs_in_ignored_directories(
+        self,
+        store: DocumentStore,
+        tmp_path: Path,
+    ) -> None:
+        """Previously registered files under now-ignored dirs are reconciled as deleted."""
+        root_dir = tmp_path / "corpus"
+        root_dir.mkdir()
+        keep = root_dir / "keep.md"
+        keep.write_text("keep")
+        ignored = root_dir / "node_modules" / "pkg" / "README.md"
+        ignored.parent.mkdir(parents=True)
+        ignored.write_text("package readme")
+
+        root = store.add_root(str(root_dir))
+        store.register(path=keep, content_hash="h-keep", document_root=root.path)
+        ignored_doc = store.register(
+            path=ignored, content_hash="h-ignored", document_root=root.path
+        )
+
+        deleted_ids: list[str] = []
+
+        async def on_delete(doc_id) -> None:
+            deleted_ids.append(str(doc_id))
+
+        scanner = DocumentScanner(store, recursive=True)
+        result = await scanner.scan_root(root, delete_callback=on_delete)
+
+        assert result.complete is True
+        assert result.files_found == 1
+        assert result.files_deleted == 1
+        assert deleted_ids == [str(ignored_doc.id)]
+        refreshed = store.read(ignored_doc.id)
+        assert refreshed is not None
+        assert refreshed.status == DocumentStatus.DELETED
+
+
 class TestScanResult:
     """Tests for ScanResult."""
 
