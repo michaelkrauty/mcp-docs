@@ -86,9 +86,20 @@ async def test_stdio_entrypoint_supports_modern_and_legacy_wire_protocols(
         await assert_safe_tool_dispatch(client)
 
 
-def test_expected_tools_include_visual_operations() -> None:
-    assert len(EXPECTED_TOOLS) == len(set(EXPECTED_TOOLS)) == 39
-    assert {"get_document_page_image", "index_document_visuals"} <= set(EXPECTED_TOOLS)
+def test_tool_surface() -> None:
+    assert sorted(EXPECTED_TOOLS) == [
+        "delete_document",
+        "get_document",
+        "get_document_page_image",
+        "get_status",
+        "index_documents",
+        "keyword_search",
+        "list_documents",
+        "manage_roots",
+        "register_document",
+        "search_documents",
+        "update_document_tags",
+    ]
 
 
 @pytest.mark.asyncio
@@ -119,20 +130,61 @@ async def test_page_image_mcp_content(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "document_id,force", [(None, False), (None, True), ("doc", False), ("doc", True)]
+    ("tool", "arguments", "operation", "args", "kwargs"),
+    [
+        (
+            "index_documents",
+            {"visuals": True},
+            "indexing.index_document_visuals",
+            (None,),
+            {"force": False},
+        ),
+        (
+            "index_documents",
+            {"document_id": "doc", "visuals": True, "force": True},
+            "indexing.index_document_visuals",
+            ("doc",),
+            {"force": True},
+        ),
+        ("index_documents", {"document_id": "doc"}, "indexing.index_document", ("doc",), {}),
+        ("index_documents", {"force": True}, "indexing.index_all_documents", (), {"force": True}),
+        ("manage_roots", {}, "roots.list_document_roots", (), {}),
+        ("manage_roots", {"action": "scan"}, "roots.scan_all_roots", (), {}),
+        ("manage_roots", {"action": "scan", "path": "p"}, "roots.scan_document_root", ("p",), {}),
+        (
+            "manage_roots",
+            {"action": "add", "path": "p", "name": "n", "recursive": False, "auto_scan": False},
+            "roots.add_document_root",
+            ("p",),
+            {"name": "n", "recursive": False, "auto_scan": False},
+        ),
+        (
+            "manage_roots",
+            {"action": "remove", "path": "p", "delete_documents": True},
+            "roots.remove_document_root",
+            ("p",),
+            {"delete_documents": True},
+        ),
+    ],
 )
-async def test_index_visuals_mcp_dispatch(monkeypatch, document_id, force) -> None:
+async def test_consolidated_tool_dispatch(
+    monkeypatch, tool, arguments, operation, args, kwargs
+) -> None:
     from unittest.mock import AsyncMock
 
-    from mcp_docs.tools import indexing
-
-    operation = AsyncMock(return_value={"success": True})
-    monkeypatch.setattr(indexing.ops, "index_document_visuals", operation)
+    op = AsyncMock(return_value={"success": True})
+    monkeypatch.setattr(f"mcp_docs.ops.{operation}", op)
     async with Client(mcp, cache=None) as client:
-        result = await client.call_tool(
-            "index_document_visuals", {"document_id": document_id, "force": force}
-        )
+        result = await client.call_tool(tool, arguments)
     assert not result.is_error
-    operation.assert_awaited_once()
-    assert operation.await_args.args == (document_id,)
-    assert operation.await_args.kwargs["force"] is force
+    op.assert_awaited_once()
+    assert op.await_args.args == args
+    assert {k: v for k, v in op.await_args.kwargs.items() if k != "deps"} == kwargs
+
+
+@pytest.mark.asyncio
+async def test_invalid_consolidated_arguments() -> None:
+    async with Client(mcp, cache=None) as client:
+        result = await client.call_tool("index_documents", {"document_id": "doc", "force": True})
+        assert "validation_failed" in result.content[0].text
+        assert (await client.call_tool("manage_roots", {"action": "show"})).is_error

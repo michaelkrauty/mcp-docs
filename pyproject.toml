@@ -1,6 +1,6 @@
 [project]
 name = "mcp-docs"
-version = "1.9.1"
+version = "2.0.0"
 description = "CLI and MCP server for document management with vector search"
 readme = "README.md"
 authors = [

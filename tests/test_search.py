@@ -360,18 +360,39 @@ class TestDocumentSearchEngineFindSimilar:
 
 
 class TestFindSimilarDocumentsTool:
-    """find_similar_documents must return an empty list for an indexed document
+    """search_documents(similar_to=...) must return an empty list for an indexed document
     with no neighbors, and only return NOT_FOUND when the document is genuinely
     absent from the index."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            ("query", "text"),
+            ("image_path", "photo.png"),
+            ("doc_type", "pdf"),
+            ("tags", ["a"]),
+            ("modality", "all"),
+        ],
+    )
+    async def test_rejects_conflicting_arguments(self, name, value) -> None:
+        from mcp_docs.tools.search import search_documents
+
+        engine = AsyncMock()
+        with patch("mcp_docs.tools.search.get_search_engine", new=engine):
+            result = await search_documents(similar_to=str(uuid4()), **{name: value})
+        assert result["error_code"] == "validation_failed"
+        assert name in result["message"]
+        engine.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_no_neighbors_returns_empty_list(self) -> None:
-        from mcp_docs.tools.search import find_similar_documents
+        from mcp_docs.tools.search import search_documents
 
         engine = AsyncMock()
         engine.find_similar.return_value = []
         with patch("mcp_docs.tools.search.get_search_engine", new=AsyncMock(return_value=engine)):
-            result = await find_similar_documents(str(uuid4()))
+            result = await search_documents(similar_to=str(uuid4()))
         assert result == []
 
     @pytest.mark.asyncio
@@ -379,18 +400,18 @@ class TestFindSimilarDocumentsTool:
         from vector_core.errors import ErrorCode
 
         from mcp_docs.models import DocumentNotFoundError
-        from mcp_docs.tools.search import find_similar_documents
+        from mcp_docs.tools.search import search_documents
 
         engine = AsyncMock()
         engine.find_similar.side_effect = DocumentNotFoundError("nope")
         with patch("mcp_docs.tools.search.get_search_engine", new=AsyncMock(return_value=engine)):
-            result = await find_similar_documents(str(uuid4()))
+            result = await search_documents(similar_to=str(uuid4()))
         assert isinstance(result, dict)
         assert result["error_code"] == ErrorCode.NOT_FOUND.value
 
     @pytest.mark.asyncio
     async def test_returns_neighbor_dicts(self) -> None:
-        from mcp_docs.tools.search import find_similar_documents
+        from mcp_docs.tools.search import search_documents
 
         neighbor = SearchResult(
             document_id=uuid4(),
@@ -406,7 +427,7 @@ class TestFindSimilarDocumentsTool:
         engine = AsyncMock()
         engine.find_similar.return_value = [neighbor]
         with patch("mcp_docs.tools.search.get_search_engine", new=AsyncMock(return_value=engine)):
-            result = await find_similar_documents(str(uuid4()))
+            result = await search_documents(similar_to=str(uuid4()))
         assert isinstance(result, list)
         assert result[0]["filename"] == "n.txt"
 

@@ -19,7 +19,7 @@ from mcp_docs.extraction import ocr as ocr_mod
 from mcp_docs.models import ExtractedContent
 from mcp_docs.settings import settings
 from mcp_docs.storage.database import compute_file_hash
-from mcp_docs.tools.indexing import index_document
+from mcp_docs.tools.indexing import index_documents
 from tests.test_source_repair_safety import prepared
 
 pytestmark = pytest.mark.usefixtures("embedding_generation")
@@ -71,7 +71,7 @@ def tool_dependencies(document_store, indexer, extract):
 
 async def run_index_document_tool(document_store, indexer, document, extract):
     with tool_dependencies(document_store, indexer, extract):
-        return await index_document(str(document.id))
+        return await index_documents(str(document.id))
 
 
 async def test_index_document_tool_extracts_off_the_event_loop(
@@ -126,7 +126,7 @@ async def test_index_document_tool_bounds_concurrent_extractions(
         return ExtractedContent(text="extracted body", title=None, page_count=None, word_count=2)
 
     with tool_dependencies(document_store, indexer, extract):
-        tasks = [asyncio.create_task(index_document(str(document.id))) for _ in range(limit + 1)]
+        tasks = [asyncio.create_task(index_documents(str(document.id))) for _ in range(limit + 1)]
         try:
             await asyncio.wait_for(limit_reached.wait(), 2)
             # Give an unbounded pool time to start the extra extraction.

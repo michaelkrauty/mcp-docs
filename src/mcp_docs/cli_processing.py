@@ -8,20 +8,6 @@ from mcp_docs import singletons
 from mcp_docs.cli_format import Printer
 from mcp_docs.models import ExtractionStatus
 from mcp_docs.processing import DocumentProcessor, ProcessingResult, ProcessingStatus
-from mcp_docs.storage.database import DocumentStore
-
-
-def queued_documents(store: DocumentStore) -> list[dict]:
-    """The server's in-memory queue is not visible from a CLI process."""
-    states = {ExtractionStatus.QUEUED, ExtractionStatus.PROCESSING}
-    return [
-        {
-            "document_id": str(doc.id),
-            "path": doc.path,
-            "status": ExtractionStatus(doc.extraction_status).value,
-        }
-        for doc in store.iter_all(extraction_status=states)
-    ]
 
 
 class CliProcessor(DocumentProcessor):

@@ -1,14 +1,4 @@
-"""Core document CRUD operations.
-
-Tools:
-- register_document: Register a document for indexing
-- get_document: Get document metadata by ID
-- get_document_by_hash: Get document by content hash
-- update_document_tags: Update tags for a document
-- delete_document: Delete a document from the registry
-- list_documents: List registered documents with filters
-- get_document_page_image: Return one page image of a PDF or a standalone image
-"""
+"""Document registry tools."""
 
 import json
 
@@ -22,6 +12,7 @@ from mcp_docs.singletons import (
     get_document_processor,
     get_document_store,
     get_integrity_manager,
+    get_search_engine,
 )
 
 
@@ -32,6 +23,7 @@ def _deps() -> Deps:
         get_document_processor=get_document_processor,
         get_document_store=get_document_store,
         get_integrity_manager=get_integrity_manager,
+        get_search_engine=get_search_engine,
     )
 
 
@@ -57,33 +49,25 @@ async def register_document(
 
 
 @mcp.tool()
-async def get_document(document_id: str) -> dict:
+async def get_document(
+    document_id: str | None = None,
+    content_hash: str | None = None,
+    include_chunks: bool = False,
+) -> dict:
     """
-    Get document metadata by ID.
+    Get document metadata by ID or content hash. Pass exactly one of them.
 
     Args:
         document_id: Document UUID string
+        content_hash: SHA-256 hash of the file content
+        include_chunks: Also return the indexed text under "chunks", in order
 
     Returns:
         Document metadata dict or error
     """
-    return await ops.get_document(document_id, deps=_deps())
-
-
-@mcp.tool()
-async def get_document_by_hash(content_hash: str) -> dict:
-    """
-    Get document metadata by content hash.
-
-    Useful when you have a file and want to check if it's registered.
-
-    Args:
-        content_hash: SHA-256 hash of file content
-
-    Returns:
-        Document metadata dict or error
-    """
-    return await ops.get_document_by_hash(content_hash, deps=_deps())
+    return await ops.get_document(
+        document_id, content_hash=content_hash, include_chunks=include_chunks, deps=_deps()
+    )
 
 
 @mcp.tool()

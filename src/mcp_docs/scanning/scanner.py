@@ -384,6 +384,7 @@ class DocumentScanner:
                             self.document_store.update(
                                 by_hash.id,
                                 path=path_str,
+                                filename=file_path.name,
                                 document_root=root.path,
                                 status=DocumentStatus.ACTIVE,
                             )

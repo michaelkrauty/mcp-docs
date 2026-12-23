@@ -2,17 +2,14 @@
 
 from __future__ import annotations
 
-import shutil
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
 from mcp_docs import singletons
 
 if TYPE_CHECKING:
     from vector_core.facts import SourceIntegrityManager
-    from vector_core.glossary import GlossaryToolHelper
 
     from mcp_docs.indexing import DocumentIndexer
     from mcp_docs.processing import DocumentProcessor
@@ -31,7 +28,6 @@ class Deps:
     never starts the shared background workers or their startup recovery.
     """
 
-    shutil: ModuleType = shutil
     qdrant_storage: Callable[..., Any] | None = None
     list_embedding_generations: Callable[..., Awaitable[Any]] | None = None
     get_document_store: Callable[[], DocumentStore] | None = None
@@ -40,7 +36,6 @@ class Deps:
     get_document_scanner: Callable[[], Awaitable[DocumentScanner]] | None = None
     get_search_engine: Callable[[], Awaitable[DocumentSearchEngine]] | None = None
     get_integrity_manager: Callable[[], SourceIntegrityManager] | None = None
-    get_glossary_helper: Callable[[], Awaitable[GlossaryToolHelper]] | None = None
 
     def store(self) -> DocumentStore:
         return (self.get_document_store or singletons.get_document_store)()
@@ -59,9 +54,6 @@ class Deps:
 
     def integrity_manager(self) -> SourceIntegrityManager:
         return (self.get_integrity_manager or singletons.get_integrity_manager)()
-
-    async def glossary_helper(self) -> GlossaryToolHelper:
-        return await (self.get_glossary_helper or singletons.get_glossary_helper)()
 
 
 DEFAULT_DEPS = Deps()

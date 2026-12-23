@@ -10,8 +10,9 @@ from vector_core import parse_uuid_or_none, validate_limit
 from vector_core.errors import ErrorCode, error_response
 
 from mcp_docs.models import DocumentStatus, DocumentType, ExtractionStatus
-from mcp_docs.ops._common import DEFAULT_DEPS, Deps
+from mcp_docs.ops._common import DEFAULT_DEPS, Deps, is_error
 from mcp_docs.ops._validation import validate_doc_type
+from mcp_docs.ops.search import get_document_chunks
 from mcp_docs.settings import settings
 from mcp_docs.storage.database import DocumentStore, compute_file_hash
 
@@ -92,33 +93,38 @@ async def register_document(
     return document.to_dict()
 
 
-async def get_document(document_id: str, *, deps: Deps = DEFAULT_DEPS) -> dict:
-    """Get document metadata by ID."""
-    uuid = parse_uuid_or_none(document_id)
-    if uuid is None:
-        return error_response(ErrorCode.INVALID_UUID, f"Invalid document ID: {document_id}")
-
-    store = deps.store()
-    document = store.read(uuid)
-
-    if document is None:
-        return error_response(ErrorCode.NOT_FOUND, f"Document not found: {document_id}")
-
-    return document.to_dict()
-
-
-async def get_document_by_hash(content_hash: str, *, deps: Deps = DEFAULT_DEPS) -> dict:
-    """Get document metadata by content hash."""
-    store = deps.store()
-    document = store.get_by_hash(content_hash)
-
-    if document is None:
+async def get_document(
+    document_id: str | None = None,
+    content_hash: str | None = None,
+    include_chunks: bool = False,
+    *,
+    deps: Deps = DEFAULT_DEPS,
+) -> dict:
+    """Get document metadata by ID or content hash, optionally with its indexed chunks."""
+    if document_id is not None and content_hash is None:
+        uuid = parse_uuid_or_none(document_id)
+        if uuid is None:
+            return error_response(ErrorCode.INVALID_UUID, f"Invalid document ID: {document_id}")
+        document = deps.store().read(uuid)
+        missing = f"Document not found: {document_id}"
+    elif content_hash is not None and document_id is None:
+        document = deps.store().get_by_hash(content_hash)
+        missing = f"Document not found with hash: {content_hash[:16]}..."
+    else:
         return error_response(
-            ErrorCode.NOT_FOUND,
-            f"Document not found with hash: {content_hash[:16]}...",
+            ErrorCode.INVALID_INPUT, "Exactly one of document_id or content_hash is required"
         )
 
-    return document.to_dict()
+    if document is None:
+        return error_response(ErrorCode.NOT_FOUND, missing)
+
+    result = document.to_dict()
+    if include_chunks:
+        chunks = await get_document_chunks(str(document.id), deps=deps)
+        if isinstance(chunks, dict) and is_error(chunks):
+            return chunks
+        result["chunks"] = chunks
+    return result
 
 
 async def update_document_tags(

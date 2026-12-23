@@ -37,7 +37,7 @@ With Qdrant and your embedding endpoint configured, register a file or directory
 
 ```bash
 export VECTOR_COLLECTION_NAME=my-documents
-docs doc add report.pdf --tag finance
+docs add report.pdf --tag finance
 docs root add ./reports --name reports
 docs "tax return" -t pdf --tag finance -n 5
 docs grep annual report --name-only --files
@@ -45,9 +45,25 @@ docs root scan --all
 docs status --json
 ```
 
-`docs QUERY` is shorthand for `docs search QUERY`. Use `docs -- status` to search for a command name. Search results include passages by default; add `--no-chunks` for one hit per document. `--files` prints just the paths. For commands and examples, run `docs --help`, `docs doc --help`, or `docs skill`. The [bundled guide](skills/docs/SKILL.md) covers all command groups, including filesystem operations, the glossary, and hash verification.
+`docs QUERY` is shorthand for `docs search QUERY`. Use `docs -- status` to search for a command name. Search results include passages by default; add `--no-chunks` for one hit per document. `--files` prints just the paths. Use `--similar DOC_ID` instead of a query to find related documents. Run `docs skill` to print the short [bundled guide](skills/docs/SKILL.md) for agents.
 
-`doc add`, `root add` and `root scan` wait for the documents they submit, with progress on stderr. `--no-wait` leaves those documents queued in SQLite for the next MCP processor startup. It does not launch a background service. `docs queue ls` reads the registry and `docs queue wait DOC_ID` watches work being done by another process. CLI commands never recover unrelated work from earlier runs.
+| Command | Purpose |
+|---------|---------|
+| `docs [search] QUERY` | Search by meaning, by image (`--image`) or by similarity (`--similar`) |
+| `docs grep QUERY` | Match a whole word or phrase in names and content |
+| `docs ls` | List registered documents, with filters |
+| `docs show DOC_ID` | Show metadata, passages (`--chunks`) or a page image (`--page N --out PATH`); `--hash SHA256` finds a document by content |
+| `docs add PATH` | Register, extract and index a file |
+| `docs tag DOC_ID TAG...` | Replace a document's tags |
+| `docs rm DOC_ID` | Unregister a document, keeping its file |
+| `docs root [ls\|add\|rm\|scan]` | Manage scanned directories |
+| `docs index DOC_ID` or `--all` | Reindex documents, or only their images with `--visuals` |
+| `docs status` | Show embedding, queue and visual status |
+| `docs mcp`, `docs skill` | Start the MCP server, print the bundled guide |
+
+Run `docs COMMAND --help` for options. Move, rename or delete files with ordinary shell tools, then run `docs root scan`: moved and renamed files are matched by content hash and keep their document ID and tags.
+
+`add`, `root add` and `root scan` wait for the documents they submit, with progress on stderr. `--no-wait` leaves those documents queued in SQLite for the next MCP processor startup. It does not launch a background service. `docs status` counts documents in each processing state and `docs ls --extraction-status queued` lists the waiting ones. CLI commands never recover unrelated work from earlier runs.
 
 Use `--json` before or after a command for one JSON value on stdout. Lists with no results return `[]`. `-q` hides progress, `-v` enables logging, and `-vv` enables debug logs. Exit codes are `0` for success, `1` for runtime failure, `2` for invalid arguments and `130` for interruption. Errors go to stderr and leave stdout empty.
 
@@ -56,17 +72,17 @@ Use `--json` before or after a command for one JSON value on stdout. Lists with 
 Standalone PNG, JPEG and WebP files can be registered and searched alongside selectively indexed PDF pages. Install the `media` extra for image normalization; PDF rendering also needs the `ocr` extra and Poppler. Configure an image-capable vector-core embedding profile and a compatible endpoint. A text-only profile cannot index standalone images or perform visual searches. OCR is separate and requires a configured vision endpoint.
 
 ```bash
-docs doc add photo.png
+docs add photo.png
 docs index --all --visuals
 docs index DOC_ID --visuals --force
 docs search "a mountain" --modality visual
 docs search "sunset" --image photo.png --modality all
 docs --image photo.png
-docs doc page-image DOC_ID --page 1 --out page.png
+docs show DOC_ID --page 1 --out page.png
 docs status --json
 ```
 
-`--modality` selects `text` (default), `visual`, or `all` (fused rankings). An image query searches visuals by default; an optional query supplies its caption. `--modality all` also searches text. `docs doc page-image` returns metadata and writes image bytes only when `--out` is supplied. Pages are numbered from 1; standalone images have one page. The MCP equivalents are `search_documents`, `index_document_visuals` and `get_document_page_image`, which returns image content. The indexed image is used when available; otherwise the source is rendered. `docs status` reports visual counts in addition to document and queue counts.
+`--modality` selects `text` (default), `visual`, or `all` (fused rankings). An image query searches visuals by default; an optional query supplies its caption. `--modality all` also searches text. `docs show DOC_ID --page N` returns metadata and writes image bytes only when `--out` is supplied. Pages are numbered from 1; standalone images have one page. The MCP equivalents are `search_documents`, `index_documents(visuals=True)` and `get_document_page_image`, which returns image content. The indexed image is used when available; otherwise the source is rendered. `docs status` reports visual counts in addition to document and queue counts.
 
 PDF visual selection and scanned PDF processing are configurable below. `auto` selects leading pages of scanned, text-thin or image-bearing PDFs, not individual illustrated pages. Standalone images are not affected by the PDF page policy.
 
@@ -106,83 +122,25 @@ claude mcp add docs \
 - **Semantic Search**: Hybrid dense + sparse vector search via Qdrant
 - **Keyword Search**: Case-insensitive whole-word and phrase matching in filenames and content
 - **Hash Deduplication**: SHA-256 content hashes prevent duplicate ingestion
-- **Source Tracking**: Verify document references for fact integrity
+- **Source Tracking**: Unregistering a document marks the facts that cite it as having a deleted source
+- **Relocation**: Scans follow moved and renamed files by content hash
 - **Background Processing**: Async extraction/indexing with worker queue
-- **Filesystem Operations**: Move files/directories with automatic registry updates
-- **Glossary**: Shared term definitions (same store as mcp-notes)
 
-## Tools (39 total)
+## MCP tools (11)
 
-### Documents (7)
 | Tool | Description |
 |------|-------------|
-| `register_document` | Register file for indexing with deduplication |
-| `get_document` | Retrieve document by UUID |
-| `get_document_by_hash` | Lookup by SHA-256 content hash |
-| `update_document_tags` | Modify document tags |
-| `delete_document` | Remove from registry |
-| `list_documents` | List with tag/status/type/root filters |
-| `get_document_page_image` | View a PDF page or standalone image |
-
-### Processing (4)
-| Tool | Description |
-|------|-------------|
-| `get_processing_status` | Check extraction/indexing progress |
-| `list_queued_documents` | View processing queue |
-| `wait_for_document` | Block until processing completes |
-| `cancel_processing` | Stop processing for a document |
-
-### Search (4)
-| Tool | Description |
-|------|-------------|
-| `search_documents` | Hybrid semantic search with filters |
+| `search_documents` | Hybrid search by text or image, or by similarity to a document (`similar_to`) |
 | `keyword_search` | Case-insensitive whole-word and phrase matching in filenames and content |
-| `find_similar_documents` | Content-based similarity matching |
-| `get_document_chunks` | Retrieve indexed chunks |
-
-### Indexing (4)
-| Tool | Description |
-|------|-------------|
-| `index_document` | Index single document |
-| `index_all_documents` | Batch index with two-pass vocabulary |
-| `index_document_visuals` | Index visual pages and standalone images |
-| `get_embedding_status` | Embedding configuration, index generations, and whether they match (read-only) |
-
-### Root Management (6)
-| Tool | Description |
-|------|-------------|
-| `add_document_root` | Register directory for scanning |
-| `list_document_roots` | View all roots |
-| `get_document_root` | Info on specific root |
-| `remove_document_root` | Unregister a root |
-| `scan_document_root` | Scan specific root for changes |
-| `scan_all_roots` | Scan all enabled roots |
-
-### Hash Verification (3)
-| Tool | Description |
-|------|-------------|
-| `lookup_hash` | Find document by SHA-256 |
-| `verify_document_reference` | Check document exists and unchanged |
-| `batch_verify_references` | Verify multiple hashes |
-
-### Glossary (6)
-| Tool | Description |
-|------|-------------|
-| `add_glossary_entry` | Add term with expansion, definition, domain |
-| `lookup_term` | Exact lookup by term or alias |
-| `search_glossary` | Semantic glossary search |
-| `list_glossary` | List entries with optional domain filter |
-| `update_glossary_entry` | Modify entry metadata |
-| `delete_glossary_entry` | Delete entry |
-
-### Filesystem (5)
-| Tool | Description |
-|------|-------------|
-| `move_file` | Move a file and update document registry |
-| `create_directory` | Create a directory within a document root |
-| `rename_directory` | Rename a directory and update all document paths |
-| `move_directory` | Move a directory and update all document paths |
-| `delete_directory` | Delete an empty directory |
+| `list_documents` | List documents with tag, status, type and root filters |
+| `get_document` | Get a document by `document_id` or `content_hash`, optionally with its indexed chunks |
+| `get_document_page_image` | View a PDF page or standalone image |
+| `register_document` | Register a file for indexing, with deduplication |
+| `update_document_tags` | Replace a document's tags |
+| `delete_document` | Remove a document from the registry and index, keeping its file |
+| `manage_roots` | List, add, remove or scan document roots (`action`) |
+| `index_documents` | Reindex one document or all, or only their visuals |
+| `get_status` | Embedding configuration, index generations, and document, queue and visual counts (read-only) |
 
 ## Supported Formats
 
@@ -252,7 +210,6 @@ file_count: 42
 |------|----------|
 | Document registry | `documents.db` in data dir |
 | Extracted content | Qdrant collection (set via `VECTOR_COLLECTION_NAME`) |
-| Glossary | `glossary.db` in vector-core's shared data dir |
 
 ## Configuration
 
@@ -287,7 +244,7 @@ max_workers = 2
 | `DOCS_SCANNED_PDF_MODE` | `both` | Process scanned PDFs with `ocr`, `visual`, or `both` |
 | `DOCS_MAX_CHUNK_CHARS` | `80000` | Chunk size (~20k tokens) |
 | `DOCS_CHUNK_OVERLAP_CHARS` | `500` | Overlap between chunks |
-| `DOCS_MAX_WORKERS` | `2` | Background processing workers, and the most `index_document` extractions run at once |
+| `DOCS_MAX_WORKERS` | `2` | Background processing workers, and the most `index_documents` extractions run at once |
 | `DOCS_MAX_TAGS_PER_DOCUMENT` | `20` | Tag limit |
 | `DOCS_MAX_TAG_LENGTH` | `50` | Maximum length of a single tag |
 
@@ -334,13 +291,13 @@ vector-core-embed migrate my-documents --profile large
 vector-core-embed profile use large --service mcp-docs
 ```
 
-After cutover, processes still using the old model need the restart. `get_embedding_status` returns `matches_active: false` when the configured model differs from the active generation and a migration is needed.
+After cutover, processes still using the old model need the restart. `docs status` and `get_status` report `matches_active: false` when the configured model differs from the active generation and a migration is needed.
 
 ### Content coverage and result semantics
 
-Document passages preserve exact extracted-text slices, including headings and oversized section or paragraph tails. Every retained source span is embedded within the configured model's exact token budget; request batching handles transport limits separately. Search results show the matching passage and source character offsets when available. Fragment results also expose `embedding_span` and `evidence_span`, relative to their canonical retained chunk. A canonical sparse match can describe text beyond its first dense span: `evidence_kind="keyword_excerpt"` explicitly identifies a query-matching excerpt from that retained text, without claiming it is the dense-vector span. `get_document_chunks` returns complete canonical retained chunks, excluding derived search fragments. Character offsets refer to extracted text, not bytes or positions in the original PDF or office file; older retained chunks may not have original-document offsets.
+Document passages preserve exact extracted-text slices, including headings and oversized section or paragraph tails. Every retained source span is embedded within the configured model's exact token budget; request batching handles transport limits separately. Search results show the matching passage and source character offsets when available. Fragment results also expose `embedding_span` and `evidence_span`, relative to their canonical retained chunk. A canonical sparse match can describe text beyond its first dense span: `evidence_kind="keyword_excerpt"` explicitly identifies a query-matching excerpt from that retained text, without claiming it is the dense-vector span. `get_document(include_chunks=True)` returns complete canonical retained chunks, excluding derived search fragments. Character offsets refer to extracted text, not bytes or positions in the original PDF or office file; older retained chunks may not have original-document offsets.
 
-`search_documents(include_chunks=False)` searches document content and groups matches into one result per document. The default passage mode can return several matches from the same document. Filename, title and tag summaries provide auxiliary metadata matches in both modes. `find_similar_documents` compares every indexed source passage against other documents' passages in bounded concurrent batches and ranks each document by its best passage-pair similarity, excluding the source document before retrieval and fetching full payloads only for final winners. Query failures cancel outstanding work and fail the request rather than return partial results. It does not replace body content with metadata summaries or average away distinctive tails.
+`search_documents(include_chunks=False)` searches document content and groups matches into one result per document. The default passage mode can return several matches from the same document. Filename, title and tag summaries provide auxiliary metadata matches in both modes. `search_documents(similar_to=...)` compares every indexed source passage against other documents' passages in bounded concurrent batches and ranks each document by its best passage-pair similarity, excluding the source document before retrieval and fetching full payloads only for final winners. Query failures cancel outstanding work and fail the request rather than return partial results. It does not replace body content with metadata summaries or average away distinctive tails.
 
 Coverage applies to retained or newly extracted text. Migration cannot recreate text omitted by an earlier extractor or chunker when the source file is unavailable. Incremental source-backed indexing repairs old document layouts once when originals are available; matching current-layout hashes skip subsequent extraction. Repair verifies an indexed file's registered hash before and after extraction and before publication; changed files require a rescan and keep their retained index. Completion markers are published only after obsolete-point cleanup succeeds, and metadata-only updates do not certify body repair. Missing originals are listed in `unavailable_sources` with document IDs and paths, and their retained index is left unchanged. OCR page limits and extraction failures can leave unextracted source content; notebook outputs are not part of the extracted text. Legacy note metadata in a shared collection is not a recovered note body. Force reindexing still requires the original files; embedding migration uses retained text instead.
 
@@ -348,22 +305,14 @@ Install the optional `tokenizer` extra for model-token-aware input budgeting (`u
 
 ## Integration with mcp-notes
 
-- **Shared glossary**: Same `glossary.db`, same terms
-- **Shared facts.db**: Documents can be sources for facts
-- **Hash verification**: mcp-docs verifies document sources haven't changed
-
-When a fact references a document:
-1. Source stores `source_type: "document"`, `source_hash: "sha256:..."`
-2. `verify_document_reference` checks if hash still exists
-3. If file modified/deleted, fact marked as having stale source
+Both servers share `facts.db`, so documents can be sources for facts. A fact records the document's content hash; `get_document(content_hash=...)` finds the document. Unregistering a document, or removing a root with its documents, marks the facts citing it as having a deleted source. Fact verification and the shared glossary are managed in mcp-notes.
 
 ## Dependencies
 
 Requires vector-core components:
 - EmbeddingClient, GlobalVocabulary (search)
 - QdrantStorage, HybridSearcher (storage)
-- GlossaryStore (glossary)
-- SourceIntegrityManager (fact verification)
+- SourceIntegrityManager (marking fact sources deleted)
 
 External libraries:
 - pypdf (PDF extraction)

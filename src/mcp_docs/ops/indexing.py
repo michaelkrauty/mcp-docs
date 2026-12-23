@@ -14,7 +14,7 @@ from vector_core import (
 from vector_core.errors import ErrorCode, error_response
 
 from mcp_docs.models import DocumentType, ExtractionStatus, SourceChangedError
-from mcp_docs.ops._common import DEFAULT_DEPS, Deps
+from mcp_docs.ops._common import DEFAULT_DEPS, Deps, is_error
 from mcp_docs.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -42,6 +42,26 @@ def shutdown_extraction_pool() -> None:
         pool.shutdown(wait=False, cancel_futures=True)
 
 
+async def index_documents(
+    document_id: str | None = None,
+    force: bool = False,
+    visuals: bool = False,
+    *,
+    deps: Deps = DEFAULT_DEPS,
+) -> dict:
+    """Index one document or all of them, or only their visuals."""
+    if visuals:
+        return await index_document_visuals(document_id, force=force, deps=deps)
+    if document_id is None:
+        return await index_all_documents(force=force, deps=deps)
+    if force:
+        return error_response(
+            ErrorCode.VALIDATION_FAILED,
+            "force applies to all documents or to visuals; one document is always reindexed",
+        )
+    return await index_document(document_id, deps=deps)
+
+
 async def index_document(document_id: str, *, deps: Deps = DEFAULT_DEPS) -> dict:
     """Index a single document for search."""
     uuid = parse_uuid_or_none(document_id)
@@ -59,7 +79,7 @@ async def index_document(document_id: str, *, deps: Deps = DEFAULT_DEPS) -> dict
         return error_response(
             ErrorCode.CONFLICT,
             f"Document not ready for indexing (status: {document.extraction_status}). "
-            "Wait for extraction to complete, or call wait_for_document first.",
+            "Wait for extraction to complete.",
         )
 
     attempt = None
@@ -255,3 +275,17 @@ async def get_embedding_status(*, deps: Deps = DEFAULT_DEPS) -> dict:
     except Exception as e:
         logger.error(f"Failed to get embedding status: {e}")
         return error_response(ErrorCode.INTERNAL_ERROR, f"Embedding status failed: {e}")
+
+
+async def get_status(*, deps: Deps = DEFAULT_DEPS) -> dict:
+    """Combine the embedding status with registry, queue and visual counts."""
+    embedding = await get_embedding_status(deps=deps)
+    if is_error(embedding):
+        return embedding
+    store = deps.store()
+    return {
+        "embedding": embedding,
+        "documents": store.count(),
+        "queue": store.queue_counts(),
+        "visuals": store.count_visuals(),
+    }

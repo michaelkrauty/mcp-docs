@@ -6,13 +6,10 @@ from uuid import uuid4
 from vector_core.errors import ErrorCode, is_error_response
 
 from mcp_docs.models import ExtractionStatus
-from mcp_docs.server import (
-    index_document,
-    keyword_search,
-    list_documents,
-    search_documents,
-)
 from mcp_docs.tools._validation import validate_doc_type
+from mcp_docs.tools.documents import list_documents
+from mcp_docs.tools.indexing import index_documents
+from mcp_docs.tools.search import keyword_search, search_documents
 
 
 class TestValidateDocType:
@@ -128,7 +125,7 @@ class TestListDocumentsExtractionStatusValidation:
 
 
 class TestIndexDocumentErrorShape:
-    """index_document returns a structured error_response (not a bare {"error": ...}
+    """index_documents returns a structured error_response (not a bare {"error": ...}
     dict) when the document is not in an indexable state, so callers using
     is_error_response() correctly detect the failure."""
 
@@ -139,6 +136,6 @@ class TestIndexDocumentErrorShape:
         store = MagicMock()
         store.read.return_value = document
         with patch("mcp_docs.tools.indexing.get_document_store", return_value=store):
-            result = await index_document(str(doc_id))
+            result = await index_documents(str(doc_id))
         assert is_error_response(result)
         assert result["error_code"] == ErrorCode.CONFLICT.value

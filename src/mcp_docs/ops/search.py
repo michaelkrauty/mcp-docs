@@ -30,10 +30,25 @@ async def search_documents(
     include_chunks: bool = True,
     modality: str = "text",
     image_path: str | None = None,
+    similar_to: str | None = None,
     *,
     deps: Deps = DEFAULT_DEPS,
 ) -> list[dict] | dict:
-    """Search documents using hybrid semantic search, by text, image, or both."""
+    """Search documents by text, image, or both, or by similarity to another document."""
+    if similar_to is not None:
+        conflicts = {
+            "query": query.strip(),
+            "image_path": image_path is not None,
+            "doc_type": doc_type,
+            "tags": tags,
+            "modality": modality != "text",
+        }
+        if any(conflicts.values()):
+            names = ", ".join(name for name, value in conflicts.items() if value)
+            return error_response(
+                ErrorCode.VALIDATION_FAILED, f"similar_to cannot be combined with: {names}"
+            )
+        return await find_similar_documents(similar_to, limit=limit, deps=deps)
     if modality not in MODALITIES:
         return error_response(
             ErrorCode.VALIDATION_FAILED,
@@ -202,7 +217,7 @@ async def keyword_search(
 
 async def find_similar_documents(
     document_id: str,
-    limit: int = 5,
+    limit: int = 10,
     *,
     deps: Deps = DEFAULT_DEPS,
 ) -> list[dict] | dict:
@@ -212,7 +227,7 @@ async def find_similar_documents(
         return error_response(ErrorCode.INVALID_UUID, f"Invalid document ID: {document_id}")
 
     engine = await deps.search_engine()
-    limit = validate_limit(limit, default=5)
+    limit = validate_limit(limit)
 
     try:
         results = await engine.find_similar(

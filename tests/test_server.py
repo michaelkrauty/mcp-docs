@@ -7,8 +7,6 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from mcp_docs.models import Document, DocumentStatus, DocumentType, ExtractionStatus
-
 
 class TestServerImports:
     """Test that server module imports correctly."""
@@ -36,35 +34,13 @@ class TestServerImports:
         invalid_uuid = parse_uuid_or_none("not-a-uuid")
         assert invalid_uuid is None
 
-    def test_singleton_getters_exist(self) -> None:
-        """Verify singleton getter functions exist."""
-        from mcp_docs.server import (
-            get_document_store,
-            get_glossary_store,
-            get_integrity_manager,
-        )
-
-        # These should be callable
-        assert callable(get_document_store)
-        assert callable(get_glossary_store)
-        assert callable(get_integrity_manager)
-
-    def test_settings_imported(self) -> None:
-        """Verify settings are properly imported."""
-        from mcp_docs.server import settings
-
-        # Settings should have expected attributes
-        assert hasattr(settings, "collection_name")
-        assert hasattr(settings, "qdrant_url")
-        assert hasattr(settings, "embedding_url")
-
 
 class TestIntegrityManager:
     """Test integrity manager integration."""
 
     def test_integrity_manager_available(self) -> None:
         """Test that integrity manager is available via vector-core."""
-        from mcp_docs.server import get_integrity_manager
+        from mcp_docs.singletons import get_integrity_manager
 
         # Facts module is now always available via vector-core
         manager = get_integrity_manager()
@@ -131,15 +107,15 @@ class TestDocumentStore:
 
     def test_get_document_store_creates_instance(self) -> None:
         """Test that get_document_store creates and returns store."""
-        import mcp_docs.server as server_module
-        from mcp_docs.server import get_document_store
+        from mcp_docs import singletons
+        from mcp_docs.singletons import get_document_store
 
         # Save original using SyncSingleton API
-        original = server_module._document_store.get_if_initialized()
+        original = singletons._document_store.get_if_initialized()
 
         try:
             # Force new creation by resetting singleton
-            server_module._document_store.reset()
+            singletons._document_store.reset()
             store = get_document_store()
             assert store is not None
 
@@ -153,33 +129,7 @@ class TestDocumentStore:
                     store.close()
                 except Exception:
                     pass
-            server_module._document_store.set_instance(original)
-
-    def test_get_glossary_store_creates_instance(self) -> None:
-        """Test that get_glossary_store creates and returns store."""
-        import mcp_docs.server as server_module
-        from mcp_docs.server import get_glossary_store
-
-        # Save original using SyncSingleton API
-        original = server_module._glossary_store.get_if_initialized()
-
-        try:
-            # Force new creation by resetting singleton
-            server_module._glossary_store.reset()
-            store = get_glossary_store()
-            assert store is not None
-
-            # Should return same instance
-            store2 = get_glossary_store()
-            assert store is store2
-        finally:
-            # Restore original using SyncSingleton API
-            if store is not original:
-                try:
-                    store.close()
-                except Exception:
-                    pass
-            server_module._glossary_store.set_instance(original)
+            singletons._document_store.set_instance(original)
 
 
 @pytest.fixture
@@ -210,7 +160,7 @@ class TestRegisterDocument:
     @pytest.mark.asyncio
     async def test_register_document_file_not_found(self) -> None:
         """Test registration fails for non-existent file."""
-        from mcp_docs.server import register_document
+        from mcp_docs.tools.documents import register_document
 
         result = await register_document(path="/nonexistent/file.pdf")
 
@@ -355,7 +305,7 @@ class TestGetDocument:
     @pytest.mark.asyncio
     async def test_get_document_invalid_uuid(self) -> None:
         """Test get_document with invalid UUID."""
-        from mcp_docs.server import get_document
+        from mcp_docs.tools.documents import get_document
 
         result = await get_document("not-a-valid-uuid")
 
@@ -365,7 +315,7 @@ class TestGetDocument:
     @pytest.mark.asyncio
     async def test_get_document_not_found(self) -> None:
         """Test get_document with non-existent document."""
-        from mcp_docs.server import get_document
+        from mcp_docs.tools.documents import get_document
 
         result = await get_document("12345678-1234-5678-1234-567812345678")
 
@@ -378,10 +328,10 @@ class TestGetDocumentByHash:
 
     @pytest.mark.asyncio
     async def test_get_document_by_hash_not_found(self) -> None:
-        """Test get_document_by_hash with non-existent hash."""
-        from mcp_docs.server import get_document_by_hash
+        """Test get_document with non-existent hash."""
+        from mcp_docs.tools.documents import get_document
 
-        result = await get_document_by_hash("nonexistent_hash_value")
+        result = await get_document(content_hash="nonexistent_hash_value")
 
         assert "error_code" in result
         assert "not found" in result["message"].lower()
@@ -393,7 +343,7 @@ class TestUpdateDocumentTags:
     @pytest.mark.asyncio
     async def test_update_tags_invalid_uuid(self) -> None:
         """Test update_document_tags with invalid UUID."""
-        from mcp_docs.server import update_document_tags
+        from mcp_docs.tools.documents import update_document_tags
 
         result = await update_document_tags("not-a-uuid", ["tag1", "tag2"])
 
@@ -403,7 +353,7 @@ class TestUpdateDocumentTags:
     @pytest.mark.asyncio
     async def test_update_tags_not_found(self) -> None:
         """Test update_document_tags with non-existent document."""
-        from mcp_docs.server import update_document_tags
+        from mcp_docs.tools.documents import update_document_tags
 
         result = await update_document_tags(
             "12345678-1234-5678-1234-567812345678",
@@ -452,7 +402,7 @@ class TestDeleteDocument:
     @pytest.mark.asyncio
     async def test_delete_document_invalid_uuid(self) -> None:
         """Test delete_document with invalid UUID."""
-        from mcp_docs.server import delete_document
+        from mcp_docs.tools.documents import delete_document
 
         result = await delete_document("not-a-uuid")
 
@@ -462,7 +412,7 @@ class TestDeleteDocument:
     @pytest.mark.asyncio
     async def test_delete_document_not_found(self) -> None:
         """Test delete_document with non-existent document."""
-        from mcp_docs.server import delete_document
+        from mcp_docs.tools.documents import delete_document
 
         result = await delete_document("12345678-1234-5678-1234-567812345678")
 
@@ -471,7 +421,7 @@ class TestDeleteDocument:
 
 
 class TestRemoveDocumentRootDeletion:
-    """remove_document_root(delete_documents=True) must clean up the index too.
+    """Removing a root with delete_documents=True must clean up the index too.
 
     Regression test for the bug where it deleted the registry rows but left the
     documents' vectors orphaned in Qdrant (and their fact sources stale).
@@ -479,7 +429,6 @@ class TestRemoveDocumentRootDeletion:
 
     @pytest.mark.asyncio
     async def test_delete_documents_removes_index_points_and_sources(self, temp_dir: Path) -> None:
-        import mcp_docs.tools.documents as documents_mod
         import mcp_docs.tools.roots as roots_mod
         from mcp_docs.storage.database import DocumentStore
 
@@ -511,10 +460,12 @@ class TestRemoveDocumentRootDeletion:
 
             with (
                 patch.object(roots_mod, "get_document_store", return_value=store),
-                patch.object(documents_mod, "get_document_indexer", fake_get_indexer),
-                patch.object(documents_mod, "get_integrity_manager", return_value=integrity),
+                patch.object(roots_mod, "get_document_indexer", fake_get_indexer),
+                patch.object(roots_mod, "get_integrity_manager", return_value=integrity),
             ):
-                result = await roots_mod.remove_document_root(str(root_dir), delete_documents=True)
+                result = await roots_mod.manage_roots(
+                    "remove", str(root_dir), delete_documents=True
+                )
 
             assert result["success"] is True
             # The fix: vector-index points are purged for BOTH documents
@@ -535,7 +486,6 @@ class TestRemoveDocumentRootDeletion:
 
     @pytest.mark.asyncio
     async def test_without_delete_keeps_documents_and_index(self, temp_dir: Path) -> None:
-        import mcp_docs.tools.documents as documents_mod
         import mcp_docs.tools.roots as roots_mod
         from mcp_docs.storage.database import DocumentStore
 
@@ -559,9 +509,11 @@ class TestRemoveDocumentRootDeletion:
 
             with (
                 patch.object(roots_mod, "get_document_store", return_value=store),
-                patch.object(documents_mod, "get_document_indexer", fake_get_indexer),
+                patch.object(roots_mod, "get_document_indexer", fake_get_indexer),
             ):
-                result = await roots_mod.remove_document_root(str(root_dir), delete_documents=False)
+                result = await roots_mod.manage_roots(
+                    "remove", str(root_dir), delete_documents=False
+                )
 
             assert result["documents_deleted"] is None
             assert result["sources_marked_deleted"] is None
@@ -623,19 +575,19 @@ class TestListDocuments:
     @pytest.mark.asyncio
     async def test_list_documents_empty(self) -> None:
         """Test list_documents returns empty list when no documents."""
-        import mcp_docs.server as server_module
-        from mcp_docs.server import list_documents
+        from mcp_docs import singletons
         from mcp_docs.storage.database import DocumentStore
+        from mcp_docs.tools.documents import list_documents
 
         # Use a fresh temp database
         with tempfile.TemporaryDirectory() as tmpdir:
             # Save original using SyncSingleton API
-            original = server_module._document_store.get_if_initialized()
+            original = singletons._document_store.get_if_initialized()
             try:
                 # Create fresh store with temp database
                 db_path = Path(tmpdir) / "test.db"
                 temp_store = DocumentStore(db_path=db_path)
-                server_module._document_store.set_instance(temp_store)
+                singletons._document_store.set_instance(temp_store)
 
                 result = await list_documents()
                 assert isinstance(result, list)
@@ -643,24 +595,10 @@ class TestListDocuments:
                 assert len(result) == 0
             finally:
                 # Close temp store and restore original
-                temp_instance = server_module._document_store.get_if_initialized()
+                temp_instance = singletons._document_store.get_if_initialized()
                 if temp_instance is not None and temp_instance is not original:
                     temp_instance.close()
-                server_module._document_store.set_instance(original)
-
-
-class TestProcessingStatus:
-    """Tests for processing status."""
-
-    @pytest.mark.asyncio
-    async def test_get_processing_status_invalid_uuid(self) -> None:
-        """Test get_processing_status with invalid UUID."""
-        from mcp_docs.server import get_processing_status
-
-        result = await get_processing_status("not-a-uuid")
-
-        assert "error_code" in result
-        assert "invalid" in result["message"].lower()
+                singletons._document_store.set_instance(original)
 
 
 class TestDocumentRoots:
@@ -669,9 +607,10 @@ class TestDocumentRoots:
     @pytest.mark.asyncio
     async def test_add_document_root_nonexistent(self) -> None:
         """Test adding non-existent path as root."""
-        from mcp_docs.server import add_document_root
+        from mcp_docs.tools.roots import manage_roots
 
-        result = await add_document_root(
+        result = await manage_roots(
+            "add",
             path="/nonexistent/directory",
             name="Test Root",
         )
@@ -685,9 +624,9 @@ class TestDocumentRoots:
     @pytest.mark.asyncio
     async def test_list_document_roots(self) -> None:
         """Test listing document roots."""
-        from mcp_docs.server import list_document_roots
+        from mcp_docs.tools.roots import manage_roots
 
-        result = await list_document_roots()
+        result = await manage_roots()
 
         assert isinstance(result, list)
         # Each root should have expected fields
@@ -696,109 +635,22 @@ class TestDocumentRoots:
             assert "name" in root
 
     @pytest.mark.asyncio
-    async def test_get_document_root_not_found(self) -> None:
-        """Test getting non-existent document root."""
-        from mcp_docs.server import get_document_root
+    @pytest.mark.parametrize("action", ["add", "remove"])
+    async def test_path_is_required(self, action) -> None:
+        """Adding or removing without a path never touches the registry."""
+        from mcp_docs.tools import roots
 
-        result = await get_document_root("/nonexistent/path")
-
-        assert "error_code" in result
-        assert "not found" in result["message"].lower()
-
-
-class TestGlossary:
-    """Tests for glossary operations."""
+        with patch.object(roots, "get_document_store", side_effect=AssertionError):
+            for path in (None, ""):
+                result = await roots.manage_roots(action, path)
+                assert result["error_code"] == "invalid_input"
 
     @pytest.mark.asyncio
-    async def test_lookup_term_not_found(self) -> None:
-        """Test looking up non-existent term."""
-        from mcp_docs.server import lookup_term
+    async def test_scan_unknown_root(self) -> None:
+        from mcp_docs.tools.roots import manage_roots
 
-        result = await lookup_term("nonexistent_term_xyz_123")
-
-        assert "error_code" in result
-        assert "not found" in result["message"].lower()
-
-    @pytest.mark.asyncio
-    async def test_list_glossary(self) -> None:
-        """Test listing glossary entries."""
-        from mcp_docs.server import list_glossary
-
-        result = await list_glossary()
-
-        assert isinstance(result, list)
-
-    @pytest.mark.asyncio
-    async def test_delete_glossary_entry_not_found(self) -> None:
-        """Test deleting non-existent glossary entry."""
-        from mcp_docs.server import delete_glossary_entry
-
-        result = await delete_glossary_entry("nonexistent_term_xyz_123")
-
-        assert "error_code" in result
-        assert "not found" in result["message"].lower()
-
-
-class TestHashLookup:
-    """Tests for hash lookup functionality."""
-
-    @pytest.mark.asyncio
-    async def test_lookup_hash_not_found(self) -> None:
-        """Test lookup_hash with non-existent hash."""
-        from mcp_docs.server import lookup_hash
-
-        result = await lookup_hash("sha256:nonexistent")
-
-        # Returns error dict when not found
-        assert "error_code" in result
-        assert "no document found" in result["message"].lower()
-
-    @pytest.mark.asyncio
-    async def test_verify_document_reference_not_found(self) -> None:
-        """Test verify_document_reference with non-existent hash."""
-        from mcp_docs.server import verify_document_reference
-
-        result = await verify_document_reference(
-            content_hash="sha256:nonexistent",
-            check_file=True,
-        )
-
-        # Returns status indicating document is missing
-        assert result["status"] == "missing"
-
-
-class TestBatchVerify:
-    """Tests for batch verification."""
-
-    @pytest.mark.asyncio
-    async def test_batch_verify_empty(self) -> None:
-        """Test batch_verify with empty list."""
-        from mcp_docs.server import batch_verify_references
-
-        result = await batch_verify_references([])
-
-        # Returns empty list for empty input
-        assert isinstance(result, list)
-        assert len(result) == 0
-
-    @pytest.mark.asyncio
-    async def test_batch_verify_nonexistent(self) -> None:
-        """Test batch_verify with non-existent hashes."""
-        from mcp_docs.server import batch_verify_references
-
-        result = await batch_verify_references(
-            [
-                "sha256:nonexistent1",
-                "sha256:nonexistent2",
-            ]
-        )
-
-        # Returns list of verification results
-        assert isinstance(result, list)
-        assert len(result) == 2
-        # All should have status 'missing'
-        for item in result:
-            assert item["status"] == "missing"
+        result = await manage_roots("scan", "/nonexistent/path")
+        assert result["error_code"] == "not_found"
 
 
 class TestKeywordSearchValidation:
