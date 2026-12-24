@@ -220,35 +220,6 @@ class ContentExtractor:
         logger.info("OCR didn't improve extraction, using markitdown result")
         return result
 
-    def can_extract(self, doc_type: DocumentType) -> bool:
-        """
-        Check if a document type is supported for extraction.
-
-        Args:
-            doc_type: The document type to check
-
-        Returns:
-            True if the type is supported
-        """
-        supported = {
-            DocumentType.PDF,
-            DocumentType.DOCX,
-            DocumentType.DOC,
-            DocumentType.PPTX,
-            DocumentType.PPT,
-            DocumentType.TXT,
-            DocumentType.MD,
-            DocumentType.RTF,
-            DocumentType.HTML,
-            DocumentType.XLSX,
-            DocumentType.CSV,
-            DocumentType.EPUB,
-            DocumentType.XML,
-            DocumentType.IPYNB,
-            DocumentType.IMAGE,
-        }
-        return doc_type in supported
-
 
 def _extract_image(path: Path) -> ExtractedContent:
     """Validate a standalone image; its searchable content is its page visual."""

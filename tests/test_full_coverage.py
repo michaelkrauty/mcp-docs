@@ -16,7 +16,7 @@ from vector_core.storage.embedding_fragments import is_derived_fragment, source_
 from mcp_docs.indexing.chunker import DocumentChunker
 from mcp_docs.indexing.indexer import SOURCE_LAYOUT_VERSION, DocumentIndexer
 from mcp_docs.models import ExtractedContent, ExtractionStatus
-from mcp_docs.search.engine import DocumentSearchEngine, _matched_payload
+from mcp_docs.search.engine import DocumentSearchEngine, _content_fields
 
 
 @given(st.text(min_size=1, max_size=1500), st.integers(min_value=1, max_value=100))
@@ -45,47 +45,42 @@ def test_giant_unit_headings_whitespace_and_tail_survive(section):
     assert all(len(chunk.content) <= 8192 for chunk in chunks)
 
 
-def test_search_evidence_slices_canonical_without_mutating_retained_body():
-    body = "prefix " + "retained evidence " * 1000
-    payload = {
-        "content": body,
+def canonical_payload(text, dense_end, char_start):
+    """A chunk whose dense vector covers only its first span."""
+    return {
+        "content": text,
         "embedding_text_field": "content",
-        "char_start": 500,
-        "char_end": 500 + len(body),
+        "char_start": char_start,
+        "char_end": char_start + len(text),
         "embedding_fragment": {
             "schema": 1,
             "parent_id": 42,
             "index": 0,
             "count": 2,
             "start": 0,
-            "end": 7,
-            "source_hash": source_hash(body),
+            "end": dense_end,
+            "source_hash": source_hash(text),
         },
     }
-    matched = _matched_payload(payload)
+
+
+def test_search_evidence_slices_canonical_without_mutating_retained_body():
+    body = "prefix " + "retained evidence " * 1000
+    payload = canonical_payload(body, 7, char_start=500)
+    matched = _content_fields(payload)
     assert matched["content"] == "prefix "
     assert (matched["char_start"], matched["char_end"]) == (500, 507)
+    assert (matched["content_chars"], matched["truncated"]) == (len(body), True)
+    assert matched["evidence_span"] == matched["embedding_span"] == {"start": 0, "end": 7}
+    assert matched["evidence_kind"] == "embedding_span"
     assert payload["content"] == body
     assert payload["char_end"] == 500 + len(body)
 
 
 def test_canonical_sparse_tail_excerpt_is_distinct_from_dense_span():
     text = "orchard material " * 1000 + "stellar plasma evidence"
-    payload = {
-        "content": text,
-        "embedding_text_field": "content",
-        "char_start": 300,
-        "embedding_fragment": {
-            "schema": 1,
-            "parent_id": 42,
-            "index": 0,
-            "count": 2,
-            "start": 0,
-            "end": 1024,
-            "source_hash": source_hash(text),
-        },
-    }
-    evidence = _matched_payload(payload, "stellar")
+    payload = canonical_payload(text, 1024, char_start=300)
+    evidence = _content_fields(payload, "stellar")
     assert evidence["evidence_kind"] == "keyword_excerpt"
     assert "stellar plasma" in evidence["content"]
     assert evidence["embedding_span"] == {"start": 0, "end": 1024}
@@ -94,6 +89,25 @@ def test_canonical_sparse_tail_excerpt_is_distinct_from_dense_span():
     assert evidence["content"] == text[span["start"] : span["end"]]
     assert evidence["char_start"] == 300 + span["start"]
     assert payload["content"] == text
+
+    # The whole passage still tells where the evidence is.
+    full = _content_fields(payload, "stellar", full=True)
+    assert (full["content"], full["truncated"], full["evidence_span"]) == (text, False, span)
+    assert (full["char_start"], full["char_end"]) == (300, 300 + len(text))
+
+
+def test_derived_fragment_evidence_is_relative_to_its_source():
+    text = "orchard material " * 200 + "stellar plasma evidence " + "orchard material " * 200
+    payload = canonical_payload(text, 0, char_start=9000)
+    payload["embedding_fragment"] |= {"index": 1, "start": 5000, "end": 5000 + len(text)}
+    evidence = _content_fields(payload, "stellar")
+    span = evidence["evidence_span"]
+    assert evidence["embedding_span"] == {"start": 5000, "end": 5000 + len(text)}
+    assert evidence["content"] == text[span["start"] - 5000 : span["end"] - 5000]
+    assert evidence["char_start"] - 9000 == span["start"] - 5000
+    beginning = _content_fields(payload)
+    assert beginning["evidence_span"] == beginning["embedding_span"]
+    assert text.startswith(beginning["content"])
 
 
 class PassageEmbedder:
@@ -107,7 +121,7 @@ class PassageEmbedder:
         ]
 
     @staticmethod
-    async def embed_all(texts, *, role="document"):
+    async def embed_all(texts, *, role="document", retry_timeout=None):
         assert all(len(text) <= 1024 for text in texts)
         return [[0.0, 1.0] if "stellar" in text else [1.0, 0.0] for text in texts]
 
@@ -209,32 +223,6 @@ async def test_similarity_reads_every_source_page_and_filters_self_before_groupi
     )
 
 
-@pytest.mark.usefixtures("embedding_generation")
-async def test_chunk_reads_keep_full_canonical_bodies_and_exclude_children():
-    doc_id = uuid4()
-    raw = "source " * 1000
-    canonical = {"document_id": str(doc_id), "type": "doc_chunk", "content": raw}
-    child = {
-        **canonical,
-        "content": "source",
-        "embedding_fragment": {
-            "schema": 1,
-            "index": 1,
-            "count": 2,
-            "parent_id": 42,
-            "start": 7,
-            "end": 14,
-            "source_hash": source_hash(raw),
-        },
-    }
-    storage = AsyncMock()
-    storage.scroll_points.return_value = [canonical, child]
-    engine = DocumentSearchEngine(storage, AsyncMock(), MagicMock(), "coverage")
-    chunks = await engine.get_document_chunks(doc_id)
-    assert [chunk.content for chunk in chunks] == [raw]
-    assert storage.scroll_points.await_args.kwargs["max_results"] == 0
-
-
 @pytest.mark.parametrize("include_chunks", [True, False])
 @pytest.mark.usefixtures("embedding_generation")
 async def test_document_family_filtered_before_retrieval(include_chunks):
@@ -249,31 +237,14 @@ async def test_document_family_filtered_before_retrieval(include_chunks):
 
 
 async def test_blank_query_rejected_before_initializing_collection(monkeypatch):
-    from mcp_docs.tools.search import search_documents
+    from mcp_docs.ops.search import search_documents
 
     initialize = AsyncMock()
-    monkeypatch.setattr("mcp_docs.tools.search.get_search_engine", initialize)
+    monkeypatch.setattr("mcp_docs.singletons.get_search_engine", initialize)
     result = await search_documents(" \n\t ")
     assert isinstance(result, dict)
     assert "error_code" in result
     initialize.assert_not_awaited()
-
-
-async def test_keyword_search_does_not_hide_matches_after_many_fragments(monkeypatch):
-    from mcp_docs.tools.search import keyword_search
-
-    first, second = str(uuid4()), str(uuid4())
-    client = AsyncMock()
-    client.scroll.side_effect = [
-        ([SimpleNamespace(payload={"document_id": first})] * 512, offset) for offset in range(1, 6)
-    ] + [([SimpleNamespace(payload={"document_id": second})], None)]
-    engine = AsyncMock()
-    engine.storage.get_client.return_value = client
-    engine.collection_operation = MagicMock(return_value=AsyncMock())
-    monkeypatch.setattr("mcp_docs.tools.search.get_search_engine", AsyncMock(return_value=engine))
-    results = await keyword_search("evidence", limit=2)
-    assert [result["document_id"] for result in results] == [first, second]
-    assert client.scroll.await_count == 6
 
 
 @pytest.mark.usefixtures("embedding_generation")
@@ -394,9 +365,8 @@ async def test_same_content_current_document_cannot_hide_legacy_document(
     result = await indexer.index_all()
     assert result["indexed"] == 1
     assert extraction.call_count == 1
-    store.update.assert_called_once_with(
-        legacy.id, title=legacy.title, word_count=4, extraction_status=ExtractionStatus.INDEXED
-    )
+    store.mark_indexed.assert_called_once_with(legacy)
+    assert legacy.word_count == 4
 
 
 @pytest.mark.usefixtures("embedding_generation")
@@ -456,10 +426,12 @@ async def test_normal_indexing_bounds_serialized_writes_before_pruning(
         assert count > 30
         assert sum(sizes) > 10_000
         assert operations[-2:] == ["prune old tail", "write"]
-        chunks = await DocumentSearchEngine(
-            storage, PassageEmbedder(), vocab, "coverage"
-        ).get_document_chunks(document.id)
-        assert "".join(chunk.content for chunk in chunks) == source
+        engine = DocumentSearchEngine(storage, PassageEmbedder(), vocab, "coverage")
+        chunks, total = await engine.get_document_chunks(
+            document.id, limit=1000, include_full_content=True
+        )
+        assert total == len(chunks) > 10
+        assert "".join(chunk["content"] for chunk in chunks) == source
         assert await client.retrieve("coverage", ids=[stale.id]) == []
     finally:
         await storage.close()

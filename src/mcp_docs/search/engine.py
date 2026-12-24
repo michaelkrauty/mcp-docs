@@ -3,22 +3,35 @@
 import asyncio
 import logging
 import re
+from bisect import bisect_left
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from typing import Literal, cast
+from typing import Any, Literal, cast
 from uuid import UUID
 
-from qdrant_client.models import FieldCondition, Filter, MatchAny, MatchValue
+from qdrant_client.models import (
+    FieldCondition,
+    Filter,
+    MatchAny,
+    MatchPhrase,
+    MatchValue,
+)
 from vector_core import (
     EmbeddingClient,
     HybridSearcher,
     QdrantStorage,
+    parse_uuid_or_none,
 )
 from vector_core.embeddings.global_vocab import GlobalVocabulary
 from vector_core.embeddings.media import ImagePart, MultimodalInput, NormalizedImage, TextPart
 from vector_core.embeddings.sparse import SparseVector
+from vector_core.embeddings.tokenization import DEFAULT_STOP_TOKENS
 from vector_core.search.rank_fusion import reciprocal_rank_fusion
-from vector_core.storage.embedding_fragments import is_derived_fragment
-from vector_core.storage.embedding_sources import stored_embedding_text
+from vector_core.storage.embedding_fragments import (
+    FRAGMENT_KEY,
+    fragment_marker,
+    is_derived_fragment,
+)
 
 from mcp_docs.embedding import EmbeddingCollection, embedding_operation
 from mcp_docs.models import DocumentNotFoundError
@@ -38,6 +51,18 @@ VISUAL_FILTERS = [
 TEXT_FILTERS: list[FieldCondition | Filter] = [TEXT_TYPES, Filter(must_not=[VISUAL_MODALITY])]
 NO_SPARSE = SparseVector(indices=[], values=[])
 
+# A passage can hold tens of thousands of characters, so results show an excerpt.
+EXCERPT_CHARS = 800
+# How much of an excerpt comes before the match it shows
+LEAD_CHARS = 200
+# Points fetched at once with their complete text
+RETRIEVE_BATCH = 64
+
+
+def _plain_id(point_id: Any) -> int | str:
+    """A point ID as stored, also if the client returned it as a UUID object."""
+    return str(point_id) if isinstance(point_id, UUID) else cast(int | str, point_id)
+
 
 def _caption(payload: dict) -> str:
     """The text part a visual point was embedded with."""
@@ -49,39 +74,94 @@ def _caption(payload: dict) -> str:
     return ""
 
 
-def _matched_payload(payload: dict, query: str | None = None) -> dict:
-    """Return bounded evidence without changing the retained canonical source."""
-    marker = payload.get("embedding_fragment")
-    if not marker:
-        return payload
-    result = dict(payload)
-    result["embedding_span"] = {"start": marker["start"], "end": marker["end"]}
-    result["evidence_span"] = dict(result["embedding_span"])
-    result["evidence_kind"] = "embedding_span"
-    if is_derived_fragment(payload):
-        # Core's child projection already composes document-relative character offsets.
-        return result
-    text = stored_embedding_text(payload)
-    if text is None:
-        raise ValueError("Indexed fragment has no retained source text")
-    start, end = marker["start"], marker["end"]
-    if query and marker["count"] > 1:
-        # Canonical sparse vectors describe the complete retained source, whereas
-        # their dense vector describes only the first span. Show tail keyword
-        # evidence truthfully without relabeling it as the dense-vector span.
-        terms = list(dict.fromkeys(re.findall(r"\w+", query)))
-        if terms:
-            pattern = re.compile(r"\b(?:" + "|".join(map(re.escape, terms)) + r")\b", re.IGNORECASE)
-            match = pattern.search(text, end)
-            if match:
-                start, end = max(0, match.start() - 200), min(len(text), match.end() + 600)
-                result["evidence_kind"] = "keyword_excerpt"
-                result["evidence_span"] = {"start": start, "end": end}
-    result["content"] = text[start:end]
+def _words(query: str) -> list[str]:
+    return re.findall(r"[^\W_]+", query.lower())
+
+
+def _find_words(pattern: str, text: str) -> Iterator[re.Match[str]]:
+    """Whole words of a text, split and compared as by the full-text index."""
+    return re.finditer(rf"(?<![^\W_])(?:{pattern})(?![^\W_])", text, re.IGNORECASE)
+
+
+def _find_phrase(query: str, text: str) -> re.Match[str] | None:
+    words = _words(query)
+    pattern = r"[\W_]+".join(map(re.escape, words))
+    return next(_find_words(pattern, text), None) if words else None
+
+
+def _match_start(text: str, query: str) -> int | None:
+    """Where a text matches a query best: at its phrase, or where most of its words are."""
+    words = _words(query)
+    if not words:
+        return None
+    if phrase := _find_phrase(query, text):
+        return phrase.start()
+    terms = {word for word in words if len(word) > 1} - DEFAULT_STOP_TOKENS or set(words)
+    found = list(_find_words("|".join(map(re.escape, terms)), text))
+    if not found:
+        return None
+    starts = [match.start() for match in found]
+
+    def distinct(index: int) -> int:
+        end = bisect_left(starts, starts[index] + EXCERPT_CHARS - LEAD_CHARS)
+        return len({match.group().lower() for match in found[index:end]})
+
+    return starts[max(range(len(found)), key=distinct)]
+
+
+def _excerpt(text: str, match: int | None = None) -> tuple[int, int]:
+    """Bounds of the excerpt around a match, or at the beginning, cut at a line or word."""
+    if len(text) <= EXCERPT_CHARS:
+        return 0, len(text)
+    start, end = 0, EXCERPT_CHARS
+    if match is not None and match > LEAD_CHARS:
+        start = min(match - LEAD_CHARS, len(text) - EXCERPT_CHARS)
+        end = start + EXCERPT_CHARS
+        for separator in (r"\n\s*", r"\s+"):
+            if cut := re.compile(separator).search(text, start - 1, match):
+                start = cut.end()
+                break
+    if end < len(text):
+        for separator in "\n ":
+            position = text.rfind(separator, end - LEAD_CHARS, end + 1)
+            if position >= 0:
+                end = position
+                break
+    return start, start + len(text[start:end].rstrip())
+
+
+def _content_fields(payload: dict, query: str | None = None, full: bool = False) -> dict:
+    """What a result shows of a point's passage, and where that lies in the document.
+
+    The passage is the whole text the point retains, which ``full`` returns.
+    """
+    passage = payload.get("content") or _caption(payload)
+    match = _match_start(passage, query) if query else None
+    start, end = _excerpt(passage, match)
+    fields: dict[str, Any] = {}
+    marker = fragment_marker(payload)
+    if marker and marker["count"] > 1:
+        # A canonical sparse vector describes the complete retained source, whereas
+        # its dense vector describes only the first span. Tell which one the
+        # evidence is from, relative to that source.
+        offset = marker["start"]
+        span = {"start": offset, "end": marker["end"]}
+        fields["embedding_span"] = fields["evidence_span"] = span
+        fields["evidence_kind"] = "embedding_span"
+        if match is not None:
+            fields["evidence_span"] = {"start": offset + start, "end": offset + end}
+            fields["evidence_kind"] = "keyword_excerpt"
+        elif not is_derived_fragment(payload):
+            end = min(end, marker["end"])
+    if full:
+        start, end = 0, len(passage)
     if isinstance(payload.get("char_start"), int):
-        result["char_start"] = payload["char_start"] + start
-        result["char_end"] = payload["char_start"] + end
-    return result
+        fields["char_start"] = payload["char_start"] + start
+        fields["char_end"] = payload["char_start"] + end
+    fields["content_chars"] = len(passage)
+    fields["truncated"] = end - start < len(passage)
+    fields["content"] = passage[start:end]
+    return fields
 
 
 def _normalize_tag_filters(tags: list[str]) -> list[str]:
@@ -100,14 +180,16 @@ class SearchResult:
     """A single search result."""
 
     document_id: UUID
-    score: float
-    content: str
     point_type: str  # document, doc_chunk, doc_image or doc_page
     filename: str
     path: str
     title: str | None
     doc_type: str
     tags: list[str]
+    content: str  # The passage, or an excerpt of it
+    content_chars: int  # Length of the whole passage
+    truncated: bool
+    score: float | None = None  # Keyword matches are not ranked
     chunk_index: int | None = None
     section_title: str | None = None
     char_start: int | None = None
@@ -119,38 +201,53 @@ class SearchResult:
     page_number: int | None = None
     media_sha256: str | None = None
 
+    @classmethod
+    def from_payload(
+        cls, payload: dict, score: float | None = None, query: str | None = None, full: bool = False
+    ) -> "SearchResult":
+        """Build a result from a point. Raises ValueError if it names no valid document."""
+        return cls(
+            document_id=UUID(str(payload.get("document_id"))),
+            point_type=payload.get("type", "unknown"),
+            filename=payload.get("filename", ""),
+            path=payload.get("path", ""),
+            title=payload.get("title"),
+            doc_type=payload.get("doc_type", ""),
+            tags=payload.get("tags", []),
+            score=score,
+            chunk_index=payload.get("chunk_index"),
+            section_title=payload.get("section_title"),
+            modality=payload.get("modality"),
+            page_number=payload.get("page_number"),
+            media_sha256=payload.get("media_sha256"),
+            **_content_fields(payload, query, full),
+        )
+
     def to_dict(self) -> dict:
         """Convert to dictionary."""
-        result = {
-            "document_id": str(self.document_id),
-            "score": round(self.score, 4),
-            "content": self.content,
-            "point_type": self.point_type,
-            "filename": self.filename,
+        result: dict[str, Any] = {"id": str(self.document_id)}
+        if self.score is not None:
+            result["score"] = round(self.score, 6)
+        result |= {
             "path": self.path,
+            "filename": self.filename,
             "title": self.title,
             "doc_type": self.doc_type,
             "tags": self.tags,
+            "point_type": self.point_type,
         }
-        if self.chunk_index is not None:
-            result["chunk_index"] = self.chunk_index
-        if self.section_title:
-            result["section_title"] = self.section_title
-        if self.char_start is not None:
-            result["char_start"] = self.char_start
-        if self.char_end is not None:
-            result["char_end"] = self.char_end
-        if self.embedding_span is not None:
-            result["embedding_span"] = self.embedding_span
-            result["evidence_span"] = self.evidence_span
-            result["evidence_kind"] = self.evidence_kind
-        if self.modality is not None:
-            result["modality"] = self.modality
-        if self.page_number is not None:
-            result["page_number"] = self.page_number
-        if self.media_sha256 is not None:
-            result["media_sha256"] = self.media_sha256
-        return result
+        optional = (
+            "chunk_index section_title char_start char_end embedding_span evidence_span "
+            "evidence_kind modality page_number media_sha256"
+        )
+        for name in optional.split():
+            if (value := getattr(self, name)) not in (None, ""):
+                result[name] = value
+        return result | {
+            "content_chars": self.content_chars,
+            "truncated": self.truncated,
+            "content": self.content,
+        }
 
 
 class DocumentSearchEngine(EmbeddingCollection):
@@ -249,6 +346,7 @@ class DocumentSearchEngine(EmbeddingCollection):
         include_chunks: bool = True,
         modality: Modality = "text",
         image: NormalizedImage | None = None,
+        include_full_content: bool = False,
     ) -> list[SearchResult]:
         """
         Search documents with hybrid search.
@@ -264,6 +362,7 @@ class DocumentSearchEngine(EmbeddingCollection):
                 standalone images, "all" both, fused by rank. With ``image``,
                 "text" means visual.
             image: A normalized query image, embedded with ``query`` as its caption.
+            include_full_content: Return whole passages instead of excerpts
 
         Returns:
             List of SearchResult ordered by relevance
@@ -307,6 +406,7 @@ class DocumentSearchEngine(EmbeddingCollection):
                     limit,
                     include_chunks,
                     query,
+                    include_full_content,
                     sparse_weight=0.0,
                 )
             ]
@@ -319,6 +419,7 @@ class DocumentSearchEngine(EmbeddingCollection):
                         limit,
                         include_chunks,
                         query,
+                        include_full_content,
                         sparse_weight=0.0,
                     )
                 )
@@ -330,7 +431,13 @@ class DocumentSearchEngine(EmbeddingCollection):
             dense = await self.embedder.embed_single_cached(query, role="query")
             lists.append(
                 await self._query(
-                    dense, sparse, [*TEXT_FILTERS, *filter_conditions], limit, include_chunks, query
+                    dense,
+                    sparse,
+                    [*TEXT_FILTERS, *filter_conditions],
+                    limit,
+                    include_chunks,
+                    query,
+                    include_full_content,
                 )
             )
         if modality in ("visual", "all") and images:
@@ -345,6 +452,7 @@ class DocumentSearchEngine(EmbeddingCollection):
                     limit,
                     include_chunks,
                     query,
+                    include_full_content,
                 )
             )
         return self._fuse(lists, limit, include_chunks)
@@ -383,6 +491,7 @@ class DocumentSearchEngine(EmbeddingCollection):
         limit: int,
         include_chunks: bool,
         query: str,
+        full: bool,
         sparse_weight: float | None = None,
     ) -> list[SearchResult]:
         """Run one ranked search over the active collection."""
@@ -392,49 +501,118 @@ class DocumentSearchEngine(EmbeddingCollection):
             collection=self.collection_name,
             dense_query=dense_vector,
             sparse_query=sparse_vector,
-            # vector-core 1.14 passes these directly to Filter.must, which accepts
-            # nested filters as well as the annotated field conditions.
+            # These go straight to Filter.must, which accepts nested filters as
+            # well as the annotated field conditions.
             filter_conditions=cast(list[FieldCondition], filter_conditions),
             limit=limit,
             sparse_weight=sparse_weight,
             group_by=None if include_chunks else "document_id",
         )
 
-        # Convert to SearchResult objects
         search_results = []
         for result in results:
-            payload = _matched_payload(result.payload, query)
             try:
-                doc_id = UUID(payload.get("document_id", ""))
-            except (ValueError, TypeError):
-                logger.warning(f"Invalid document_id in payload: {payload.get('document_id')}")
-                continue
-
-            search_results.append(
-                SearchResult(
-                    document_id=doc_id,
-                    score=result.score,
-                    content=payload.get("content") or _caption(payload),
-                    point_type=payload.get("type", "unknown"),
-                    filename=payload.get("filename", ""),
-                    path=payload.get("path", ""),
-                    title=payload.get("title"),
-                    doc_type=payload.get("doc_type", ""),
-                    tags=payload.get("tags", []),
-                    chunk_index=payload.get("chunk_index"),
-                    section_title=payload.get("section_title"),
-                    char_start=payload.get("char_start"),
-                    char_end=payload.get("char_end"),
-                    embedding_span=payload.get("embedding_span"),
-                    evidence_span=payload.get("evidence_span"),
-                    evidence_kind=payload.get("evidence_kind"),
-                    modality=payload.get("modality"),
-                    page_number=payload.get("page_number"),
-                    media_sha256=payload.get("media_sha256"),
+                search_results.append(
+                    SearchResult.from_payload(result.payload, result.score, query, full)
                 )
-            )
-
+            except ValueError as e:
+                logger.warning(f"Skipping an unreadable search result {result.id}: {e}")
         return search_results
+
+    async def _payloads(self, point_ids: Iterable[int | str]) -> dict[int | str, dict]:
+        """Payloads of the given points, a bounded number of possibly large ones at a time."""
+        assert self.storage is not None
+        client = await self.storage.get_client()
+        ids = list(point_ids)
+        payloads: dict[int | str, dict] = {}
+        for start in range(0, len(ids), RETRIEVE_BATCH):
+            for point in await client.retrieve(
+                self.collection_name,
+                ids=ids[start : start + RETRIEVE_BATCH],
+                with_payload=True,
+                with_vectors=False,
+            ):
+                payloads[_plain_id(point.id)] = point.payload or {}
+        return payloads
+
+    @embedding_operation()
+    async def keyword_search(
+        self,
+        keyword: str,
+        limit: int = 20,
+        doc_type: str | None = None,
+        search_filename: bool = True,
+        search_content: bool = True,
+        include_full_content: bool = False,
+    ) -> list[SearchResult]:
+        """
+        Find documents with an exact word or phrase, ignoring case.
+
+        Args:
+            keyword: Word or phrase
+            limit: Maximum documents to return
+            doc_type: Filter by document type
+            search_filename: Match filenames
+            search_content: Match passages, titles and tags
+            include_full_content: Return whole passages instead of excerpts
+
+        Returns:
+            One result per document. Those matching by name, title or tags come
+            first, with that summary as content, then those with a matching passage.
+        """
+        collection = self.collection_name
+        await self.ensure_keyword_indexes(collection)
+        assert self.storage is not None
+
+        # Every document has one summary point with its filename, title and tags.
+        wanted = (("filename", search_filename), ("content", search_content))
+        passes = [("document", [field for field, enabled in wanted if enabled])]
+        if search_content:
+            passes.append(("doc_chunk", ["content"]))
+        # A phrase condition on the full-text index matches the keyword's words,
+        # in order, ignoring case.
+        phrase = MatchPhrase(phrase=keyword)
+
+        def is_named(payload: dict) -> bool:
+            """Whether a summary has the phrase where it is wanted. Its content holds it all."""
+            names = [payload.get("filename")] if search_filename else []
+            if search_content:
+                names += [payload.get("title"), *(payload.get("tags") or [])]
+            return any(name and _find_phrase(keyword, name) for name in names)
+
+        found: dict[str, int | str] = {}
+        for point_type, fields in passes:
+            if len(found) >= limit:
+                break
+            conditions: list[FieldCondition | Filter] = [
+                FieldCondition(key="type", match=MatchValue(value=point_type)),
+                Filter(should=[FieldCondition(key=field, match=phrase) for field in fields]),
+            ]
+            if doc_type:
+                conditions.append(FieldCondition(key="doc_type", match=MatchValue(value=doc_type)))
+            # Many chunks of one document can match, so this reads on until it has
+            # enough documents, and fetches no text before it knows which.
+            async for record in self.storage.scroll_records(
+                collection,
+                conditions,
+                payload_fields=["document_id", "filename", "title", "tags"],
+                limit=256,
+            ):
+                payload = record.payload or {}
+                document_id = str(payload.get("document_id"))
+                if parse_uuid_or_none(document_id) and (
+                    point_type != "document" or is_named(payload)
+                ):
+                    found.setdefault(document_id, _plain_id(record.id))
+                if len(found) >= limit:
+                    break
+
+        payloads = await self._payloads(found.values())
+        return [
+            SearchResult.from_payload(payloads[point_id], query=keyword, full=include_full_content)
+            for point_id in found.values()
+            if point_id in payloads
+        ]
 
     @embedding_operation()
     async def find_similar(
@@ -442,6 +620,7 @@ class DocumentSearchEngine(EmbeddingCollection):
         document_id: UUID,
         limit: int = 5,
         exclude_same_document: bool = True,
+        include_full_content: bool = False,
     ) -> list[SearchResult]:
         """
         Find documents similar to a given document.
@@ -450,6 +629,7 @@ class DocumentSearchEngine(EmbeddingCollection):
             document_id: Document to find similar content for
             limit: Maximum results to return
             exclude_same_document: If True, exclude chunks from same document
+            include_full_content: Return whole passages instead of excerpts
 
         Returns:
             List of similar SearchResults. An empty list means the document is
@@ -529,8 +709,7 @@ class DocumentSearchEngine(EmbeddingCollection):
                             score = point.score or 0.0
                             if doc_uuid in best and best[doc_uuid][0] >= score:
                                 continue
-                            point_id = str(point.id) if isinstance(point.id, UUID) else point.id
-                            best[doc_uuid] = (score, point_id)
+                            best[doc_uuid] = (score, _plain_id(point.id))
                 # Only the best requested documents need retaining between batches.
                 best = dict(sorted(best.items(), key=lambda item: item[1][0], reverse=True)[:limit])
             if offset is None:
@@ -554,40 +733,13 @@ class DocumentSearchEngine(EmbeddingCollection):
             return []
         # A canonical target may retain a very large body. Hydrate winners once,
         # rather than transferring the same body for every source-vector query.
-        retained = await client.retrieve(
-            self.collection_name,
-            ids=[point_id for _, point_id in best.values()],
-            with_payload=True,
-            with_vectors=False,
-        )
-        payloads = {
-            str(point.id) if isinstance(point.id, UUID) else point.id: point.payload or {}
-            for point in retained
-        }
+        payloads = await self._payloads(point_id for _, point_id in best.values())
         results = []
-        for doc_uuid, (score, point_id) in best.items():
+        for score, point_id in best.values():
             if point_id not in payloads:
                 raise RuntimeError("Similarity result changed during retrieval; retry the search")
-            payload = _matched_payload(payloads[point_id])
             results.append(
-                SearchResult(
-                    document_id=doc_uuid,
-                    score=score,
-                    content=payload.get("content", ""),
-                    point_type=payload.get("type", "unknown"),
-                    filename=payload.get("filename", ""),
-                    path=payload.get("path", ""),
-                    title=payload.get("title"),
-                    doc_type=payload.get("doc_type", ""),
-                    tags=payload.get("tags", []),
-                    chunk_index=payload.get("chunk_index"),
-                    section_title=payload.get("section_title"),
-                    char_start=payload.get("char_start"),
-                    char_end=payload.get("char_end"),
-                    embedding_span=payload.get("embedding_span"),
-                    evidence_span=payload.get("evidence_span"),
-                    evidence_kind=payload.get("evidence_kind"),
-                )
+                SearchResult.from_payload(payloads[point_id], score, full=include_full_content)
             )
         return results
 
@@ -595,60 +747,48 @@ class DocumentSearchEngine(EmbeddingCollection):
     async def get_document_chunks(
         self,
         document_id: UUID,
-    ) -> list[SearchResult]:
+        offset: int = 0,
+        limit: int = 10,
+        include_full_content: bool = False,
+    ) -> tuple[list[dict], int]:
         """
-        Get all indexed chunks for a document.
+        Read some of a document's indexed chunks, in order.
 
         Args:
             document_id: Document ID
+            offset: Number of chunks to skip
+            limit: Maximum chunks to return
+            include_full_content: Return whole chunks instead of their beginnings
 
         Returns:
-            List of chunks ordered by chunk_index
+            The chunks as dictionaries, and how many the document has
         """
         await self._ensure_components()
         if self.storage is None:
             raise RuntimeError("Storage not initialized. Call _ensure_components() first.")
 
-        results = await self.storage.scroll_points(
+        positions: list[tuple[int, int | str]] = []
+        async for record in self.storage.scroll_records(
             self.collection_name,
-            filter_conditions=[
+            [
                 FieldCondition(key="type", match=MatchValue(value="doc_chunk")),
                 FieldCondition(key="document_id", match=MatchValue(value=str(document_id))),
             ],
-            limit=1000,
-            max_results=0,
-        )
+            payload_fields=["chunk_index", FRAGMENT_KEY],
+        ):
+            payload = record.payload or {}
+            if not is_derived_fragment(payload):
+                positions.append((payload.get("chunk_index") or 0, _plain_id(record.id)))
+        positions.sort(key=lambda position: position[0])
 
+        page = [point_id for _, point_id in positions[offset : offset + limit]]
+        payloads = await self._payloads(page)
+        shown = "chunk_index section_title char_start char_end content_chars truncated content"
         chunks = []
-        for payload in results:
-            if is_derived_fragment(payload):
-                continue
-            try:
-                doc_uuid = UUID(payload.get("document_id", ""))
-            except (ValueError, TypeError):
-                continue
-
-            chunks.append(
-                SearchResult(
-                    document_id=doc_uuid,
-                    score=1.0,  # No score for scroll
-                    content=payload.get("content", ""),
-                    point_type=payload.get("type", "unknown"),
-                    filename=payload.get("filename", ""),
-                    path=payload.get("path", ""),
-                    title=payload.get("title"),
-                    doc_type=payload.get("doc_type", ""),
-                    tags=payload.get("tags", []),
-                    chunk_index=payload.get("chunk_index"),
-                    section_title=payload.get("section_title"),
-                    char_start=payload.get("char_start"),
-                    char_end=payload.get("char_end"),
-                )
-            )
-
-        # Sort by chunk index
-        chunks.sort(key=lambda c: c.chunk_index or 0)
-        return chunks
+        for payload in (payloads[point_id] for point_id in page if point_id in payloads):
+            chunk = {**payload, **_content_fields(payload, full=include_full_content)}
+            chunks.append({key: chunk[key] for key in shown.split() if chunk.get(key) is not None})
+        return chunks, len(positions)
 
     async def close(self) -> None:
         """Close async resources."""

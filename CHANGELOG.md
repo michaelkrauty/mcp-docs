@@ -1,5 +1,60 @@
 # Changelog
 
+## [3.0.0] - 2026-12-23
+
+Results are excerpts instead of whole passages, the CLI and the MCP tools report lists and errors in the same shape, and commands that only read the registry start about ten times faster. Existing databases and indexes keep working. Run `docs index --all --force` once to give existing documents the better keyword vectors of vector-core 2.0.
+
+### Changed
+
+- **Breaking:** Qdrant 1.16 or later is required. vector-core is pinned to v2.0.0, whose search scores are much smaller than before.
+- **Breaking:** search results show an excerpt of up to 800 characters around the match instead of the whole passage of up to 80,000. `content_chars` is the length of the passage, and `truncated` tells whether it was cut. `--full` or `include_full_content=True` returns whole passages.
+- **Breaking:** `docs show --chunks` and `get_document(include_chunks=True)` return the beginnings of 10 chunks at a time, with `total_chunks` and `truncated`. Page with `--chunk-offset` and `--chunk-limit`, or `chunk_offset` and `chunk_limit`. A chunk no longer repeats the metadata of its document.
+- **Breaking:** lists are `{"results": [...], "truncated": false, "notes": []}` in `--json` output and MCP results, and a search result has the `id` of its document instead of a `document_id`.
+- **Breaking:** errors are `{"error": {"code": "...", "message": "..."}}`. With `--json` they go to stdout, and MCP results carry `isError`.
+- **Breaking:** scans and index runs that fail for some files are errors in MCP results, too. They have the code `incomplete` there and in `--json` output, a message that names the failures, and the result in their `details`.
+- **Breaking:** MCP tools refuse arguments that they do not have, such as a misspelled `apply`, instead of ignoring them. `apply` and the other switches of tools that change something have to be `true` or `false`, not `"yes"` or `1`. These and other invalid arguments are errors with the code `invalid_input`.
+- **Breaking:** `-t` is short for `--tag`, and `-T` for `--type`.
+- **Breaking:** `docs root rm --delete-documents` and `manage_roots(action="remove", delete_documents=True)` only list the documents they would unregister, unless given `--apply` or `apply=True`.
+- **Breaking:** `docs tag` needs a tag, or `--clear` to remove them all.
+- **Breaking:** tags beyond `DOCS_MAX_TAGS_PER_DOCUMENT` and `DOCS_MAX_TAG_LENGTH` are rejected. The settings had no effect before.
+- `docs grep` and `keyword_search` return up to 20 documents by default, instead of 100 and 10, each with an excerpt. Those whose name, title or tags match come first.
+- While the embedding service is unavailable, writing a single document gives up after 30 seconds, and `docs index --all` after 10 minutes.
+- Registering a document no longer makes other commands and servers wait while it is embedded, only while it is written.
+- A file that is registered on its own belongs to the root that contains it at once, instead of after the next scan.
+- `docs index --all` finishes one document after the other instead of extracting all of them first, so that an interruption keeps what was done.
+
+### Added
+
+- The path of a registered file works wherever a document ID does, in the CLI and the MCP tools, and `docs show`, `docs add` and `docs rm` take several.
+- `docs ls --files`, `docs list`, `docs help [COMMAND]`, and a hint when a search looks like a mistyped command.
+- Notes on stderr when nothing was found or when there is more than is shown.
+- `docs show --page N` without `--out` saves the image in the cache directory and prints its path.
+- The MCP server processes what was left queued, interrupted or unindexed as soon as it starts, not only after the first registration or scan. It retries failed extractions once a day.
+- A document whose indexing failed says why in `extraction_error`.
+- MCP server instructions, annotations that tell read-only from destructive tools, and enumerated values for document types and states. The tool schemas are smaller all the same.
+
+### Removed
+
+- **Breaking:** the package `mcp_docs.integration`, background scanning, and other methods that neither the CLI nor the server used.
+
+### Fixed
+
+- `docs add` and `register_document` process a document again if its extraction or indexing had failed or never finished. They used to report it as already registered and leave it at that.
+- A registered file that has changed keeps its document when it is registered again or found by a scan of a new root, instead of getting a second one.
+- A file that takes over the content of another document no longer leaves its former content in the search results, and is no longer processed again by every scan if that document's own file is gone (#65). Copies of a file no longer pass their document around with every scan.
+- A file that a scan had marked deleted is indexed again when it is registered again or returns under another name. A file that takes the name of a renamed one before the next scan is no longer left out.
+- A file that was backed up and then changed keeps its document, instead of losing it to the backup.
+- Registering a file that was moved out of its root no longer leaves it assigned to that root, whose next scan would delete it from the index.
+- `docs rm`, `docs root rm --delete-documents` and their MCP equivalents keep a document registered, and fail, if it cannot be removed from the index. It used to stay in the search results for good.
+- A renamed file whose new name cannot be written to the index is indexed again, instead of being found under its former name for good.
+- An interrupted scan no longer loses the changes it had found. The next one submits documents that were left unfinished, and failed ones whose file was touched since.
+- `docs index` of a document whose extraction failed gives the reason and the command to retry it, and `docs index --all` no longer reports the documents of deleted files as errors.
+- A document whose processing is interrupted is queued again, one whose file moves, changes or vanishes meanwhile is treated accordingly, and several processes no longer work on the same one. A worker that is late no longer replaces what was registered after it had started.
+- Indexing or deleting a document no longer leaves wrong word counts in the shared keyword statistics if it fails or is cancelled, and replacing a document of an earlier release removes exactly the words it was counted with. The statistics and the index are separate databases, so a process that is killed or loses its connection to Qdrant while it writes a document can still leave the counts of that one wrong. `docs index --all --force` counts all of them again, and now fails if it cannot.
+- `docs grep --content-only` and `keyword_search(search_filename=False)` no longer match filenames, and a search for the word `tags` no longer finds every document that has any.
+- An MCP client that cancels a request while the index is written no longer ends the server.
+- `docs ls --root` and `list_documents(document_root=...)` accept relative paths.
+
 ## [2.0.0] - 2026-12-22
 
 The MCP server now exposes 11 tools instead of 39, and document commands moved to the top level of the `docs` CLI. Stored data and configuration are unchanged.

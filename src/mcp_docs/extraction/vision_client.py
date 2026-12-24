@@ -236,12 +236,3 @@ Begin OCR transcription:"""
         except Exception as e:
             self._record_failure()
             raise VisionOCRError(f"Vision OCR error for page {page_num}: {e}") from e
-
-    async def health_check(self) -> bool:
-        """Check if the vision server is reachable."""
-        try:
-            client = await self._get_client()
-            resp = await client.get(f"{self.base_url}/health", timeout=5.0)
-            return resp.status_code == 200
-        except Exception:
-            return False

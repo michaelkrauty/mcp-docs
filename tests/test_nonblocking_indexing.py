@@ -17,9 +17,9 @@ from vector_core.errors import ErrorCode, is_error_response
 
 from mcp_docs.extraction import ocr as ocr_mod
 from mcp_docs.models import ExtractedContent
+from mcp_docs.ops.indexing import index_documents
 from mcp_docs.settings import settings
 from mcp_docs.storage.database import compute_file_hash
-from mcp_docs.tools.indexing import index_documents
 from tests.test_source_repair_safety import prepared
 
 pytestmark = pytest.mark.usefixtures("embedding_generation")
@@ -59,9 +59,9 @@ async def test_index_all_extracts_off_the_event_loop(document_store, sample_text
 @contextmanager
 def tool_dependencies(document_store, indexer, extract):
     with (
-        patch("mcp_docs.tools.indexing.get_document_store", return_value=document_store),
+        patch("mcp_docs.singletons.get_document_store", return_value=document_store),
         patch(
-            "mcp_docs.tools.indexing.get_document_indexer",
+            "mcp_docs.singletons.get_document_indexer",
             new=AsyncMock(return_value=indexer),
         ),
         patch("mcp_docs.extraction.extractor.extract_content", new=extract),

@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import pytest
 
-# Set before importing server modules, whose settings are initialized at import.
+# Set before anything reads the settings, which happens once.
 _test_state = tempfile.TemporaryDirectory(prefix="mcp-docs-tests-")
 atexit.register(_test_state.cleanup)
 os.environ["VECTOR_SHARED_DATA_DIR"] = str(Path(_test_state.name) / "data")
@@ -22,6 +22,14 @@ os.environ["VECTOR_QDRANT_URL"] = os.environ.get("MCP_DOCS_TEST_QDRANT_URL", "ht
 os.environ["VECTOR_EMBEDDING_URL"] = os.environ.get(
     "MCP_DOCS_TEST_EMBEDDING_URL", "http://127.0.0.1:1"
 )
+# An unavailable service fails at once instead of being waited for.
+os.environ["VECTOR_EMBEDDING_DOCUMENT_RETRY_TIMEOUT_SECONDS"] = "0"
+os.environ["VECTOR_EMBEDDING_QUERY_RETRY_TIMEOUT_SECONDS"] = "0"
+
+from vector_core.settings import settings as _vector_settings  # noqa: E402
+
+# Read them now, so that no test which changes the environment is the first to.
+_ = _vector_settings.cache_dir
 
 
 def qdrant_available() -> bool:

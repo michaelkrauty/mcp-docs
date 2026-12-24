@@ -2,73 +2,55 @@
 
 from typing import Literal
 
+from pydantic import StrictBool
 from vector_core.errors import ErrorCode, error_response
+from vector_core.mcp import wrap_mcp_error_envelope
 
 from mcp_docs.app import mcp
 from mcp_docs.ops import roots as ops
-from mcp_docs.ops._common import Deps
-from mcp_docs.singletons import (
-    get_document_indexer,
-    get_document_processor,
-    get_document_scanner,
-    get_document_store,
-    get_integrity_manager,
-)
+from mcp_docs.ops._common import check_complete
+from mcp_docs.tools._types import DESTRUCTIVE
 
 
-def _deps() -> Deps:
-    """Providers resolved from this module's globals at call time (patchable)."""
-    return Deps(
-        get_document_indexer=get_document_indexer,
-        get_document_processor=get_document_processor,
-        get_document_scanner=get_document_scanner,
-        get_document_store=get_document_store,
-        get_integrity_manager=get_integrity_manager,
-    )
-
-
-@mcp.tool()
+@mcp.tool(annotations=DESTRUCTIVE)
+@wrap_mcp_error_envelope
 async def manage_roots(
     action: Literal["list", "add", "remove", "scan"] = "list",
     path: str | None = None,
     name: str | None = None,
-    recursive: bool = True,
-    auto_scan: bool = True,
-    delete_documents: bool = False,
-) -> list[dict] | dict:
+    recursive: StrictBool = True,
+    auto_scan: StrictBool = True,
+    delete_documents: StrictBool = False,
+    apply: StrictBool = False,
+) -> dict:
     """
     List, add, remove or scan document roots (directories of indexed files).
 
     A scan registers new files, re-queues modified ones, follows moves and
-    renames by content hash, and marks missing files deleted.
+    renames by content hash, and marks missing files deleted. If that fails for
+    some files, so does the call, with the code incomplete and the result in the
+    details of the error. The documents are then processed in the background, and
+    those that this fails for have the extraction_status failed or extracted.
 
     Args:
-        action: "list" all roots (default), "add", "remove" or "scan"
-        path: Root directory; required for add and remove. Omit it with scan
+        action: What to do
+        path: Root directory, required for add and remove. Omit it with scan
             to scan every enabled root.
-        name: Optional friendly name (add)
+        name: Friendly name (add)
         recursive: Include subdirectories (add)
-        auto_scan: Scan immediately after adding (add)
-        delete_documents: Also unregister the root's documents (remove). Files
-            on disk are never deleted.
-
-    Returns:
-        Root list, root info, removal counts or scan statistics, or error dict
+        auto_scan: Scan immediately (add)
+        delete_documents: Also unregister the root's documents (remove). Lists
+            them without removing anything unless apply is true. Files are kept.
+        apply: Carry out delete_documents
     """
     if action == "list":
-        return await ops.list_document_roots(deps=_deps())
+        return await ops.list_document_roots()
     if action == "scan":
-        if path is None:
-            return await ops.scan_all_roots(deps=_deps())
-        if not path.strip():
-            return error_response(ErrorCode.INVALID_INPUT, "path cannot be empty")
-        return await ops.scan_document_root(path, deps=_deps())
-    if action not in {"add", "remove"}:
-        return error_response(ErrorCode.INVALID_INPUT, f"Unknown action: {action}")
-    if not path or not path.strip():
+        scan = ops.scan_all_roots() if path is None else ops.scan_document_root(path)
+        return check_complete(await scan)
+    if path is None:
         return error_response(ErrorCode.INVALID_INPUT, f"path is required to {action} a root")
-    if action == "add":
-        return await ops.add_document_root(
-            path, name=name, recursive=recursive, auto_scan=auto_scan, deps=_deps()
-        )
-    return await ops.remove_document_root(path, delete_documents=delete_documents, deps=_deps())
+    if action == "remove":
+        return await ops.remove_document_root(path, delete_documents=delete_documents, apply=apply)
+    added = ops.add_document_root(path, name=name, recursive=recursive, auto_scan=auto_scan)
+    return check_complete(await added)

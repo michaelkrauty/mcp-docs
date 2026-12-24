@@ -4,17 +4,23 @@ Everything here is synchronous and CPU or disk bound; the indexer runs it in a
 worker thread, outside the collection write lock.
 """
 
+from __future__ import annotations
+
 import io
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from pypdf import PdfReader
-from pypdf.errors import PdfReadError
 from vector_core.embeddings.media import MediaStore, NormalizedImage, normalize_image
 
 from mcp_docs.extraction.ocr import _page_runs, _pdf2image
 from mcp_docs.models import Document, DocumentType
 from mcp_docs.settings import settings
+
+if TYPE_CHECKING:
+    from pypdf import PdfReader
 
 logger = logging.getLogger(__name__)
 
@@ -41,38 +47,39 @@ def normalize(source: bytes | Path) -> NormalizedImage:
     )
 
 
-def _pdf_reader(path: Path) -> PdfReader:
+@contextmanager
+def _open_pdf(path: Path) -> Iterator[PdfReader]:
+    """Read a PDF, raising a ValueError if it is damaged or encrypted."""
+    from pypdf import PdfReader
+    from pypdf.errors import PdfReadError
+
     try:
         reader = PdfReader(path)
         if reader.is_encrypted:
             raise ValueError(f"Cannot read encrypted PDF: {path}")
-        return reader
+        yield reader
     except PdfReadError as e:
         raise ValueError(f"Cannot read PDF {path}: {e}") from e
 
 
 def pdf_page_count(path: Path) -> int:
-    try:
-        return len(_pdf_reader(path).pages)
-    except PdfReadError as e:
-        raise ValueError(f"Cannot read PDF {path}: {e}") from e
+    with _open_pdf(path) as reader:
+        return len(reader.pages)
 
 
 def _has_embedded_images(path: Path, pages: int) -> bool:
-    reader = _pdf_reader(path)
-    try:
-        count = min(pages, len(reader.pages))
-    except PdfReadError as e:
-        raise ValueError(f"Cannot read PDF {path}: {e}") from e
-    for index in range(count):
-        try:
-            # Lists image XObjects without decoding them.
-            if len(reader.pages[index].images):
-                return True
-        except PdfReadError as e:
-            raise ValueError(f"Cannot read PDF {path}: {e}") from e
-        except Exception as e:
-            logger.debug(f"Could not list images on page {index + 1} of {path.name}: {e}")
+    from pypdf.errors import PdfReadError
+
+    with _open_pdf(path) as reader:
+        for index in range(min(pages, len(reader.pages))):
+            try:
+                # Lists image XObjects without decoding them.
+                if len(reader.pages[index].images):
+                    return True
+            except PdfReadError:
+                raise
+            except Exception as e:
+                logger.debug(f"Could not list images on page {index + 1} of {path.name}: {e}")
     return False
 
 
@@ -88,12 +95,9 @@ def select_pdf_pages(path: Path, document: Document, extraction_method: str = ""
         if not extraction_method:
             # Backfills lack the extraction method. The registered word count
             # may include OCR, so check the original text layer instead.
-            try:
-                reader = _pdf_reader(path)
+            with _open_pdf(path) as reader:
                 pages = [p for p in pages if p <= len(reader.pages)]
                 words = sum(len((reader.pages[p - 1].extract_text() or "").split()) for p in pages)
-            except PdfReadError as e:
-                raise ValueError(f"Cannot read PDF {path}: {e}") from e
             if words < MIN_WORDS_PER_PAGE * len(pages):
                 return []
     if not pages or settings.visual_pages == "all":

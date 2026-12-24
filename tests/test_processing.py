@@ -1,660 +1,493 @@
-"""Tests for document processing queue."""
+"""Tests for the document processing queue, which processes share through the registry."""
 
 import asyncio
-import tempfile
-import time
-from datetime import UTC, datetime
+import os
+import sqlite3
+import threading
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
 
+import anyio
 import pytest
 
-from mcp_docs.models import ExtractionStatus
+from mcp_docs.models import (
+    DocumentNotFoundError,
+    DocumentStatus,
+    ExtractedContent,
+    ExtractionStatus,
+    SourceChangedError,
+)
 from mcp_docs.processing import (
     DocumentProcessor,
-    ProcessingResult,
     ProcessingStatus,
     ProcessingTask,
 )
-from mcp_docs.storage.database import DocumentStore, compute_file_hash
+from mcp_docs.storage.database import DocumentStore, _process_key, compute_file_hash
 
 
 @pytest.fixture
-def temp_dir():
-    """Create a temporary directory for test files."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        yield Path(tmpdir)
-
-
-@pytest.fixture
-def store(temp_dir: Path):
-    """Create a temporary DocumentStore."""
-    db_path = temp_dir / "test_docs.db"
-    store = DocumentStore(db_path=db_path)
+def store(tmp_path):
+    store = DocumentStore(db_path=tmp_path / "documents.db")
     yield store
     store.close()
 
 
 @pytest.fixture
-def sample_file(temp_dir: Path) -> Path:
-    """Create a sample text file."""
-    file_path = temp_dir / "sample.txt"
-    file_path.write_text("Hello, World! This is a test document for processing.")
-    return file_path
+def register(store, tmp_path):
+    """Register a new text file."""
+
+    def run(name="report.txt", text=None, **state):
+        path = tmp_path / name
+        path.write_text(text or f"Contents of {name}")
+        document = store.register(path)
+        return store.update(document.id, **state) if state else document
+
+    return run
 
 
 @pytest.fixture
-def sample_markdown(temp_dir: Path) -> Path:
-    """Create a sample markdown file."""
-    file_path = temp_dir / "sample.md"
-    file_path.write_text("# Test Document\n\nThis is the content of the test.")
-    return file_path
+def start(store):
+    """Start processors that report to a list, and stop them afterwards."""
+    processors = []
 
-
-class TestProcessingTask:
-    """Tests for ProcessingTask dataclass."""
-
-    def test_task_ordering_by_priority(self, temp_dir: Path) -> None:
-        """Higher priority (lower number) tasks come first."""
-        from uuid import uuid4
-
-        task_low = ProcessingTask(
-            document_id=uuid4(),
-            path=temp_dir / "low.txt",
-            priority=10,
-        )
-        task_high = ProcessingTask(
-            document_id=uuid4(),
-            path=temp_dir / "high.txt",
-            priority=1,
-        )
-
-        assert task_high < task_low  # High priority comes first
-
-
-class TestDocumentProcessor:
-    """Tests for DocumentProcessor."""
-
-    @pytest.mark.asyncio
-    async def test_start_and_stop(
-        self, store: DocumentStore, temp_dir: Path
-    ) -> None:
-        """Can start and stop processor."""
-        processor = DocumentProcessor(store, max_workers=1)
-
+    async def run(**options):
+        results = []
+        processor = DocumentProcessor(store, on_complete=results.append, **options)
+        processors.append(processor)
         await processor.start()
-        assert processor.is_running
+        return processor, results
 
+    yield run
+    assert not any(processor._workers for processor in processors), "stop() was not called"
+
+
+def fake_indexer(store, **methods):
+    """An indexer that only records what is indexed."""
+    indexer = MagicMock(**methods)
+
+    async def index(document_id, text, *, expected_content_hash, verify_source, mark_indexed):
+        assert store.read(document_id).content_hash == expected_content_hash and not mark_indexed
+        return 1
+
+    indexer.index_document = AsyncMock(side_effect=index)
+    return indexer
+
+
+def owned_by(store, document, process_id):
+    """Pretend that another process has queued or claimed a document."""
+    conn = store._get_conn()
+    with conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO processing_attempts VALUES (?, ?)",
+            (str(document.id), f"{_process_key(process_id)}:{uuid4()}"),
+        )
+
+
+async def drain(processor, *documents):
+    for document in documents:
+        assert await processor.enqueue(document.id)
+    await asyncio.wait_for(processor.queue.join(), timeout=60)
+    await processor.stop()
+
+
+def test_task_ordering_by_priority():
+    """Higher priority (lower number) tasks come first, then those queued earlier."""
+    low, first, second = (ProcessingTask(uuid4(), Path("x"), priority) for priority in (10, 1, 1))
+    assert sorted([low, second, first]) == [first, second, low]
+
+
+class TestProcessing:
+    async def test_extracts_queued_documents(self, store, register, start):
+        documents = [register("a.txt", "three words here"), register("b.md", "# Title\n\ntext")]
+        processor, results = await start()
+        await drain(processor, *documents)
+        assert {result.document_id for result in results} == {doc.id for doc in documents}
+        assert {result.status for result in results} == {ProcessingStatus.COMPLETED}
+        text, markdown = (store.read(document.id) for document in documents)
+        assert (text.extraction_status, text.word_count) == ("extracted", 3)
+        assert markdown.title == "Title"
+
+    async def test_failure_is_recorded(self, store, register, start):
+        document = register()
+        Path(document.path).unlink()
+        processor, results = await start()
+        await drain(processor, document)
+        (result,) = results
+        assert result.status == ProcessingStatus.FAILED and "not found" in result.error
+        failed = store.read(document.id)
+        assert (failed.extraction_status, failed.extraction_error) == ("failed", result.error)
+
+    async def test_a_failing_callback_does_not_end_the_worker(self, store, register):
+        callback = MagicMock(side_effect=[RuntimeError("callback"), None])
+        processor = DocumentProcessor(store, max_workers=1, on_complete=callback)
+        await processor.start()
+        await drain(processor, register("a.txt"), register("b.txt"))
+        assert callback.call_count == 2
+
+    async def test_unknown_document_is_rejected(self, store):
+        with pytest.raises(DocumentNotFoundError):
+            await DocumentProcessor(store).enqueue(uuid4())
+
+    async def test_full_queue_is_reported(self, store, register):
+        processor = DocumentProcessor(store, max_queue_size=1)
+        first, second = register("a.txt"), register("b.txt")
+        assert await processor.enqueue(first.id)
+        assert not await processor.enqueue(second.id, timeout=0.01)
+        with anyio.move_on_after(0.01):
+            await processor.enqueue(second.id)
+        # It stays queued, for whoever takes it next.
+        rejected = store.read(second.id)
+        assert (rejected.extraction_status, rejected.extraction_error) == ("queued", None)
+        assert store.is_being_processed(first.id) and not store.is_being_processed(second.id)
+
+    async def test_submission_waits_for_room(self, store, register, start):
+        processor, results = await start(max_workers=1, max_queue_size=1)
+        await drain(processor, *(register(f"{number}.txt") for number in range(5)))
+        assert {result.status for result in results} == {ProcessingStatus.COMPLETED}
+        assert len(results) == 5
+
+    async def test_moved_file_is_found_at_its_new_path(self, store, register, start):
+        document = register("before.txt")
+        processor, results = await start()
         await processor.stop()
-        assert not processor.is_running
-
-    @pytest.mark.asyncio
-    async def test_enqueue_and_process(
-        self, store: DocumentStore, sample_file: Path
-    ) -> None:
-        """Can enqueue and process a document."""
-        # Register document first
-        content_hash = compute_file_hash(sample_file)
-        doc = store.register(sample_file, content_hash)
-
-        processor = DocumentProcessor(store, max_workers=1)
+        await processor.enqueue(document.id)
+        path = Path(document.path)
+        store.update(document.id, path=str(path.rename(path.with_name("after.txt"))))
         await processor.start()
+        await asyncio.wait_for(processor.queue.join(), timeout=60)
+        await processor.stop()
+        assert [result.status for result in results] == [ProcessingStatus.COMPLETED]
 
+    async def test_database_error_does_not_strand_a_document(
+        self, monkeypatch, store, register, start
+    ):
+        document = register()
+        processor, results = await start()
+        with monkeypatch.context() as context:
+            locked = sqlite3.OperationalError("database is locked")
+            context.setattr(store, "claim", MagicMock(side_effect=locked))
+            await drain(processor, document)
+        assert not results and store.read(document.id).extraction_status == "queued"
+        assert not store.is_being_processed(document.id)
+
+
+class TestSharedRegistry:
+    async def test_document_is_processed_by_one_process(self, store, register, start):
+        document = register()
+        extractor = MagicMock()
+        processor, results = await start(extractor=extractor)
+        other = DocumentStore(store.db_path)
         try:
-            # Enqueue
-            await processor.enqueue(doc.id, sample_file)
-
-            # Wait for processing
-            result = await processor.wait_for(doc.id, timeout=10.0)
-
-            assert result is not None
-            assert result.status == ProcessingStatus.COMPLETED
-            assert result.document_id == doc.id
-            assert result.word_count > 0
-
-            # Verify document was updated
-            updated = store.read(doc.id)
-            assert updated.word_count is not None
-            assert updated.word_count > 0
-
+            await processor.enqueue(document.id)
+            assert other.claim(document.id, other.mark_queued(document.id))
+            await asyncio.wait_for(processor.queue.join(), timeout=60)
         finally:
+            other.close()
             await processor.stop()
+        assert [result.status for result in results] == [ProcessingStatus.SKIPPED]
+        extractor.extract.assert_not_called()
+        assert store.read(document.id).extraction_status == "processing"  # Left to the other
+        assert store.is_being_processed(document.id)
 
-    @pytest.mark.asyncio
-    async def test_process_markdown_extracts_title(
-        self, store: DocumentStore, sample_markdown: Path
-    ) -> None:
-        """Processing markdown extracts title from H1."""
-        content_hash = compute_file_hash(sample_markdown)
-        doc = store.register(sample_markdown, content_hash)
+    async def test_file_changed_during_extraction_is_processed_again(self, store, register, start):
+        document = register(text="first")
+        path = Path(document.path)
+        started, release = threading.Event(), threading.Event()
+        extracted = []
 
-        processor = DocumentProcessor(store, max_workers=1)
-        await processor.start()
+        def extract(path):
+            text = path.read_text()
+            extracted.append(text)
+            if text == "first":
+                started.set()
+                assert release.wait(60)
+            return ExtractedContent(text=text, title=text, page_count=None, word_count=1)
 
-        try:
-            await processor.enqueue(doc.id, sample_markdown)
-            result = await processor.wait_for(doc.id, timeout=10.0)
-
-            assert result is not None
-            assert result.status == ProcessingStatus.COMPLETED
-            assert result.title == "Test Document"
-
-            # Verify in store
-            updated = store.read(doc.id)
-            assert updated.title == "Test Document"
-
-        finally:
-            await processor.stop()
-
-    @pytest.mark.asyncio
-    async def test_get_status_queued(
-        self, store: DocumentStore, sample_file: Path
-    ) -> None:
-        """get_status returns queued status for unprocessed docs."""
-        content_hash = compute_file_hash(sample_file)
-        doc = store.register(sample_file, content_hash)
-
-        # Don't start workers - document stays queued
-        processor = DocumentProcessor(store, max_workers=0)
-
-        await processor.queue.put(
-            ProcessingTask(document_id=doc.id, path=sample_file)
-        )
-
-        status = processor.get_status(doc.id)
-        assert status["status"] == ProcessingStatus.QUEUED.value
-
-    @pytest.mark.asyncio
-    async def test_get_status_completed(
-        self, store: DocumentStore, sample_file: Path
-    ) -> None:
-        """get_status returns completed status after processing."""
-        content_hash = compute_file_hash(sample_file)
-        doc = store.register(sample_file, content_hash)
-
-        processor = DocumentProcessor(store, max_workers=1)
-        await processor.start()
-
-        try:
-            await processor.enqueue(doc.id, sample_file)
-            await processor.wait_for(doc.id, timeout=10.0)
-
-            status = processor.get_status(doc.id)
-            assert status["status"] == ProcessingStatus.COMPLETED.value
-
-        finally:
-            await processor.stop()
-
-    @pytest.mark.asyncio
-    async def test_list_queued(
-        self, store: DocumentStore, temp_dir: Path
-    ) -> None:
-        """list_queued shows documents in pipeline."""
-        # Create multiple files
-        files = []
-        for i in range(3):
-            f = temp_dir / f"file{i}.txt"
-            f.write_text(f"Content {i}")
-            files.append(f)
-            doc = store.register(f, compute_file_hash(f))
-
-        processor = DocumentProcessor(store, max_workers=1)
-        await processor.start()
-
-        try:
-            # Enqueue all
-            for f in files:
-                doc = store.get_by_hash(compute_file_hash(f))
-                await processor.enqueue(doc.id, f)
-
-            # Check queue status
-            queued = processor.list_queued()
-            # Should have at least queue size info
-            assert len(queued) >= 1
-
-        finally:
-            await processor.stop()
-
-    @pytest.mark.asyncio
-    async def test_wait_for_timeout(
-        self, store: DocumentStore, sample_file: Path
-    ) -> None:
-        """wait_for returns None on timeout."""
-        from uuid import uuid4
-
-        processor = DocumentProcessor(store, max_workers=0)  # No workers
-
-        # Wait for non-existent doc
-        result = await processor.wait_for(uuid4(), timeout=0.1)
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_process_failure(
-        self, store: DocumentStore, temp_dir: Path
-    ) -> None:
-        """Processing failure is handled gracefully."""
-        # Register a file that will be deleted
-        file_path = temp_dir / "will_delete.txt"
-        file_path.write_text("Temporary content")
-        content_hash = compute_file_hash(file_path)
-        doc = store.register(file_path, content_hash)
-
-        # Delete the file before processing
-        file_path.unlink()
-
-        processor = DocumentProcessor(store, max_workers=1)
-        await processor.start()
-
-        try:
-            await processor.enqueue(doc.id, file_path)
-            result = await processor.wait_for(doc.id, timeout=10.0)
-
-            assert result is not None
-            assert result.status == ProcessingStatus.FAILED
-            assert result.error is not None
-
-        finally:
-            await processor.stop()
-
-
-class TestWaitForDocumentsTerminal:
-    """wait_for_documents(require_completed=False) lets directory operations
-    proceed once a document is in a terminal state, even if that state is
-    FAILED or CANCELLED rather than COMPLETED. A genuinely still-processing
-    document still blocks."""
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "status", [ExtractionStatus.FAILED, ExtractionStatus.CANCELLED]
-    )
-    async def test_terminal_non_completed_accepted_when_not_requiring_completion(
-        self, store: DocumentStore, sample_file: Path, status: ExtractionStatus
-    ) -> None:
-        doc = store.register(sample_file, compute_file_hash(sample_file))
-        store.update(doc.id, extraction_status=status)
-        processor = DocumentProcessor(store, max_workers=0)
-
-        # Default (require_completed=True) treats a terminal-but-not-completed
-        # document as "not done", which wrongly blocks moves/renames.
-        assert await processor.wait_for_documents([doc.id], timeout=1.0) is False
-        # require_completed=False accepts any terminal state.
-        assert (
-            await processor.wait_for_documents(
-                [doc.id], timeout=1.0, require_completed=False
-            )
-            is True
-        )
-
-    @pytest.mark.asyncio
-    async def test_still_queued_document_times_out_regardless(
-        self, store: DocumentStore, sample_file: Path
-    ) -> None:
-        # Registered but never processed (no workers): genuinely still pending.
-        doc = store.register(sample_file, compute_file_hash(sample_file))
-        processor = DocumentProcessor(store, max_workers=0)
-
-        assert (
-            await processor.wait_for_documents(
-                [doc.id], timeout=0.1, require_completed=False
-            )
-            is False
-        )
-
-    @pytest.mark.asyncio
-    async def test_completed_document_accepted_either_way(
-        self, store: DocumentStore, sample_file: Path
-    ) -> None:
-        doc = store.register(sample_file, compute_file_hash(sample_file))
-        store.update(doc.id, extraction_status=ExtractionStatus.INDEXED)
-        processor = DocumentProcessor(store, max_workers=0)
-
-        assert await processor.wait_for_documents([doc.id], timeout=1.0) is True
-        assert (
-            await processor.wait_for_documents(
-                [doc.id], timeout=1.0, require_completed=False
-            )
-            is True
-        )
-
-
-class TestCancel:
-    """cancel() must only cancel queued documents and record a CANCELLED
-    status, never clobbering completed work or marking a cancellation as a
-    failure (which startup recovery would re-enqueue)."""
-
-    @pytest.mark.asyncio
-    async def test_cancel_queued_records_cancelled_status(
-        self, store: DocumentStore, sample_file: Path
-    ) -> None:
-        doc = store.register(sample_file, compute_file_hash(sample_file))
-        assert store.read(doc.id).extraction_status == ExtractionStatus.QUEUED
-
-        processor = DocumentProcessor(store, max_workers=0)
-        assert processor.cancel(doc.id) is True
-
-        updated = store.read(doc.id)
-        assert updated.extraction_status == ExtractionStatus.CANCELLED
-        assert updated.extraction_error is None
-        assert doc.id in processor.cancelled
-
-    @pytest.mark.asyncio
-    async def test_wait_for_cancelled_while_blocked_returns_promptly(
-        self, store: DocumentStore, sample_file: Path
-    ) -> None:
-        """A waiter already blocked on a QUEUED document wakes promptly with a
-        CANCELLED result when the document is cancelled, instead of blocking for
-        the full timeout and returning a misleading None/TIMEOUT."""
-        doc = store.register(sample_file, compute_file_hash(sample_file))
-        assert store.read(doc.id).extraction_status == ExtractionStatus.QUEUED
-
-        processor = DocumentProcessor(store, max_workers=0)  # no workers
-
-        # The doc is QUEUED (non-terminal), so this parks on the wait event.
-        waiter = asyncio.create_task(processor.wait_for(doc.id, timeout=30))
-        await asyncio.sleep(0.05)
-        assert not waiter.done()
-
-        assert processor.cancel(doc.id) is True
-
-        # Must resolve well within the 30s wait, not block until timeout.
-        result = await asyncio.wait_for(waiter, timeout=2.0)
-        assert result is not None
-        assert result.status == ProcessingStatus.CANCELLED
-
-    @pytest.mark.asyncio
-    async def test_cancel_does_not_clobber_indexed(
-        self, store: DocumentStore, sample_file: Path
-    ) -> None:
-        """An already-indexed document is never flipped to a terminal
-        cancelled/failed state by a stray cancel call."""
-        doc = store.register(sample_file, compute_file_hash(sample_file))
-        store.update(doc.id, extraction_status=ExtractionStatus.INDEXED)
-
-        processor = DocumentProcessor(store, max_workers=0)
-        assert processor.cancel(doc.id) is False
-        assert store.read(doc.id).extraction_status == ExtractionStatus.INDEXED
-
-    @pytest.mark.asyncio
-    async def test_cancel_does_not_clobber_extracted(
-        self, store: DocumentStore, sample_file: Path
-    ) -> None:
-        doc = store.register(sample_file, compute_file_hash(sample_file))
-        store.update(doc.id, extraction_status=ExtractionStatus.EXTRACTED)
-
-        processor = DocumentProcessor(store, max_workers=0)
-        assert processor.cancel(doc.id) is False
-        assert store.read(doc.id).extraction_status == ExtractionStatus.EXTRACTED
-
-    @pytest.mark.asyncio
-    async def test_cancel_refuses_in_progress(
-        self, store: DocumentStore, sample_file: Path
-    ) -> None:
-        doc = store.register(sample_file, compute_file_hash(sample_file))
-        processor = DocumentProcessor(store, max_workers=0)
-        processor.in_progress[doc.id] = ProcessingTask(
-            document_id=doc.id, path=sample_file
-        )
-
-        assert processor.cancel(doc.id) is False
-        # Still queued, not clobbered.
-        assert store.read(doc.id).extraction_status == ExtractionStatus.QUEUED
-
-    @pytest.mark.asyncio
-    async def test_cancel_missing_document_returns_false(
-        self, store: DocumentStore
-    ) -> None:
-        from uuid import uuid4
-
-        processor = DocumentProcessor(store, max_workers=0)
-        assert processor.cancel(uuid4()) is False
-
-    @pytest.mark.asyncio
-    async def test_get_status_reports_cancelled(
-        self, store: DocumentStore, sample_file: Path
-    ) -> None:
-        doc = store.register(sample_file, compute_file_hash(sample_file))
-        processor = DocumentProcessor(store, max_workers=0)
-        assert processor.cancel(doc.id) is True
-
-        status = processor.get_status(doc.id)
-        assert status["status"] == ProcessingStatus.CANCELLED.value
-
-    @pytest.mark.asyncio
-    async def test_recovery_does_not_reenqueue_cancelled(
-        self, store: DocumentStore, sample_file: Path
-    ) -> None:
-        """Startup recovery must not re-enqueue cancelled documents."""
-        doc = store.register(sample_file, compute_file_hash(sample_file))
-        store.update(doc.id, extraction_status=ExtractionStatus.CANCELLED)
-
-        processor = DocumentProcessor(store, max_workers=0)
-        await processor._reenqueue_orphaned_documents()
-
-        assert processor.queue.qsize() == 0
-        assert store.read(doc.id).extraction_status == ExtractionStatus.CANCELLED
-
-    @pytest.mark.asyncio
-    async def test_recovery_migrates_legacy_cancellation(
-        self, store: DocumentStore, sample_file: Path
-    ) -> None:
-        """Documents cancelled by the old version (stored as FAILED with a
-        'Processing cancelled' error) are migrated to CANCELLED on recovery and
-        not re-enqueued."""
-        doc = store.register(sample_file, compute_file_hash(sample_file))
+        indexer = fake_indexer(store)
+        extractor = MagicMock(extract=extract)
+        processor, results = await start(max_workers=1, extractor=extractor, indexer=indexer)
+        await processor.enqueue(document.id)
+        assert await asyncio.to_thread(started.wait, 60)
+        path.write_text("second")
+        queued = ExtractionStatus.QUEUED
         store.update(
-            doc.id,
-            extraction_status=ExtractionStatus.FAILED,
-            extraction_error="Processing cancelled",
+            document.id, content_hash=compute_file_hash(path), extraction_status=queued
         )
+        await processor.enqueue(document.id)
+        release.set()
+        await asyncio.wait_for(processor.queue.join(), timeout=60)
+        await processor.stop()
 
-        processor = DocumentProcessor(store, max_workers=0)
-        await processor._reenqueue_orphaned_documents()
+        assert [result.status.value for result in results] == ["skipped", "completed"]
+        assert extracted == ["first", "second"]
+        indexer.index_document.assert_awaited_once()
+        assert indexer.index_document.await_args.args == (document.id, "second")
+        current = store.read(document.id)
+        assert (current.extraction_status, current.title) == ("indexed", "second")
 
-        assert processor.queue.qsize() == 0
-        migrated = store.read(doc.id)
-        assert migrated.extraction_status == ExtractionStatus.CANCELLED
-        assert migrated.extraction_error is None
+    @pytest.mark.parametrize("noticed", [False, True])
+    async def test_file_changed_during_indexing_stays_queued(
+        self, store, register, start, noticed
+    ):
+        document = register()
 
+        async def index(document_id, text, **kwargs):
+            store.update(
+                document_id, content_hash="changed", extraction_status=ExtractionStatus.QUEUED
+            )
+            if noticed:
+                raise SourceChangedError("changed")
+            return 1
 
-class TestWaitForTerminal:
-    """wait_for must resolve immediately for a document already in a terminal
-    state in the database (e.g. one processed in a previous session, before the
-    in-memory completed cache existed), instead of blocking until timeout for a
-    worker event that will never fire."""
+        indexer = fake_indexer(store)
+        indexer.index_document.side_effect = index
+        processor, results = await start(indexer=indexer)
+        await drain(processor, document)
+        assert [result.status for result in results] == [ProcessingStatus.SKIPPED]
+        current = store.read(document.id)
+        assert (current.extraction_status, current.extraction_error) == ("queued", None)
 
-    @pytest.mark.asyncio
-    async def test_returns_completed_for_indexed(
-        self, store: DocumentStore, sample_file: Path
-    ) -> None:
-        doc = store.register(sample_file, compute_file_hash(sample_file))
-        store.update(doc.id, extraction_status=ExtractionStatus.INDEXED)
+    async def test_file_with_the_content_of_another_document(self, store, register, start):
+        """That document takes over, also in a processor that does not index."""
+        former = register("former.txt", "former", status=DocumentStatus.DELETED)
+        document = register("report.txt", "report")
+        Path(document.path).write_text("former")
+        processor, results = await start()
+        await drain(processor, document)
+        assert [(result.document_id, result.status.value) for result in results] == [
+            (document.id, "skipped"),
+            (former.id, "completed"),
+        ]
+        assert store.get_by_path(document.path).id == former.id
+        assert store.read(document.id).status == DocumentStatus.DELETED
 
-        processor = DocumentProcessor(store, max_workers=0)
-        result = await processor.wait_for(doc.id, timeout=1.0)
+    async def test_takeover_does_not_wait_for_room(self, monkeypatch, store, register, start):
+        """The only worker would wait for itself."""
+        former = register("former.txt", "former", status=DocumentStatus.DELETED)
+        document, other = register("report.txt", "report"), register("other.txt")
+        Path(document.path).write_text("former")
+        started, release = threading.Event(), threading.Event()
 
-        assert result is not None
-        assert result.status == ProcessingStatus.COMPLETED
-        # No stale wait event was created.
-        assert doc.id not in processor.waiting
+        def slow_hash(path):
+            if path.name == "report.txt":
+                started.set()
+                assert release.wait(60)
+            return compute_file_hash(path)
 
-    @pytest.mark.asyncio
-    async def test_returns_failed_with_error(
-        self, store: DocumentStore, sample_file: Path
-    ) -> None:
-        doc = store.register(sample_file, compute_file_hash(sample_file))
-        store.update(
-            doc.id,
-            extraction_status=ExtractionStatus.FAILED,
-            extraction_error="boom",
-        )
+        monkeypatch.setattr("mcp_docs.processing.queue.compute_file_hash", slow_hash)
+        processor, results = await start(max_workers=1, max_queue_size=1)
+        await processor.enqueue(document.id)
+        assert await asyncio.to_thread(started.wait, 60)
+        await processor.enqueue(other.id)
+        assert not await processor.enqueue(other.id, timeout=0.01)  # Full
+        release.set()
+        await asyncio.wait_for(processor.queue.join(), timeout=20)
+        await processor.stop()
+        assert {(result.document_id, result.status.value) for result in results} == {
+            (document.id, "skipped"),
+            (other.id, "completed"),
+            (former.id, "completed"),
+        }
 
-        processor = DocumentProcessor(store, max_workers=0)
-        result = await processor.wait_for(doc.id, timeout=1.0)
+    async def test_interrupted_document_is_queued_again(self, store, register, start):
+        document = register()
+        started, release = threading.Event(), threading.Event()
 
-        assert result is not None
-        assert result.status == ProcessingStatus.FAILED
-        assert result.error == "boom"
+        def extract(path):
+            started.set()
+            release.wait(60)
 
-    @pytest.mark.asyncio
-    async def test_returns_cancelled(
-        self, store: DocumentStore, sample_file: Path
-    ) -> None:
-        doc = store.register(sample_file, compute_file_hash(sample_file))
-        store.update(doc.id, extraction_status=ExtractionStatus.CANCELLED)
+        processor, results = await start(extractor=MagicMock(extract=extract))
+        await processor.enqueue(document.id)
+        assert await asyncio.to_thread(started.wait, 60)
+        await processor.stop(timeout=0)
+        release.set()
+        assert not results
+        interrupted = store.read(document.id)
+        assert (interrupted.extraction_status, interrupted.extraction_error) == ("queued", None)
+        assert not store.is_being_processed(document.id)
 
-        processor = DocumentProcessor(store, max_workers=0)
-        result = await processor.wait_for(doc.id, timeout=1.0)
+    async def test_stop_lets_a_busy_worker_finish(self, store, register, start):
+        document = register()
+        started, release = threading.Event(), threading.Event()
 
-        assert result is not None
-        assert result.status == ProcessingStatus.CANCELLED
+        def extract(path):
+            started.set()
+            assert release.wait(60)
+            return ExtractedContent(text="x", title=None, page_count=None, word_count=1)
 
-    @pytest.mark.asyncio
-    async def test_queued_document_still_waits_and_times_out(
-        self, store: DocumentStore, sample_file: Path
-    ) -> None:
-        """A queued (non-terminal) document is not short-circuited; with no
-        worker running it still waits and times out."""
-        doc = store.register(sample_file, compute_file_hash(sample_file))  # QUEUED
-
-        processor = DocumentProcessor(store, max_workers=0)
-        result = await processor.wait_for(doc.id, timeout=0.3)
-
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_in_progress_document_is_not_short_circuited(
-        self, store: DocumentStore, sample_file: Path
-    ) -> None:
-        """A worker sets EXTRACTED before it finishes auto-indexing, so an
-        in-progress document must stay on the event path and not resolve early
-        from the DB."""
-        doc = store.register(sample_file, compute_file_hash(sample_file))
-        store.update(doc.id, extraction_status=ExtractionStatus.EXTRACTED)
-
-        processor = DocumentProcessor(store, max_workers=0)
-        processor.in_progress[doc.id] = ProcessingTask(
-            document_id=doc.id, path=sample_file
-        )
-
-        # No worker will signal (max_workers=0), so it must wait and time out
-        # rather than reporting the in-progress EXTRACTED row as completed.
-        result = await processor.wait_for(doc.id, timeout=0.3)
-        assert result is None
-
-
-class TestProcessingResult:
-    """Tests for ProcessingResult."""
-
-    def test_to_dict(self) -> None:
-        """ProcessingResult.to_dict works correctly."""
-        from datetime import UTC, datetime
-        from uuid import uuid4
-
-        result = ProcessingResult(
-            document_id=uuid4(),
-            status=ProcessingStatus.COMPLETED,
-            started_at=datetime.now(UTC),
-            completed_at=datetime.now(UTC),
-            title="Test",
-            word_count=100,
-        )
-
-        d = result.to_dict()
-        assert d["status"] == "completed"
-        assert d["title"] == "Test"
-        assert d["word_count"] == 100
+        processor, results = await start(extractor=MagicMock(extract=extract))
+        await processor.enqueue(document.id)
+        assert await asyncio.to_thread(started.wait, 60)
+        stopping = asyncio.create_task(processor.stop())
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.wait_for(stopping, timeout=60)
+        assert [result.status for result in results] == [ProcessingStatus.COMPLETED]
+        assert store.read(document.id).extraction_status == "extracted"
 
 
-class TestConcurrentWaitFor:
-    """wait_for supports concurrent waiters on the same document (they share one
-    event). One waiter's timeout must not orphan the others, and a timed-out
-    waiter must still recover a result that completed during the wait."""
-
+class TestRecovery:
     @staticmethod
-    def _result(doc_id):
-        now = datetime.now(UTC)
-        return ProcessingResult(
-            document_id=doc_id,
-            status=ProcessingStatus.COMPLETED,
-            started_at=now,
-            completed_at=now,
+    def _queued(processor):
+        return {processor.queue.get_nowait().document_id for _ in range(processor.queue.qsize())}
+
+    async def test_takes_over_what_was_left_behind(self, store, register):
+        waiting = register("waiting.txt")
+        no_wait = register("no-wait.txt")
+        interrupted = register("interrupted.txt", extraction_status=ExtractionStatus.PROCESSING)
+        for document in (no_wait, interrupted):
+            owned_by(store, document, process_id=2**22 + 1)  # No such process
+        unindexed = register("extracted.txt", extraction_status=ExtractionStatus.EXTRACTED)
+        for status in ("indexed", "cancelled"):
+            register(f"{status}.txt", extraction_status=ExtractionStatus(status))
+        register("deleted.txt", status=DocumentStatus.DELETED)
+        processor = DocumentProcessor(store)
+        await processor.recover()
+        assert self._queued(processor) == {waiting.id, no_wait.id, interrupted.id, unindexed.id}
+        assert store.read(interrupted.id).extraction_status == "queued"
+        # They are now taken: another server that starts leaves them alone.
+        second = DocumentProcessor(store)
+        await second.recover()
+        assert second.queue.empty()
+
+    async def test_leaves_the_work_of_running_processes(self, store, register):
+        for status in ("queued", "processing", "extracted"):
+            document = register(f"{status}.txt", extraction_status=ExtractionStatus(status))
+            owned_by(store, document, os.getppid())
+        processor = DocumentProcessor(store)
+        await processor.recover()
+        assert processor.queue.empty()
+
+    async def test_lets_the_server_answer_meanwhile(self, store, register):
+        for number in range(20):
+            register(f"{number}.txt")
+        processor = DocumentProcessor(store)
+        recovery = asyncio.create_task(processor.recover())
+        turns = 0
+        while not recovery.done():
+            turns += 1
+            await asyncio.sleep(0)
+        assert processor.queue.qsize() == 20 and turns >= 20
+
+    async def test_retries_failures_once_a_day(self, store, register):
+        def fail(name, error, age):
+            document = register(
+                name, extraction_status=ExtractionStatus.FAILED, extraction_error=error
+            )
+            conn = store._get_conn()
+            with conn:
+                conn.execute(
+                    "UPDATE documents SET indexed_at = ? WHERE id = ?",
+                    ((datetime.now(UTC) - age).isoformat(), str(document.id)),
+                )
+            return document
+
+        old = fail("old.txt", "boom", timedelta(days=2))
+        fail("recent.txt", "boom", timedelta(hours=1))
+        fail("drm.txt", "x is DRM-protected (Microsoft IRM)", timedelta(days=2))
+        processor = DocumentProcessor(store)
+        await processor.recover()
+        assert self._queued(processor) == {old.id}
+        assert store.read(old.id).extraction_error is None
+
+    async def test_migrates_legacy_cancellation(self, store, register):
+        """Old versions stored a cancellation as a failure with this error."""
+        document = register(
+            extraction_status=ExtractionStatus.FAILED, extraction_error="Processing cancelled"
         )
-
-    @pytest.mark.asyncio
-    async def test_timeout_recovers_result_completed_during_wait(
-        self, store: DocumentStore, sample_file: Path
-    ) -> None:
-        doc = store.register(sample_file, compute_file_hash(sample_file))
-        proc = DocumentProcessor(store, max_workers=0)
-        proc.in_progress[doc.id] = ProcessingTask(document_id=doc.id, path=sample_file)
-        result = self._result(doc.id)
-
-        async def populate():
-            await asyncio.sleep(0.05)
-            # Result cached but the event is NOT set (e.g. orphaned by a peer).
-            proc.completed[doc.id] = result
-
-        asyncio.create_task(populate())
-        got = await proc.wait_for(doc.id, timeout=0.3)
-        assert got is result
-
-    @pytest.mark.asyncio
-    async def test_short_waiter_timeout_does_not_orphan_long_waiter(
-        self, store: DocumentStore, sample_file: Path
-    ) -> None:
-        doc = store.register(sample_file, compute_file_hash(sample_file))
-        proc = DocumentProcessor(store, max_workers=0)
-        proc.in_progress[doc.id] = ProcessingTask(document_id=doc.id, path=sample_file)
-        result = self._result(doc.id)
-
-        async def short():
-            return await proc.wait_for(doc.id, timeout=0.1)
-
-        async def long():
-            return await proc.wait_for(doc.id, timeout=2.0)
-
-        async def complete():
-            await asyncio.sleep(0.3)  # after the short waiter has timed out
-            proc.completed[doc.id] = result
-            # Mirror the worker's completion signal.
-            if doc.id in proc.waiting:
-                event, _ = proc.waiting[doc.id]
-                event.set()
-
-        t0 = time.monotonic()
-        a, b, _ = await asyncio.gather(short(), long(), complete())
-        elapsed = time.monotonic() - t0
-
-        assert a is None  # short waiter timed out
-        assert b is result  # long waiter was not orphaned and recovered the result
-        assert elapsed < 1.5  # long waiter woke on the signal, not after its 2.0s timeout
+        processor = DocumentProcessor(store)
+        await processor.recover()
+        assert processor.queue.empty()
+        migrated = store.read(document.id)
+        assert (migrated.extraction_status, migrated.extraction_error) == ("cancelled", None)
 
 
-class TestEnqueueInvalidatesCompletedCache:
-    """Re-enqueuing a document (e.g. a modified file re-scanned) must clear its
-    cached terminal result. get_status() and wait_for() consult self.completed
-    first, so a stale entry would keep reporting the previous run's
-    completed/failed result while the document is actually re-queued."""
-
-    @pytest.mark.asyncio
-    async def test_enqueue_clears_stale_completed_status(
-        self, store: DocumentStore, sample_file: Path
-    ) -> None:
-        doc = store.register(sample_file, compute_file_hash(sample_file))
-        processor = DocumentProcessor(store, max_workers=0)
-
-        # Simulate a prior completed run cached in memory.
-        now = datetime.now(UTC)
-        processor.completed[doc.id] = ProcessingResult(
-            document_id=doc.id,
-            status=ProcessingStatus.COMPLETED,
-            started_at=now,
-            completed_at=now,
+class TestIndexing:
+    @pytest.mark.parametrize("required", [False, True])
+    async def test_failure_keeps_the_extraction(self, store, register, start, required):
+        document = register()
+        indexer = fake_indexer(store)
+        indexer.index_document.side_effect = RuntimeError("index unavailable")
+        processor, results = await start(indexer=indexer, require_indexing=required)
+        await drain(processor, document)
+        (result,) = results
+        current = store.read(document.id)
+        assert (current.extraction_status, current.extraction_error) == (
+            "extracted",
+            "index unavailable",
         )
+        if required:
+            assert (result.status, result.error) == (ProcessingStatus.FAILED, "index unavailable")
+        else:
+            assert result.status == ProcessingStatus.COMPLETED
 
-        # Re-enqueue the document (its file changed and was re-scanned).
-        await processor.enqueue(doc.id, sample_file)
+    @pytest.mark.parametrize(("suffix", "method"), [("png", "image"), ("pdf", "visual_only")])
+    @pytest.mark.parametrize("outcome", ["success", "error", "interrupted"])
+    async def test_required_visuals_complete_a_document(
+        self, store, register, start, suffix, method, outcome
+    ):
+        """Without them the document would count as indexed, but could not be found."""
+        document = register(f"visual.{suffix}")
+        started, release = asyncio.Event(), asyncio.Event()
 
-        # The stale terminal result is gone; status reflects the new queued run.
-        assert doc.id not in processor.completed
-        status = processor.get_status(doc.id)
-        assert status["status"] == ProcessingStatus.QUEUED.value
+        async def visuals(document, **kwargs):
+            started.set()
+            await release.wait()
+            if outcome == "error":
+                raise RuntimeError("render unavailable")
+            return 1
+
+        indexer = fake_indexer(
+            store, index_document_visuals=visuals, supports_images=AsyncMock(return_value=True)
+        )
+        content = ExtractedContent(
+            text="", title=None, page_count=1, word_count=0, extraction_method=method
+        )
+        extractor = MagicMock(extract=MagicMock(return_value=content))
+        processor, results = await start(indexer=indexer, extractor=extractor)
+        await processor.enqueue(document.id)
+        await asyncio.wait_for(started.wait(), timeout=60)
+        indexer.index_document.assert_awaited_once()
+        assert store.read(document.id).extraction_status == "extracted"
+        if outcome == "interrupted":
+            await processor.stop(timeout=0)
+            assert not results
+        else:
+            release.set()
+            await asyncio.wait_for(processor.queue.join(), timeout=60)
+            await processor.stop()
+            expected = "completed" if outcome == "success" else "failed"
+            assert [result.status.value for result in results] == [expected]
+        expected = {
+            "success": ("indexed", None),
+            "error": ("extracted", "Visual indexing failed: render unavailable"),
+            "interrupted": ("queued", None),
+        }
+        current = store.read(document.id)
+        assert (current.extraction_status, current.extraction_error) == expected[outcome]
+        assert not store.is_being_processed(document.id)
+
+    @pytest.mark.parametrize(
+        ("failure", "attempts"),
+        [(RuntimeError("render unavailable"), 1), (SourceChangedError("tagged meanwhile"), 2)],
+    )
+    async def test_text_is_indexed_without_its_visuals(
+        self, store, register, start, failure, attempts
+    ):
+        """But they are prepared once more if the document has changed meanwhile."""
+        document = register("report.pdf")
+        visuals = AsyncMock(side_effect=[failure, 1])
+        indexer = fake_indexer(store, index_document_visuals=visuals)
+        content = ExtractedContent(
+            text="text", title=None, page_count=1, word_count=1, extraction_method="text"
+        )
+        extractor = MagicMock(extract=MagicMock(return_value=content))
+        processor, results = await start(indexer=indexer, extractor=extractor)
+        await drain(processor, document)
+        assert [result.status for result in results] == [ProcessingStatus.COMPLETED]
+        assert visuals.await_count == attempts
+        current = store.read(document.id)
+        assert (current.extraction_status, current.extraction_error) == ("indexed", None)

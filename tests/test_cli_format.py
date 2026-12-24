@@ -3,53 +3,58 @@
 import io
 import json
 
-from mcp_docs.cli_format import Printer, clean_text, use_color
+from vector_core.cli_utils import make_list_envelope
+
+from mcp_docs.cli_format import Printer, use_color
 
 
-def test_json_preserves_payload_and_sanitizes_values() -> None:
-    out = io.StringIO()
-    Printer(fmt="json", files_only=True, out=out).result(
-        [{"path": "a\udcff", "score": float("nan"), "nested": [float("inf")]}]
-    )
-    assert json.loads(out.getvalue()) == [{"path": "a\ufffd", "score": None, "nested": [None]}]
+def test_json_preserves_payload_and_sanitizes_values(capsys) -> None:
+    rows = [{"path": "a\udcff", "score": float("nan"), "nested": [float("inf")]}]
+    Printer(json_output=True, files_only=True).result(make_list_envelope(rows))
+    assert json.loads(capsys.readouterr().out) == {
+        "results": [{"path": "a\ufffd", "score": None, "nested": [None]}],
+        "truncated": False,
+        "notes": [],
+    }
 
 
-def test_text_and_files() -> None:
+def test_text_and_files(capsys) -> None:
     hits = [{"path": "a", "content": "first\nsecond"}, {"path": "a", "content": "other"}]
-    out = io.StringIO()
-    Printer(out=out).result(hits)
-    assert "path: a" in out.getvalue()
-    assert "first\n  second" in out.getvalue()
-    out = io.StringIO()
-    Printer(files_only=True, out=out).result(hits)
-    assert out.getvalue() == "a\n"
+    Printer().result(make_list_envelope(hits))
+    out = capsys.readouterr().out
+    assert "path: a" in out and "first\n  second" in out
+    Printer(files_only=True).result(make_list_envelope(hits))
+    assert capsys.readouterr().out == "a\n"
 
 
-def test_empty_and_notes() -> None:
-    out, err = io.StringIO(), io.StringIO()
-    printer = Printer(out=out, err=err)
-    printer.result([])
+def test_empty_and_notes(capsys) -> None:
+    printer = Printer()
+    printer.result(make_list_envelope([]))
     printer.result({})
     printer.note("one\ntwo")
-    assert out.getvalue() == ""
-    assert err.getvalue() == "docs: one two\n"
-    Printer(quiet=True, err=err).note("hidden")
-    assert "hidden" not in err.getvalue()
+    Printer(quiet=True).note("hidden")
+    assert capsys.readouterr() == ("", "docs: one two\n")
 
 
-def test_color_and_cleaning() -> None:
-    assert clean_text("x\udcff") == "x\ufffd"
+def test_failed_items_go_to_stderr(capsys) -> None:
+    failed = {"target": "x.pdf", "error": {"code": "not_found", "message": "missing"}}
+    Printer().result(make_list_envelope([{"id": "a"}, failed]))
+    assert capsys.readouterr() == ("id: a\n", "Error: x.pdf: missing\n")
+
+
+def test_untrusted_text_cannot_control_the_terminal(capsys) -> None:
+    Printer(color=True).result({"content": "a\x1b[31mred\x1b]0;title\x07\u202eb"})
+    assert capsys.readouterr().out == "\x1b[1mcontent\x1b[0m: aredb\n"
     assert not use_color(False, io.StringIO())
 
 
-def test_visual_hit_label_and_json():
+def test_visual_hit_label_and_json(capsys) -> None:
     hits = [
         {"point_type": "doc_page", "page_number": 3, "path": "a"},
         {"point_type": "doc_image", "page_number": 1, "path": "b"},
     ]
-    out = io.StringIO()
-    Printer(out=out).result(hits)
-    assert "[visual p.3]" in out.getvalue() and "[visual p.1]" in out.getvalue()
-    out = io.StringIO()
-    Printer(fmt="json", out=out).result(hits)
-    assert json.loads(out.getvalue()) == hits
+    Printer().result(make_list_envelope(hits))
+    out = capsys.readouterr().out
+    assert "[visual p.3]" in out and "[visual p.1]" in out
+    Printer(json_output=True).result(make_list_envelope(hits))
+    assert json.loads(capsys.readouterr().out)["results"] == hits

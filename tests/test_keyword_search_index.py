@@ -6,14 +6,15 @@ MCP_DOCS_TEST_QDRANT_URL; the test owns a throwaway collection.
 """
 
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
 
-import pytest
 from qdrant_client.models import PointStruct, VectorParams
 from vector_core import QdrantStorage
 
+from mcp_docs.ops._common import Deps
+from mcp_docs.ops.search import keyword_search
 from mcp_docs.search.engine import DocumentSearchEngine
-from mcp_docs.tools.search import keyword_search
 
 from .conftest import requires_qdrant
 
@@ -26,33 +27,28 @@ DOCUMENTS = {
 
 
 @requires_qdrant
-@pytest.mark.asyncio
 async def test_keyword_search_ignores_case_and_matches_whole_words(test_collection_name):
     storage = QdrantStorage()
     client = await storage.get_client()
     await client.create_collection(
         test_collection_name, vectors_config=VectorParams(size=1, distance="Cosine")
     )
+    names = {str(uuid4()): name for name in DOCUMENTS}
+    points = []
+    for document_id, name in names.items():
+        filename, content = DOCUMENTS[name]
+        for point_type, text in (("document", filename), ("doc_chunk", content)):
+            payload = {
+                "type": point_type,
+                "document_id": document_id,
+                "filename": filename,
+                "path": f"/{filename}",
+                "doc_type": filename.rsplit(".", 1)[1],
+                "content": text,
+            }
+            points.append(PointStruct(id=len(points), vector=[1.0], payload=payload))
     try:
-        await client.upsert(
-            test_collection_name,
-            [
-                PointStruct(
-                    id=index,
-                    vector=[1.0],
-                    payload={
-                        "type": "doc_chunk",
-                        "document_id": doc_id,
-                        "filename": filename,
-                        "path": f"/{filename}",
-                        "doc_type": filename.rsplit(".", 1)[1],
-                        "content": content,
-                    },
-                )
-                for index, (doc_id, (filename, content)) in enumerate(DOCUMENTS.items())
-            ],
-            wait=True,
-        )
+        await client.upsert(test_collection_name, points, wait=True)
         engine = DocumentSearchEngine(
             storage=storage,
             embedder=MagicMock(),
@@ -65,24 +61,22 @@ async def test_keyword_search_ignores_case_and_matches_whole_words(test_collecti
             yield
 
         engine.collection_operation = unbound  # type: ignore[method-assign]
+        deps = Deps(get_search_engine=AsyncMock(return_value=engine))
 
         async def found(keyword, **options):
-            with patch(
-                "mcp_docs.tools.search.get_search_engine",
-                new=AsyncMock(return_value=engine),
-            ):
-                result = await keyword_search(keyword=keyword, **options)
-            assert isinstance(result, list), result
-            return {item["document_id"] for item in result}
+            result = await keyword_search(keyword=keyword, deps=deps, **options)
+            return [names[item["id"]] for item in result["results"]]
 
-        assert await found("auditor") == {"a", "c"}
-        assert await found("AUDITOR") == {"a", "c"}
-        assert await found("annual report") == {"a", "b"}
+        assert set(await found("auditor")) == {"a", "c"}
+        assert set(await found("AUDITOR")) == {"a", "c"}
+        assert await found("annual report") == ["a", "b"]  # A matching name comes first.
         # A phrase keeps its word order; whole words only.
-        assert await found("report annual") == set()
-        assert await found("aud") == set()
-        assert await found("report", search_content=False) == {"a", "c"}
-        assert await found("annual report", search_content=False) == {"a"}
+        assert await found("report annual") == []
+        assert await found("aud") == []
+        assert set(await found("report", search_content=False)) == {"a", "c"}
+        assert await found("annual report", search_content=False) == ["a"]
+        assert await found("2024") == ["a"] and await found("2024", search_filename=False) == []
+        assert await found("report", doc_type="pdf") == ["a"]
 
         schema = (await client.get_collection(test_collection_name)).payload_schema
         assert {"content", "filename"} <= set(schema)

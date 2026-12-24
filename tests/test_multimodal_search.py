@@ -77,6 +77,8 @@ def result(doc_id, point_type="document", chunk_index=None):
         document_id=doc_id,
         score=0.9,
         content="",
+        content_chars=0,
+        truncated=False,
         point_type=point_type,
         filename="a",
         path="a",
@@ -124,9 +126,8 @@ async def test_image_query_is_inline_and_dense_only(engine, tmp_path, query, mod
         "mcp_docs.indexing.visuals.media_store",
         side_effect=AssertionError("unexpected media store"),
     ):
-        assert (
-            await search_documents(query, image_path=str(path), modality=modality, deps=deps) == []
-        )
+        found = await search_documents(query, image_path=str(path), modality=modality, deps=deps)
+    assert found["results"] == []
     args = engine.embedder.embed_multimodal_single.call_args
     assert args.kwargs["is_query"] is True
     assert len(args.kwargs["inline_bytes"]) == 1

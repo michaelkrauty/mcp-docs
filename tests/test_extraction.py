@@ -399,19 +399,6 @@ class TestContentExtractor:
         with pytest.raises(FileNotFoundError):
             extractor.extract(temp_dir / "nonexistent.txt")
 
-    def test_can_extract(self) -> None:
-        """can_extract returns correct results for supported types."""
-        extractor = ContentExtractor()
-
-        assert extractor.can_extract(DocumentType.PDF) is True
-        assert extractor.can_extract(DocumentType.DOCX) is True
-        assert extractor.can_extract(DocumentType.PPTX) is True
-        assert extractor.can_extract(DocumentType.TXT) is True
-        assert extractor.can_extract(DocumentType.MD) is True
-        # DOC/PPT supported via MarkItDown (best-effort for legacy formats)
-        assert extractor.can_extract(DocumentType.DOC) is True
-        assert extractor.can_extract(DocumentType.PPT) is True
-
 
 class TestExtractContentFunction:
     """Tests for the extract_content convenience function."""
@@ -556,9 +543,6 @@ class TestNotebookExtraction:
     def test_from_extension_maps_ipynb(self) -> None:
         assert DocumentType.from_extension(".ipynb") == DocumentType.IPYNB
         assert DocumentType.from_extension("ipynb") == DocumentType.IPYNB
-
-    def test_can_extract_ipynb(self) -> None:
-        assert ContentExtractor().can_extract(DocumentType.IPYNB) is True
 
     def test_extract_dispatches_ipynb(self, temp_dir: Path) -> None:
         """ContentExtractor.extract() auto-detects .ipynb and routes to the notebook extractor."""

@@ -3,9 +3,6 @@
 import logging
 from pathlib import Path
 
-from docx import Document as DocxDocument
-from pptx import Presentation
-
 from mcp_docs.extraction.markitdown_extractor import extract_text_markitdown
 from mcp_docs.extraction.text import extract_rtf
 from mcp_docs.models import ExtractedContent, ExtractionError
@@ -129,6 +126,8 @@ def extract_docx(path: Path) -> ExtractedContent:
     if _is_ole2(path):
         return _extract_ole2_as_markitdown(path, "docx")
 
+    from docx import Document as DocxDocument
+
     try:
         doc = DocxDocument(str(path))
 
@@ -229,6 +228,8 @@ def extract_pptx(path: Path) -> ExtractedContent:
     """
     if _is_ole2(path):
         return _extract_ole2_as_markitdown(path, "pptx")
+
+    from pptx import Presentation
 
     try:
         prs = Presentation(str(path))

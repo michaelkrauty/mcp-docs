@@ -70,7 +70,7 @@ async def memory_storage(monkeypatch):
         storage.close = AsyncMock()
         return storage
 
-    monkeypatch.setattr(indexing, "QdrantStorage", create)
+    monkeypatch.setattr("vector_core.QdrantStorage", create)
     yield create(embedding_dim=64)
     await client.close()
 
@@ -242,7 +242,7 @@ async def test_status_with_unknown_dimension(profiles, memory_storage):
 
 async def test_status_errors(profiles, memory_storage, monkeypatch):
     monkeypatch.setattr(
-        indexing, "list_embedding_generations", AsyncMock(side_effect=RuntimeError("down"))
+        "vector_core.list_embedding_generations", AsyncMock(side_effect=RuntimeError("down"))
     )
     assert "down" in str(await indexing.get_embedding_status())
     monkeypatch.delenv("VECTOR_COLLECTION_NAME")

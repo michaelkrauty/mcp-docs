@@ -10,7 +10,7 @@ import pytest
 
 from mcp_docs.models import DocumentStatus, ExtractionStatus
 from mcp_docs.scanning import DocumentScanner, ScanResult
-from mcp_docs.storage.database import DocumentStore
+from mcp_docs.storage.database import DocumentStore, compute_file_hash
 
 
 @pytest.fixture
@@ -713,6 +713,178 @@ class TestIncompleteScanDeletionSafety:
 
         assert len(results) == 1
         assert results[0].complete is False
+
+
+class TestUnfinishedDocuments:
+    """What a scan records but does not get processed must not be lost."""
+
+    @pytest.fixture
+    def scan(self, store: DocumentStore, document_root: Path):
+        """Scan the root, and return the names of the files it submits."""
+        root = store.add_root(str(document_root))
+
+        async def run() -> list[str]:
+            submitted: list[str] = []
+
+            async def enqueue(document_id, path):
+                submitted.append(path.name)
+
+            result = await DocumentScanner(store).scan_root(root, enqueue)
+            assert not result.errors
+            return sorted(submitted)
+
+        return run
+
+    @staticmethod
+    def _finish(store: DocumentStore) -> None:
+        for document in store.iter_all():
+            store.update(document.id, extraction_status=ExtractionStatus.INDEXED)
+
+    async def test_change_survives_an_interrupted_scan(
+        self, store: DocumentStore, document_root: Path, scan
+    ) -> None:
+        await scan()
+        self._finish(store)
+        path = document_root / "file1.txt"
+        path.write_text("changed")
+        root = store.get_root(str(document_root))
+
+        async def interrupt(document_id, path):
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            await DocumentScanner(store).scan_root(root, interrupt)
+        assert store.get_by_path(str(path)).extraction_status == ExtractionStatus.QUEUED
+        assert await scan() == ["file1.txt"]
+
+    async def test_documents_left_behind_are_submitted_again(
+        self, store: DocumentStore, scan
+    ) -> None:
+        names = await scan()
+        assert len(names) == 3
+        assert await scan() == names  # Nobody has taken them.
+        for document in store.iter_all():
+            attempt = store.mark_queued(document.id)
+        assert await scan() == []  # They are being taken care of.
+        store.release_attempt(document.id, attempt)
+        assert await scan() == [document.filename]
+        self._finish(store)
+        assert await scan() == []
+
+    @pytest.mark.parametrize(
+        ("status", "error", "resumed"),
+        [
+            ("queued", None, True),
+            ("queued", "of an earlier attempt", True),
+            ("processing", None, True),
+            ("extracted", None, True),  # It ended before the text was indexed.
+            ("extracted", "index offline", False),  # `docs index` can still do it.
+            ("failed", "no text", False),
+            ("indexed", None, False),
+            ("cancelled", None, False),
+        ],
+    )
+    async def test_what_an_interruption_left_is_resumed(
+        self, store: DocumentStore, document_root: Path, scan, status, error, resumed
+    ) -> None:
+        await scan()
+        self._finish(store)
+        document = store.get_by_path(str(document_root / "file1.txt"))
+        state = {"extraction_status": ExtractionStatus(status), "extraction_error": error}
+        store.update(document.id, **state)
+        conn = store._get_conn()
+        with conn:  # The file has not been touched since.
+            conn.execute("UPDATE documents SET indexed_at = '2100-01-01T00:00:00+00:00'")
+        assert await scan() == (["file1.txt"] if resumed else [])
+        store.mark_queued(document.id)
+        store.update(document.id, **state)
+        assert await scan() == []  # A running process has it.
+
+    async def test_present_document_of_a_path_comes_before_a_deleted_one(
+        self, store: DocumentStore, document_root: Path, scan
+    ) -> None:
+        await scan()
+        self._finish(store)
+        path = document_root / "file1.txt"
+        current = store.get_by_path(str(path))
+        former = store.register(path, "hash-of-former-content", document_root=str(document_root))
+        store.update(former.id, status=DocumentStatus.DELETED)
+        path.write_text("changed")
+        assert await scan() == ["file1.txt"]
+        assert store.read(current.id).extraction_status == ExtractionStatus.QUEUED
+        assert store.read(former.id).status == DocumentStatus.DELETED
+
+    async def test_path_ends_up_with_one_document(
+        self, store: DocumentStore, document_root: Path, scan
+    ) -> None:
+        """Earlier releases registered a changed file once more, beside its former content."""
+        await scan()
+        self._finish(store)
+        path = document_root / "file1.txt"
+        former = store.register(path, "hash-of-former-content")
+        store.update(former.id, extraction_status=ExtractionStatus.INDEXED)
+        current = store.get_by_hash(compute_file_hash(path))
+        for text in ("This is file 1", "changed"):
+            path.write_text(text)
+            await scan()
+            (present,) = store.list_present(str(path))
+            assert store.read(present).content_hash == compute_file_hash(path)
+        assert store.read(former.id).status == DocumentStatus.DELETED
+        assert present == current.id
+
+    async def test_deleted_file_that_returns_elsewhere_is_indexed_again(
+        self, store: DocumentStore, document_root: Path, scan
+    ) -> None:
+        await scan()
+        self._finish(store)
+        path = document_root / "file1.txt"
+        document = store.get_by_path(str(path))
+        content = path.read_text()
+        path.unlink()
+        assert await scan() == []  # Its points are gone now.
+        (document_root / "back.txt").write_text(content)
+        assert await scan() == ["back.txt"]
+        returned = store.read(document.id)
+        assert (returned.filename, returned.status) == ("back.txt", DocumentStatus.ACTIVE)
+        assert returned.extraction_status == ExtractionStatus.QUEUED
+
+
+class TestRootOf:
+    """A document belongs to the root whose scan finds its file, or the scan would delete it."""
+
+    @pytest.mark.parametrize("recursive", [True, False])
+    async def test_agrees_with_a_scan(
+        self, store: DocumentStore, temp_dir: Path, recursive: bool
+    ) -> None:
+        root = store.add_root(str(temp_dir / "root"), recursive=recursive)
+        names = [
+            *("a.txt", "b.unknown", ".hidden.txt", "~$lock.docx", "sub/c.md", ".git/d.txt"),
+            *("sub/node_modules/e.txt", "sub/deeper/f.txt", "sub/.hidden.txt", "image.png"),
+        ]
+        for name in names:
+            path = Path(root.path, name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+        scanner = DocumentScanner(store)
+        await scanner.scan_root(root)
+        found = {document.path for document in store.iter_all()}
+        assert len(found) == (3 if recursive else 1)
+        for name in names:
+            path = Path(root.path, name)
+            assert scanner.root_of(path) == (root.path if str(path) in found else None), name
+
+    def test_of_several_roots(self, store: DocumentStore) -> None:
+        for path in ("/data", "/data/reports", "/data/reports-old"):
+            store.add_root(path)
+        store.add_root("/data/reports/flat", recursive=False)
+        root_of = DocumentScanner(store).root_of
+        assert root_of(Path("/data/a.txt")) == "/data"
+        assert root_of(Path("/data/reports/a.txt")) == "/data/reports"
+        assert root_of(Path("/data/reports-old/a.txt")) == "/data/reports-old"
+        assert root_of(Path("/data/reports/flat/a.txt")) == "/data/reports/flat"
+        assert root_of(Path("/data/reports/flat/sub/a.txt")) == "/data/reports"
+        assert root_of(Path("/database/a.txt")) is None
+        assert root_of(Path("/data")) is None
 
 
 class TestIgnoredDirectories:

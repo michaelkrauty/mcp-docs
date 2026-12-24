@@ -2,24 +2,45 @@
 
 import logging
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import UUID
 
+from vector_core.cli_utils import make_list_envelope
 from vector_core.errors import ErrorCode, error_response
 
+from mcp_docs.errors import error_code, error_message
 from mcp_docs.models import DocumentRoot
 from mcp_docs.ops._common import DEFAULT_DEPS, Deps
 from mcp_docs.ops.documents import delete_document_artifacts
-from mcp_docs.processing import DocumentProcessor
 from mcp_docs.scanning.scanner import MAX_ERRORS, ScanResult
+
+if TYPE_CHECKING:
+    from mcp_docs.processing import DocumentProcessor
+
+# Documents listed in the preview of a removal, which also gives their number
+PREVIEW_LIMIT = 50
+
+
+def _blank_path() -> dict:
+    """Refuse a blank path, which would stand for the current directory."""
+    return error_response(ErrorCode.INVALID_INPUT, "The path of a root cannot be blank")
+
+
+def _resolve_root(deps: Deps, path: str) -> DocumentRoot | dict:
+    """Find a root by its path, or return an error."""
+    if not path.strip():
+        return _blank_path()
+    root = deps.store().get_root(str(Path(path).expanduser().resolve()))
+    return root or error_response(ErrorCode.NOT_FOUND, f"Root not found: {path}")
 
 
 async def _enqueue_pending(
-    processor: DocumentProcessor, pending: list[tuple[UUID, Path]], results: list[ScanResult]
+    processor: "DocumentProcessor", pending: dict[UUID, Path], results: list[ScanResult]
 ) -> None:
     """One failed submission must not strand the rest of a completed scan."""
-    for doc_id, file_path in pending:
+    for doc_id, file_path in pending.items():
         try:
-            if await processor.enqueue(doc_id, file_path) is False:
+            if await processor.enqueue(doc_id) is False:
                 raise RuntimeError("Processing queue rejected the document")
         except Exception as error:
             recorded = False
@@ -44,7 +65,9 @@ async def add_document_root(
     deps: Deps = DEFAULT_DEPS,
 ) -> dict:
     """Add a document root directory for scanning."""
-    root_path = Path(path).resolve()
+    if not path.strip():
+        return _blank_path()
+    root_path = Path(path).expanduser().resolve()
 
     if not root_path.exists():
         return error_response(ErrorCode.FILE_NOT_FOUND, f"Directory not found: {path}")
@@ -76,75 +99,93 @@ async def add_document_root(
         try:
             result["scan_result"] = (await _scan(deps, root))[0]
         except Exception as e:
-            result["scan_error"] = str(e)
+            result["scan_error"] = f"The root was added, but not scanned: {error_message(e)}"
 
     return result
 
 
-async def list_document_roots(*, deps: Deps = DEFAULT_DEPS) -> list[dict]:
+async def list_document_roots(*, deps: Deps = DEFAULT_DEPS) -> dict:
     """List all registered document roots."""
-    store = deps.store()
-    roots = store.list_roots()
-    return [r.to_dict() for r in roots]
+    return make_list_envelope([root.to_dict() for root in deps.store().list_roots()])
 
 
 async def remove_document_root(
     path: str,
     delete_documents: bool = False,
+    apply: bool = False,
     *,
     deps: Deps = DEFAULT_DEPS,
 ) -> dict:
-    """Remove a document root."""
-    root_path = Path(path).resolve()
+    """Remove a document root. With its documents only if ``apply`` is set, else preview that."""
+    root = _resolve_root(deps, path)
+    if isinstance(root, dict):
+        return root
     store = deps.store()
 
-    # Check if exists
-    root = store.get_root(str(root_path))
-    if root is None:
-        return error_response(ErrorCode.NOT_FOUND, f"Root not found: {path}")
+    # iter_summaries is uncapped, so removing a root with a large number of
+    # registered documents deletes every one (registry row, vector points,
+    # fact sources) instead of orphaning the surplus beyond a row limit.
+    documents = list(store.iter_summaries(document_root=root.path)) if delete_documents else []
+    if delete_documents and not apply:
+        return {
+            "dry_run": True,
+            "path": root.path,
+            "affected_count": len(documents),
+            "affected_documents": [
+                {"id": str(document.id), "path": document.path}
+                for document in documents[:PREVIEW_LIMIT]
+            ],
+            "truncated": len(documents) > PREVIEW_LIMIT,
+        }
 
-    # Optionally delete documents. Remove each document fully - its
-    # vector-index points and fact-source links, not just the registry row -
-    # so deleting a root never orphans searchable points in Qdrant.
-    deleted_count = 0
-    sources_marked = 0
-    if delete_documents:
-        # iter_summaries is uncapped, so removing a root with a large number of
-        # registered documents deletes every one (registry row, vector points,
-        # fact sources) instead of orphaning the surplus beyond a row limit.
-        docs = store.iter_summaries(document_root=str(root_path))
-        for doc in docs:
-            sources_marked += await delete_document_artifacts(
-                store, doc.id, doc.content_hash, deps=deps
+    # Remove each document fully - its vector-index points and fact-source
+    # links, not just the registry row - so deleting a root never orphans
+    # searchable points in Qdrant. After a failure the root is still there with
+    # the documents that are left, for another try.
+    deleted = sources_marked = 0
+    for document in documents:
+        try:
+            marked = await delete_document_artifacts(
+                store, document.id, document_root=root.path, deps=deps
             )
-            deleted_count += 1
+        except Exception as e:
+            left = sum(1 for _ in store.iter_summaries(document_root=root.path))
+            return {
+                "error_code": error_code(e),
+                "message": f"{document.path}: {error_message(e)}. The root and {left} of its "
+                "documents stay registered, so try again later",
+                "details": {
+                    "documents_deleted": deleted,
+                    "documents_left": left,
+                    "sources_marked_deleted": sources_marked,
+                },
+            }
+        if marked is not None:
+            deleted += 1
+            sources_marked += marked
 
     # Remove the root
-    store.remove_root(str(root_path))
+    store.remove_root(root.path)
 
     return {
         "success": True,
-        "removed_path": str(root_path),
-        "documents_deleted": deleted_count if delete_documents else None,
+        "removed_path": root.path,
+        "documents_deleted": deleted if delete_documents else None,
         "sources_marked_deleted": sources_marked if delete_documents else None,
     }
 
 
 async def scan_document_root(path: str, *, deps: Deps = DEFAULT_DEPS) -> dict:
     """Trigger a scan of a document root."""
-    root_path = Path(path).resolve()
-    store = deps.store()
-
-    root = store.get_root(str(root_path))
-    if root is None:
-        return error_response(ErrorCode.NOT_FOUND, f"Root not found: {path}")
-
+    root = _resolve_root(deps, path)
+    if isinstance(root, dict):
+        return root
     return (await _scan(deps, root))[0]
 
 
-async def scan_all_roots(*, deps: Deps = DEFAULT_DEPS) -> list[dict]:
+async def scan_all_roots(*, deps: Deps = DEFAULT_DEPS) -> dict:
     """Trigger a scan of all enabled document roots."""
-    return await _scan(deps)
+    return make_list_envelope(await _scan(deps))
 
 
 async def _scan(deps: Deps, root: DocumentRoot | None = None) -> list[dict]:
@@ -152,35 +193,16 @@ async def _scan(deps: Deps, root: DocumentRoot | None = None) -> list[dict]:
     scanner = await deps.scanner()
     processor = await deps.processor()
     indexer = await deps.indexer()
-    pending: list[tuple[UUID, Path]] = []
+    pending: dict[UUID, Path] = {}  # Several files can have the same content, and so one document.
 
     async def enqueue_doc(doc_id: UUID, file_path: Path) -> None:
-        pending.append((doc_id, file_path))
+        pending[doc_id] = file_path
 
-    async def delete_doc_index(doc_id: UUID) -> None:
-        await indexer.delete_document_index(doc_id)
-
-    async def relocate_doc_index(doc_id: UUID, old_path: str, new_path: str) -> None:
-        await indexer.update_document_path_in_index(doc_id, new_path)
-        if Path(old_path).name != Path(new_path).name:
-            document = deps.store().read(doc_id)
-            if document is not None:
-                await indexer.update_document_filename_in_index(document)
-
+    callbacks = (enqueue_doc, indexer.delete_document_index, indexer.relocate_document)
     async with indexer.collection_operation(write=True):
         if root is None:
-            results = await scanner.scan_all_roots(
-                enqueue_callback=enqueue_doc,
-                delete_callback=delete_doc_index,
-                relocate_callback=relocate_doc_index,
-            )
+            results = await scanner.scan_all_roots(*callbacks)
         else:
-            result = await scanner.scan_root(
-                root,
-                enqueue_callback=enqueue_doc,
-                delete_callback=delete_doc_index,
-                relocate_callback=relocate_doc_index,
-            )
-            results = [result]
+            results = [await scanner.scan_root(root, *callbacks)]
     await _enqueue_pending(processor, pending, results)
     return [r.to_dict() for r in results]

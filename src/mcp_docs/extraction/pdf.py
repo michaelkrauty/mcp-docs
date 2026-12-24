@@ -4,8 +4,6 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from pypdf import PdfReader
-
 from mcp_docs.extraction.markitdown_extractor import extract_text_markitdown
 from mcp_docs.models import ExtractedContent, ExtractionError
 
@@ -29,6 +27,8 @@ def extract_pdf(path: Path) -> ExtractedContent:
     Raises:
         ExtractionError: If extraction fails
     """
+    from pypdf import PdfReader
+
     try:
         reader = PdfReader(path)
 

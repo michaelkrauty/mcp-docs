@@ -1,6 +1,5 @@
-"""Background directory scanner for document roots."""
+"""Directory scanner for document roots."""
 
-import asyncio
 import logging
 import os
 from collections.abc import Awaitable, Callable, Iterator
@@ -9,8 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
-from mcp_docs.extraction import ContentExtractor
-from mcp_docs.models import DocumentRoot, DocumentStatus, ExtractionStatus
+from mcp_docs.models import Document, DocumentRoot, DocumentStatus, ExtractionStatus
 from mcp_docs.settings import settings
 from mcp_docs.storage.database import DocumentStore, compute_file_hash
 
@@ -47,11 +45,24 @@ IGNORED_DIRECTORIES = frozenset({
     "__pycache__",
 })
 
+# Hidden files, and temporary or lock files of Office (e.g., ~$document.docx)
+IGNORED_FILE_PREFIXES = (".", "~$")
+
 # Maximum number of errors to collect (prevents memory exhaustion)
 MAX_ERRORS = 1000
 
 # Maximum number of files to scan per root (prevents DoS)
 MAX_FILES_PER_ROOT = 100000
+
+
+EnqueueCallback = Callable[[UUID, Path], Awaitable[None]]
+DeleteCallback = Callable[[UUID], Awaitable[None]]
+RelocateCallback = Callable[[UUID, str, str], Awaitable[None]]
+
+
+def _is_ignored_directory(name: str) -> bool:
+    """Whether scans skip a subdirectory: hidden ones (.git, .venv), packages and caches."""
+    return name.startswith(".") or name in IGNORED_DIRECTORIES
 
 
 @dataclass
@@ -71,6 +82,8 @@ class ScanResult:
     # error). When incomplete, deletion reconciliation is skipped so that
     # documents that simply were not visited are never marked deleted.
     complete: bool = True
+    # Files that go without a document, by the ID of the one with their content
+    copies: dict[UUID, Path] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         """Convert to dictionary."""
@@ -99,7 +112,6 @@ class DocumentScanner:
     def __init__(
         self,
         document_store: DocumentStore,
-        extractor: ContentExtractor | None = None,
         recursive: bool = True,
     ):
         """
@@ -107,14 +119,45 @@ class DocumentScanner:
 
         Args:
             document_store: DocumentStore for registration
-            extractor: ContentExtractor for file type detection (created if not provided)
             recursive: Whether to scan subdirectories
         """
         self.document_store = document_store
-        self.extractor = extractor or ContentExtractor()
         self.recursive = recursive
-        self._running = False
-        self._task: asyncio.Task | None = None
+
+    def _is_unfinished(self, document: Document, path: Path) -> bool:
+        """Whether an unchanged file still has to be processed, but no running process will.
+
+        The process that had it may have been interrupted. After a failure, it is
+        worth another try if the file has been moved here or touched since, for
+        example made readable.
+        """
+        status = document.extraction_status
+        if status in {ExtractionStatus.INDEXED, ExtractionStatus.CANCELLED}:
+            return False
+        if self.document_store.is_being_processed(document.id):
+            return False
+        if status == ExtractionStatus.FAILED or (
+            status == ExtractionStatus.EXTRACTED and document.extraction_error is not None
+        ):
+            # File times lag behind the clock a little.
+            return (
+                document.path != str(path)
+                or path.stat().st_ctime + 1 > document.indexed_at.timestamp()
+            )
+        return True
+
+    async def _retire(
+        self, document: Document, result: ScanResult, delete_callback: DeleteCallback | None
+    ) -> None:
+        """Give up a document whose file is gone, or has a content with another document.
+
+        If it cannot be removed from the index, it stays as it is, for the next scan. So
+        does one that was registered with new content while it was removed.
+        """
+        if delete_callback:
+            await delete_callback(document.id)
+        if self.document_store.mark_deleted(document):
+            result.files_deleted += 1
 
     def is_supported(self, path: Path) -> bool:
         """Check if file extension is supported."""
@@ -146,12 +189,165 @@ class DocumentScanner:
             # Permission denied, too many symlinks, etc.
             return False
 
+    def root_of(self, path: Path) -> str | None:
+        """The registered root whose scan finds a file at this path, the innermost of several."""
+        return max(
+            (root.path for root in self.document_store.list_roots() if self._covers(root, path)),
+            key=len,
+            default=None,
+        )
+
+    def _covers(self, root: DocumentRoot, path: Path) -> bool:
+        if not path.is_relative_to(root.path):
+            return False
+        directories = path.relative_to(root.path).parent.parts
+        return (
+            (not directories or (self.recursive and root.recursive))
+            and not any(map(_is_ignored_directory, directories))
+            and not path.name.startswith(IGNORED_FILE_PREFIXES)
+            and self.is_supported(path)
+        )
+
+    async def reconcile(
+        self,
+        path: Path,
+        content_hash: str,
+        document_root: str | None,
+        result: ScanResult,
+        delete_callback: DeleteCallback | None = None,
+        relocate_callback: RelocateCallback | None = None,
+        *,
+        tags: list[str] | None = None,
+        take_over_copies: bool = False,
+    ) -> list[UUID]:
+        """
+        Make the registry agree with a file.
+
+        A content has one document. Where that is depends on the file it had so far:
+
+        - If that still has the content, the file at hand is a copy. It goes without
+          a document, as it can be found under the name of the other one.
+        - If that has changed, too, the document follows it first, and the file at
+          hand keeps its own document or gets a new one.
+        - If that is gone, the document moves here, also if it was marked deleted.
+          The one that the file at hand had is given up.
+
+        Args:
+            path: Resolved path of the file
+            content_hash: Hash of its present content
+            document_root: The root that the file belongs to
+            result: Receives the statistics and errors
+            delete_callback: As for scan_root
+            relocate_callback: As for scan_root
+            tags: Tags for a new document
+            take_over_copies: Let the document of a copied file move here, too
+
+        Returns:
+            IDs of the documents that now have to be processed
+        """
+        store = self.document_store
+        pending: list[UUID] = []
+        # Files to deal with, from the last to the first, as each leaves its former
+        # content to the one before it.
+        files = {str(path): (content_hash, document_root)}
+        while files:
+            place, (content_hash, document_root) = next(reversed(files.items()))
+            owner = store.get_by_hash(content_hash)
+            is_copy = False
+            if (
+                owner is not None
+                and owner.status != DocumentStatus.DELETED
+                and owner.path not in files
+            ):
+                try:
+                    present = compute_file_hash(Path(owner.path))
+                except OSError:
+                    present = None
+                if present is not None and present != content_hash:
+                    files[owner.path] = present, owner.document_root
+                    continue
+                is_copy = present is not None and not (take_over_copies and place == str(path))
+            del files[place]
+
+            document = owner or store.get_by_path(place)
+            if document is None:
+                document = store.register(Path(place), content_hash, document_root, tags)
+                result.files_new += 1
+                pending.append(document.id)
+                continue
+
+            for other_id in store.list_present(place):
+                if other_id != document.id and (other := store.read(other_id)):
+                    await self._retire(other, result, delete_callback)
+            if is_copy:
+                logger.info(f"{place} is a copy of {document.path}")
+                result.copies[document.id] = Path(place)
+                if self._is_unfinished(document, Path(document.path)):
+                    pending.append(document.id)
+                continue
+
+            if owner is None:
+                # Modified. Queued in the same step, as no later scan sees the change
+                # if this one is cut short.
+                store.update(
+                    document.id,
+                    content_hash=content_hash,
+                    size_bytes=Path(place).stat().st_size,
+                    document_root=document_root,
+                    status=DocumentStatus.MODIFIED,
+                    extraction_status=ExtractionStatus.QUEUED,
+                )
+                result.files_modified += 1
+                pending.append(document.id)
+                continue
+
+            # Unchanged, moved, renamed, returned or registered on its own so far. One
+            # that was marked deleted has left the index. If only its status changed,
+            # it would look indexed, but could not be found.
+            moved = document.path != place
+            restored = document.status == DocumentStatus.DELETED
+            if restored or self._is_unfinished(document, Path(place)):
+                pending.append(document.id)
+            if moved or document.document_root != document_root:
+                result.files_relocated += 1
+            elif restored:
+                result.files_modified += 1
+            elif document.status == DocumentStatus.ACTIVE:
+                continue
+            relocate = relocate_callback if moved and not restored else None
+            # The former name must not stay in the index if this is cut short.
+            is_indexed = document.extraction_status == ExtractionStatus.INDEXED
+            attempt = store.start_indexing(document) if relocate and is_indexed else None
+            store.update(
+                document.id,
+                path=place,
+                filename=Path(place).name,
+                document_root=document_root,
+                status=DocumentStatus.ACTIVE,
+                extraction_status=ExtractionStatus.QUEUED if restored else None,
+            )
+            if relocate is None:
+                continue
+            try:
+                await relocate(document.id, document.path, place)
+                if attempt is not None:
+                    store.complete_indexing(document, attempt)
+            except Exception as e:
+                logger.warning(f"Could not rename {place} in the index, which queues it again: {e}")
+                store.update(document.id, extraction_status=ExtractionStatus.QUEUED)
+                if document.id not in pending:
+                    pending.append(document.id)
+            finally:
+                if attempt is not None:
+                    store.release_attempt(document.id, attempt)
+        return pending
+
     async def scan_root(
         self,
         root: DocumentRoot,
-        enqueue_callback: Callable[[UUID, Path], Awaitable[None]] | None = None,
-        delete_callback: Callable[[UUID], Awaitable[None]] | None = None,
-        relocate_callback: Callable[[UUID, str, str], Awaitable[None]] | None = None,
+        enqueue_callback: EnqueueCallback | None = None,
+        delete_callback: DeleteCallback | None = None,
+        relocate_callback: RelocateCallback | None = None,
     ) -> ScanResult:
         """
         Scan a document root for changes.
@@ -187,9 +383,15 @@ class DocumentScanner:
         # of the reconciliation baseline, and genuinely-deleted files beyond it
         # would never be marked DELETED / purged from the index. The walk covers
         # up to MAX_FILES_PER_ROOT, so the baseline must too.
+        #
+        # A path can also have deleted documents, of contents its file had before.
+        # The present one comes last and takes precedence.
         existing_docs = {
             doc.path: doc
-            for doc in self.document_store.iter_summaries(document_root=root.path)
+            for doc in sorted(
+                self.document_store.iter_summaries(document_root=root.path),
+                key=lambda doc: doc.status != DocumentStatus.DELETED,
+            )
         }
 
         # Track which paths we've seen
@@ -222,14 +424,8 @@ class DocumentScanner:
                     # override for direct callers of DocumentScanner.
                     dirnames[:] = []
                 else:
-                    # Skip hidden subdirectories (e.g., .git, .venv) and package
-                    # or cache noise directories without blocking an explicit
-                    # hidden root path.
-                    dirnames[:] = [
-                        name
-                        for name in dirnames
-                        if not name.startswith(".") and name not in IGNORED_DIRECTORIES
-                    ]
+                    # This does not block an explicit hidden root path.
+                    dirnames[:] = [name for name in dirnames if not _is_ignored_directory(name)]
 
         # Scan directory
         try:
@@ -267,13 +463,7 @@ class DocumentScanner:
                     result.files_skipped += 1
                     continue
 
-                # Skip hidden files
-                if file_path.name.startswith("."):
-                    result.files_skipped += 1
-                    continue
-
-                # Skip Office temp/lock files (e.g., ~$document.docx)
-                if file_path.name.startswith("~$"):
+                if file_path.name.startswith(IGNORED_FILE_PREFIXES):
                     result.files_skipped += 1
                     continue
 
@@ -288,134 +478,22 @@ class DocumentScanner:
 
                 files_processed += 1
                 result.files_found += 1
-                path_str = str(file_path.resolve())
+                path = file_path.resolve()
+                path_str = str(path)
                 seen_paths.add(path_str)
 
                 try:
-                    content_hash = compute_file_hash(file_path)
-
-                    if path_str in existing_docs:
-                        # Check if modified
-                        existing = existing_docs[path_str]
-                        existing_full = self.document_store.read(existing.id)
-
-                        if existing_full and existing_full.content_hash != content_hash:
-                            hash_owner = self.document_store.get_by_hash(content_hash)
-                            if (
-                                hash_owner is not None
-                                and hash_owner.id != existing.id
-                                and hash_owner.status != DocumentStatus.DELETED
-                                and os.path.exists(hash_owner.path)
-                            ):
-                                # The new content's hash already belongs to another
-                                # LIVE document whose file still exists, so the
-                                # content_hash UNIQUE constraint would silently drop
-                                # this document's hash update. Re-marking it modified
-                                # and re-enqueuing it would therefore re-extract and
-                                # re-embed it on every scan forever. Skip the modified
-                                # handling for the duplicate to stop the loop (its
-                                # content is still searchable via the live file it
-                                # duplicates). Only an owner that is not deleted AND
-                                # still present on disk is treated this way; if the
-                                # owner has been or is being deleted, fall through so
-                                # the surviving file is still re-indexed rather than
-                                # left unsearchable.
-                                #
-                                # NOTE: this document's previously-indexed (now
-                                # stale) points are left in place; cleaning them up
-                                # for the duplicate is non-trivial (it interacts with
-                                # the deletion pass, in-flight processing, and the
-                                # soft-deleted hash owner) and is tracked separately.
-                                logger.warning(
-                                    f"{path_str} now duplicates {hash_owner.path} "
-                                    f"(content hash {content_hash[:16]}...); skipping "
-                                    f"re-index to avoid a modified-detection loop"
-                                )
-                            else:
-                                # File modified
-                                self.document_store.update(
-                                    existing.id,
-                                    content_hash=content_hash,
-                                    status=DocumentStatus.MODIFIED,
-                                )
-                                result.files_modified += 1
-
-                                if enqueue_callback:
-                                    await enqueue_callback(existing.id, file_path)
-                        elif existing_full and existing_full.status == DocumentStatus.DELETED:
-                            # File restored on disk after a previous scan marked
-                            # it DELETED and purged its vector points via
-                            # delete_callback. Restoring status alone would leave
-                            # it ACTIVE while extraction_status stayed INDEXED, so
-                            # the document would look indexed but have no vectors:
-                            # silently unsearchable until a manual force reindex.
-                            # Reset it to QUEUED and re-enqueue so it is
-                            # re-extracted and re-indexed, rebuilding its vectors.
-                            # If no enqueue_callback is wired, the QUEUED status
-                            # lets startup recovery pick it up.
-                            self.document_store.update(
-                                existing.id,
-                                status=DocumentStatus.ACTIVE,
-                                extraction_status=ExtractionStatus.QUEUED,
-                            )
-                            result.files_modified += 1
-
-                            if enqueue_callback:
-                                await enqueue_callback(existing.id, file_path)
-                        elif existing_full and existing_full.status != DocumentStatus.ACTIVE:
-                            # Other non-active states (MODIFIED / RELOCATED) whose
-                            # content now matches the stored hash: the
-                            # modification path already recorded the change and
-                            # enqueued it, so only normalize the status back to
-                            # ACTIVE. Re-queueing here would duplicate extraction
-                            # and could clobber a still-in-flight PROCESSING state
-                            # or an already-indexed document.
-                            self.document_store.update(
-                                existing.id,
-                                status=DocumentStatus.ACTIVE,
-                            )
-                    else:
-                        # New file (not in existing_docs for this root)
-                        # Check if same content exists elsewhere in DB
-                        by_hash = self.document_store.get_by_hash(content_hash)
-                        if by_hash:
-                            # Same content exists — adopt into this root
-                            old_path = by_hash.path
-                            self.document_store.update(
-                                by_hash.id,
-                                path=path_str,
-                                filename=file_path.name,
-                                document_root=root.path,
-                                status=DocumentStatus.ACTIVE,
-                            )
-                            result.files_relocated += 1
-
-                            # Mark old path as "seen" to prevent deletion
-                            seen_paths.add(old_path)
-
-                            # Update vector index with new path
-                            if relocate_callback and old_path != path_str:
-                                try:
-                                    await relocate_callback(
-                                        by_hash.id, old_path, path_str
-                                    )
-                                except Exception as e:
-                                    if len(result.errors) < MAX_ERRORS:
-                                        result.errors.append(
-                                            f"Failed to update index "
-                                            f"for relocated {path_str}: {e}"
-                                        )
-                        else:
-                            # Truly new file — register and queue
-                            doc = self.document_store.register(
-                                path=file_path,
-                                content_hash=content_hash,
-                                document_root=root.path,
-                            )
-                            result.files_new += 1
-
-                            if enqueue_callback:
-                                await enqueue_callback(doc.id, file_path)
+                    pending = await self.reconcile(
+                        path,
+                        compute_file_hash(file_path),
+                        root.path,
+                        result,
+                        delete_callback,
+                        relocate_callback,
+                    )
+                    if enqueue_callback:
+                        for document_id in pending:
+                            await enqueue_callback(document_id, file_path)
 
                 except Exception as e:
                     if len(result.errors) < MAX_ERRORS:
@@ -436,22 +514,47 @@ class DocumentScanner:
         # deletion pass is skipped and the incomplete state is reported instead.
         if result.complete:
             for path_str, summary in existing_docs.items():
-                if path_str not in seen_paths:
-                    self.document_store.update(
-                        summary.id,
-                        status=DocumentStatus.DELETED,
-                    )
-                    result.files_deleted += 1
-
-                    # Clean up vector index for deleted document
-                    if delete_callback:
-                        try:
-                            await delete_callback(summary.id)
-                        except Exception as e:
-                            if len(result.errors) < MAX_ERRORS:
-                                result.errors.append(
-                                    f"Failed to delete index for {path_str}: {e}"
-                                )
+                if path_str in seen_paths:
+                    continue
+                document = self.document_store.read(summary.id)
+                if document is None or document.path != path_str:
+                    continue  # This scan has found it under a new name.
+                path = Path(path_str)
+                # A file that needs a document after all, and the hash of its content
+                found: tuple[Path, str] | None = None
+                try:
+                    if document.status == DocumentStatus.DELETED:
+                        # Earlier releases did not insist on its removal from the index.
+                        if delete_callback:
+                            await delete_callback(document.id)
+                    elif not path.is_relative_to(root.path) and path.is_file():
+                        # Nor did they let go of it when it was registered again after a
+                        # move out of this root.
+                        self.document_store.update(document.id, document_root=self.root_of(path))
+                    elif copy := result.copies.get(document.id):
+                        # Scans do not see its own file, for example in a directory that
+                        # is ignored by now.
+                        found = copy, document.content_hash
+                    else:
+                        was_missing = not path.is_file()
+                        await self._retire(document, result, delete_callback)
+                        if was_missing and path.is_file():  # It has returned meanwhile.
+                            found = path, compute_file_hash(path)
+                    if found:
+                        pending = await self.reconcile(
+                            *found,
+                            root.path,
+                            result,
+                            delete_callback,
+                            relocate_callback,
+                            take_over_copies=True,
+                        )
+                        if enqueue_callback:
+                            for document_id in pending:
+                                await enqueue_callback(document_id, found[0])
+                except Exception as e:
+                    if len(result.errors) < MAX_ERRORS:
+                        result.errors.append(f"Failed to delete index for {path_str}: {e}")
         elif len(result.errors) < MAX_ERRORS:
             result.errors.append(
                 "Scan incomplete; skipped deletion reconciliation to avoid "
@@ -465,9 +568,9 @@ class DocumentScanner:
 
     async def scan_all_roots(
         self,
-        enqueue_callback: Callable[[UUID, Path], Awaitable[None]] | None = None,
-        delete_callback: Callable[[UUID], Awaitable[None]] | None = None,
-        relocate_callback: Callable[[UUID, str, str], Awaitable[None]] | None = None,
+        enqueue_callback: EnqueueCallback | None = None,
+        delete_callback: DeleteCallback | None = None,
+        relocate_callback: RelocateCallback | None = None,
     ) -> list[ScanResult]:
         """
         Scan all registered document roots.
@@ -503,78 +606,3 @@ class DocumentScanner:
                 )
 
         return results
-
-    async def start_background_scanning(
-        self,
-        interval_seconds: int = 300,  # 5 minutes
-        enqueue_callback: Callable[[UUID, Path], Awaitable[None]] | None = None,
-    ) -> None:
-        """
-        Start background scanning loop.
-
-        Args:
-            interval_seconds: Time between scans
-            enqueue_callback: Optional async callback to enqueue new/modified docs
-        """
-        if self._running:
-            logger.warning("Background scanning already running")
-            return
-
-        self._running = True
-        self._task = asyncio.create_task(
-            self._scan_loop(interval_seconds, enqueue_callback)
-        )
-        logger.info(f"Started background scanning (interval: {interval_seconds}s)")
-
-    async def stop_background_scanning(self, timeout: float = 10.0) -> None:
-        """
-        Stop background scanning.
-
-        Args:
-            timeout: Maximum time to wait for current scan to complete
-        """
-        if not self._running:
-            return
-
-        self._running = False
-
-        if self._task:
-            self._task.cancel()
-            try:
-                await asyncio.wait_for(self._task, timeout=timeout)
-            except (TimeoutError, asyncio.CancelledError):
-                pass
-            self._task = None
-
-        logger.info("Stopped background scanning")
-
-    async def _scan_loop(
-        self,
-        interval_seconds: int,
-        enqueue_callback: Callable[[UUID, Path], Awaitable[None]] | None,
-    ) -> None:
-        """Background scanning loop."""
-        while self._running:
-            try:
-                results = await self.scan_all_roots(enqueue_callback)
-                total_new = sum(r.files_new for r in results)
-                total_modified = sum(r.files_modified for r in results)
-
-                if total_new > 0 or total_modified > 0:
-                    logger.info(
-                        f"Background scan: {total_new} new, {total_modified} modified"
-                    )
-
-            except Exception as e:
-                logger.error(f"Background scan error: {e}")
-
-            # Wait for next scan
-            try:
-                await asyncio.sleep(interval_seconds)
-            except asyncio.CancelledError:
-                break
-
-    @property
-    def is_running(self) -> bool:
-        """Check if background scanning is running."""
-        return self._running

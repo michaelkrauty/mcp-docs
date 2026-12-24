@@ -1,8 +1,10 @@
 """Tests for document indexing and chunking."""
 
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from vector_core.embeddings.sparse import SparseVector
 
 from mcp_docs.indexing.chunker import DocumentChunker, chunk_document
 
@@ -326,7 +328,6 @@ class TestDocumentIndexerAtomicReindex:
     async def test_reindex_replaces_points_and_removes_orphaned_chunks(
         self, tmp_path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from types import SimpleNamespace
         from unittest.mock import AsyncMock, MagicMock
 
         from mcp_docs.indexing.indexer import DocumentIndexer
@@ -338,18 +339,19 @@ class TestDocumentIndexerAtomicReindex:
             path = tmp_path / "document.txt"
             path.write_text("shorter replacement")
             doc = store.register(path)
+            store.update(doc.id, extraction_status=ExtractionStatus.EXTRACTED)
             stored_points = {"summary-old", "chunk-old-0", "chunk-old-1", "chunk-old-2"}
             replacement_points = [
                 SimpleNamespace(
-                    id="summary-new", payload={"document_id": str(doc.id), "type": "document"}
-                ),
-                SimpleNamespace(
-                    id="chunk-new-0", payload={"document_id": str(doc.id), "type": "doc_chunk"}
-                ),
+                    id=name,
+                    payload={"document_id": str(doc.id), "type": point_type, "content": "text"},
+                    vector={},
+                )
+                for name, point_type in (("summary-new", "document"), ("chunk-new-0", "doc_chunk"))
             ]
             call_order: list[str] = []
 
-            async def create_points(*_args) -> list[SimpleNamespace]:
+            async def create_points(*_args, **_kwargs) -> list[SimpleNamespace]:
                 call_order.append("create")
                 return replacement_points
 
@@ -373,7 +375,7 @@ class TestDocumentIndexerAtomicReindex:
             fake_storage.update_payload = AsyncMock()
             monkeypatch.setattr("mcp_docs.indexing.indexer.upsert_fragment_group", upsert_points)
             fake_vocab = MagicMock()
-            fake_vocab.get_codebase_doc_count.return_value = 1
+            fake_vocab.vectorize_document.return_value = SparseVector(indices=[1], values=[1.0])
             indexer = DocumentIndexer(
                 document_store=store,
                 storage=fake_storage,
@@ -388,6 +390,7 @@ class TestDocumentIndexerAtomicReindex:
 
             assert call_order == ["create", "upsert", "delete", "upsert"]
             assert stored_points == {point.id for point in replacement_points}
+            assert all(point.vector["sparse"].indices == [1] for point in replacement_points)
             assert store.read(doc.id).extraction_status == ExtractionStatus.INDEXED
         finally:
             store.close()
@@ -433,7 +436,6 @@ class TestDocumentIndexerAtomicReindex:
     @pytest.mark.asyncio
     async def test_prune_failure_occurs_after_replacements_written(self, monkeypatch) -> None:
         """A failed stale-ID prune cannot prevent replacements from being written."""
-        from types import SimpleNamespace
         from unittest.mock import AsyncMock, MagicMock
 
         from mcp_docs.indexing.indexer import DocumentIndexer
@@ -491,7 +493,7 @@ class TestDocumentIndexerTagSync:
             doc = store.update_tags(doc.id, ["alpha", "beta"])
 
             fake_storage = MagicMock()
-            fake_storage.scroll_points = AsyncMock(return_value=[])
+            fake_storage.scroll_points = AsyncMock(return_value=[{"source_layout": 2}])
             fake_storage.update_payload = AsyncMock()
             fake_storage.upsert_batch = AsyncMock()
             fake_embedder = MagicMock()
@@ -504,10 +506,11 @@ class TestDocumentIndexerTagSync:
                 global_vocab=MagicMock(),
                 collection_name="test_collection",
             )
-            monkeypatch.setattr(indexer, "_create_point", MagicMock(return_value="SUMMARY_POINT"))
-            monkeypatch.setattr(
-                indexer, "_fragment_point", AsyncMock(return_value=["SUMMARY_POINT"])
-            )
+            points = [SimpleNamespace(payload={"content": "summary"}, vector={})]
+            monkeypatch.setattr(indexer, "_create_point", MagicMock())
+            monkeypatch.setattr(indexer, "_fragment_point", AsyncMock(return_value=points))
+            sparse = SparseVector(indices=[1], values=[1.0])
+            indexer.global_vocab.vectorize_document.return_value = sparse
             upsert = AsyncMock()
             monkeypatch.setattr("mcp_docs.indexing.indexer.upsert_fragment_group", upsert)
 
@@ -521,7 +524,7 @@ class TestDocumentIndexerTagSync:
             # Summary point rebuilt with the new tags in its embedded content.
             summary_text = indexer._create_point.call_args.kwargs["content"]
             assert "alpha" in summary_text and "beta" in summary_text
-            upsert.assert_awaited_once_with(fake_storage, "test_collection", ["SUMMARY_POINT"])
+            upsert.assert_awaited_once_with(fake_storage, "test_collection", points)
         finally:
             store.close()
 
@@ -576,10 +579,9 @@ class TestIndexAllCompleteCorpus:
     def _absent_docs(n: int) -> list:
         from unittest.mock import MagicMock
 
-        # Documents whose files are absent: each fails Pass-1 extraction, so
-        # index_all returns early with one error per enumerated document and
-        # never needs a real embedder or Qdrant. The error count therefore
-        # equals how many documents were enumerated.
+        # Documents whose files are absent: each gives an error and never needs
+        # a real embedder or Qdrant. The error count therefore equals how many
+        # documents were enumerated.
         return [
             MagicMock(
                 path=f"/nonexistent/iter_doc_{i}.txt",
@@ -608,12 +610,13 @@ class TestIndexAllCompleteCorpus:
         # The capped path would have yielded only the first 50.
         mock_store.query.return_value = list(docs[:50])
         mock_store.count.return_value = n
+        mock_store.is_being_processed.return_value = False
 
         indexer = DocumentIndexer(document_store=mock_store, collection_name="test_collection")
         monkeypatch.setattr(indexer, "_ensure_components", AsyncMock())
         monkeypatch.setattr(indexer, "ensure_collection", AsyncMock())
         # No already-indexed hashes, so every enumerated doc survives the
-        # incremental filter and reaches Pass-1.
+        # incremental filter.
         monkeypatch.setattr(indexer, "_get_indexed_hashes", AsyncMock(return_value=set()))
 
         result = await indexer.index_all(force=False)
@@ -644,10 +647,12 @@ class TestIndexAllCompleteCorpus:
         mock_store.iter_all.return_value = iter(docs)
         mock_store.query.return_value = list(docs[:50])
         mock_store.count.return_value = n
+        mock_store.is_being_processed.return_value = False
 
         indexer = DocumentIndexer(document_store=mock_store, collection_name="test_collection")
         monkeypatch.setattr(indexer, "_ensure_components", AsyncMock())
         monkeypatch.setattr(indexer, "ensure_collection", AsyncMock())
+        monkeypatch.setattr(indexer, "_recount_vocabulary", AsyncMock())
 
         result = await indexer.index_all(force=True)
 
@@ -717,9 +722,8 @@ class TestIndexAllForceRebuild:
                 collection_name="test",
             )
             monkeypatch.setattr(indexer, "ensure_collection", AsyncMock())
-            monkeypatch.setattr(
-                indexer, "_replace_document_points", AsyncMock(side_effect=record_replace)
-            )
+            monkeypatch.setattr(indexer, "_recount_vocabulary", AsyncMock())
+            monkeypatch.setattr(indexer, "_publish_document", AsyncMock(side_effect=record_replace))
             monkeypatch.setattr(indexer, "_build_points", AsyncMock(side_effect=record_create))
 
             result = await indexer.index_all(force=True)
@@ -834,7 +838,7 @@ class TestIndexAllForceRebuild:
                 collection_name="test",
             )
             monkeypatch.setattr(indexer, "ensure_collection", AsyncMock())
-            monkeypatch.setattr(indexer, "_replace_document_points", AsyncMock())
+            monkeypatch.setattr(indexer, "_publish_document", AsyncMock())
             monkeypatch.setattr(indexer, "_build_points", AsyncMock(return_value=["POINT"]))
             current_hashes = {
                 indexer._doc_hash(doc) for doc in store.iter_all() if doc.path in indexed_doc_paths

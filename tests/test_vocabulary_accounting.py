@@ -13,18 +13,30 @@ registration call into a no-op stub that asserts nothing about correctness.
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
+import anyio
 import pytest
-from qdrant_client.models import FieldCondition, Filter, PointStruct
+from qdrant_client.models import FieldCondition, Filter, PointStruct, Record
 from vector_core import GlobalVocabulary
+from vector_core.embeddings.tokenization import DEFAULT_STOP_TOKENS, former_tokens
+from vector_core.errors import EmbeddingUnavailableError
 from vector_core.storage.embedding_fragments import is_derived_fragment
 
-from mcp_docs.indexing.indexer import DOCS_CODEBASE_ID, DocumentIndexer
-from mcp_docs.models import ExtractionStatus
+from mcp_docs.indexing.indexer import (
+    DOCS_CODEBASE_ID,
+    SINGLE_WRITE_RETRY_TIMEOUT,
+    DocumentIndexer,
+)
+from mcp_docs.models import ExtractionStatus, IndexDeletionError
+from mcp_docs.ops._common import Deps
+from mcp_docs.ops.indexing import index_documents
 from mcp_docs.storage.database import DocumentStore
 
 COLLECTION = "test_vocab_accounting"
@@ -96,19 +108,30 @@ class FakeStorage:
             if (point.payload or {}).get(field) == value:
                 del self.points[point_id]
 
-    async def scroll_points(
+    async def scroll_records(
         self,
         collection: str,
         filter_conditions: list[FieldCondition] | None = None,
+        *,
         payload_fields: list[str] | None = None,
-        limit: int = 5000,
-        max_results: int | None = None,
+        with_vectors: list[str] | bool = False,
+        limit: int = 1000,
+    ):
+        await asyncio.sleep(0)  # A request to a server can be interrupted.
+        for point in self._filtered(Filter(must=filter_conditions)):
+            payload = dict(point.payload or {})
+            if payload_fields is not None:
+                payload = {k: payload[k] for k in payload_fields if k in payload}
+            vector = None
+            if isinstance(with_vectors, list):
+                vector = {name: point.vector[name] for name in with_vectors}
+            yield Record(id=point.id, payload=payload, vector=vector)
+
+    async def scroll_points(
+        self, collection: str, filter_conditions=None, payload_fields=None, **kwargs
     ) -> list[dict[str, Any]]:
-        points = self._filtered(Filter(must=filter_conditions))
-        matches = [dict(point.payload or {}) for point in points]
-        if payload_fields is not None:
-            matches = [{k: p[k] for k in payload_fields if k in p} for p in matches]
-        return matches
+        records = self.scroll_records(collection, filter_conditions, payload_fields=payload_fields)
+        return [record.payload async for record in records]
 
 
 class FakeEmbedder:
@@ -152,9 +175,19 @@ def store(tmp_path) -> Any:
 
 
 def _register(store: DocumentStore, tmp_path, name: str, text: str) -> Any:
+    """Register a file as if its text had been extracted, so that it can be indexed."""
     path = tmp_path / name
     path.write_text(text)
-    return store.register(path)
+    document = store.register(path)
+    return store.update(document.id, extraction_status=ExtractionStatus.EXTRACTED)
+
+
+async def _rename(store: DocumentStore, indexer: DocumentIndexer, doc: Any, name: str) -> Any:
+    """Rename a registered file, in the registry and in the index as well."""
+    path = Path(doc.path).rename(Path(doc.path).with_name(name))
+    renamed = store.update(doc.id, path=str(path), filename=name)
+    await indexer.relocate_document(doc.id, doc.path, renamed.path)
+    return renamed
 
 
 def _doc_freq(vocab: GlobalVocabulary, token: str) -> int:
@@ -282,16 +315,13 @@ class TestIndexDocumentVocabulary:
         assert _doc_freq(vocab, "stays") == 1
         assert vocab.get_codebase_doc_count(DOCS_CODEBASE_ID) == 1
 
-    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stage", ["embedding", "writing"])
     async def test_failed_index_leaves_the_contribution_unchanged(
-        self, tmp_path, store, vocab, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path, store, vocab, monkeypatch: pytest.MonkeyPatch, stage
     ) -> None:
         """The vocabulary must be updated before vectorization so a document's
-        own novel tokens reach its sparse vector, but a subsequent embedding
-        failure must not leave the contribution describing content that was
-        never stored."""
-        from unittest.mock import AsyncMock, MagicMock
-
+        own novel tokens reach its sparse vector, but a failure must not leave
+        the contribution describing content that was never stored."""
         indexer, _ = _make_indexer(store, vocab)
         monkeypatch.setattr(indexer, "ensure_collection", AsyncMock())
 
@@ -299,14 +329,14 @@ class TestIndexDocumentVocabulary:
         await indexer.index_document(first.id, "alpha")
         before = vocab.get_codebase_doc_count(DOCS_CODEBASE_ID)
 
-        failing = MagicMock()
-        failing.split_text.side_effect = FakeEmbedder.split_text
-        failing.embed_all = AsyncMock(side_effect=RuntimeError("embedding unavailable"))
-        failing.embed_batch = AsyncMock(side_effect=RuntimeError("embedding unavailable"))
-        indexer.embedder = failing
+        fail = AsyncMock(side_effect=RuntimeError(f"{stage} unavailable"))
+        if stage == "embedding":
+            indexer.embedder.embed_all = fail
+        else:
+            monkeypatch.setattr("mcp_docs.indexing.indexer.upsert_fragment_group", fail)
 
         doomed = _register(store, tmp_path, "doomed.txt", "unstorabletoken")
-        with pytest.raises(RuntimeError, match="embedding unavailable"):
+        with pytest.raises(RuntimeError, match=f"{stage} unavailable"):
             await indexer.index_document(doomed.id, "unstorabletoken")
 
         assert vocab.get_codebase_doc_count(DOCS_CODEBASE_ID) == before
@@ -317,12 +347,10 @@ class TestFailedVocabularyWriteIsNotCompensated:
     """A delta that never reached the database must not be inverted. Doing so
     would subtract tokens, and a document, that were never added."""
 
-    @pytest.mark.asyncio
-    async def test_failed_delta_then_failed_index_leaves_counts_alone(
-        self, tmp_path, store, vocab, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("bulk", [False, True])
+    async def test_failed_delta_then_failed_write_leaves_counts_alone(
+        self, tmp_path, store, vocab, monkeypatch: pytest.MonkeyPatch, bulk
     ) -> None:
-        from unittest.mock import AsyncMock, MagicMock
-
         indexer, _ = _make_indexer(store, vocab)
         monkeypatch.setattr(indexer, "ensure_collection", AsyncMock())
 
@@ -345,56 +373,18 @@ class TestFailedVocabularyWriteIsNotCompensated:
             return real_update(*args, **kwargs)
 
         monkeypatch.setattr(vocab, "update_codebase_incremental", flaky)
-        failing = MagicMock()
-        failing.split_text.side_effect = FakeEmbedder.split_text
-        failing.embed_all = AsyncMock(side_effect=RuntimeError("embedding unavailable"))
-        failing.embed_batch = AsyncMock(side_effect=RuntimeError("embedding unavailable"))
-        indexer.embedder = failing
+        fail = AsyncMock(side_effect=RuntimeError("index unavailable"))
+        monkeypatch.setattr("mcp_docs.indexing.indexer.upsert_fragment_group", fail)
 
         doomed = _register(store, tmp_path, "doomed.txt", "beta shared")
-        with pytest.raises(RuntimeError, match="embedding unavailable"):
-            await indexer.index_document(doomed.id, "beta shared")
+        if bulk:
+            store.update(doomed.id, extraction_status=ExtractionStatus.EXTRACTED)
+            assert (await indexer.index_all(force=False))["indexed"] == 0
+        else:
+            with pytest.raises(RuntimeError, match="index unavailable"):
+                await indexer.index_document(doomed.id, "beta shared")
 
-        assert vocab.get_codebase_doc_count(DOCS_CODEBASE_ID) == before_count
-        assert _doc_freq(vocab, "shared") == before_shared
-
-    @pytest.mark.asyncio
-    async def test_failed_batch_delta_then_failed_index_leaves_counts_alone(
-        self, tmp_path, store, vocab, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The same invariant on the bulk path, whose gate covers a batch."""
-        from unittest.mock import AsyncMock, MagicMock
-
-        indexer, _ = _make_indexer(store, vocab)
-        monkeypatch.setattr(indexer, "ensure_collection", AsyncMock())
-
-        established = _register(store, tmp_path, "established.txt", "alpha shared")
-        await indexer.index_document(established.id, "alpha shared")
-        before_count = vocab.get_codebase_doc_count(DOCS_CODEBASE_ID)
-        before_shared = _doc_freq(vocab, "shared")
-
-        real_update = vocab.update_codebase_incremental
-        calls = {"n": 0}
-
-        def flaky(*args, **kwargs):
-            calls["n"] += 1
-            if calls["n"] == 1:
-                raise RuntimeError("database is locked")
-            return real_update(*args, **kwargs)
-
-        monkeypatch.setattr(vocab, "update_codebase_incremental", flaky)
-        failing = MagicMock()
-        failing.split_text.side_effect = FakeEmbedder.split_text
-        failing.embed_all = AsyncMock(side_effect=RuntimeError("embedding unavailable"))
-        failing.embed_batch = AsyncMock(side_effect=RuntimeError("embedding unavailable"))
-        indexer.embedder = failing
-
-        fresh = _register(store, tmp_path, "fresh.txt", "beta shared")
-        store.update(fresh.id, extraction_status=ExtractionStatus.EXTRACTED)
-
-        result = await indexer.index_all(force=False)
-
-        assert result["indexed"] == 0
+        assert calls["n"] == 1
         assert vocab.get_codebase_doc_count(DOCS_CODEBASE_ID) == before_count
         assert _doc_freq(vocab, "shared") == before_shared
 
@@ -444,7 +434,8 @@ class TestDeleteDocumentVocabulary:
 
         storage.delete_by_filter = refuse
 
-        await indexer.delete_document_index(doc.id)
+        with pytest.raises(IndexDeletionError, match="qdrant unavailable"):
+            await indexer.delete_document_index(doc.id)
 
         assert vocab.get_codebase_doc_count(DOCS_CODEBASE_ID) == 1
         assert _doc_freq(vocab, "stubbornterm") == 1
@@ -501,13 +492,36 @@ class TestDeleteDocumentVocabulary:
         async def refuse(*_args, **_kwargs):
             raise RuntimeError("qdrant unavailable")
 
-        storage.delete_by_filter = refuse
-        storage.scroll_points = refuse
+        async def refuse_records(*_args, **_kwargs):
+            raise RuntimeError("qdrant unavailable")
+            yield
 
-        await indexer.delete_document_index(doc.id)
+        storage.delete_by_filter = refuse
+        storage.scroll_records = refuse_records
+
+        with pytest.raises(IndexDeletionError, match="qdrant unavailable"):
+            await indexer.delete_document_index(doc.id)
 
         assert vocab.get_codebase_doc_count(DOCS_CODEBASE_ID) == 1
         assert _doc_freq(vocab, "opaqueterm") == 1
+
+    async def test_words_that_cannot_be_read_keep_the_document(
+        self, tmp_path, store, vocab, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without its points, nothing would tell any more which ones to retire."""
+        indexer, storage = _make_indexer(store, vocab)
+        monkeypatch.setattr(indexer, "ensure_collection", AsyncMock())
+        doc = _register(store, tmp_path, "opaque.txt", "opaqueterm")
+        await indexer.index_document(doc.id, "opaqueterm")
+        with monkeypatch.context() as context:
+            offline = AsyncMock(side_effect=OSError("scroll failed"))
+            context.setattr(indexer, "_indexed_token_set", offline)
+            with pytest.raises(IndexDeletionError, match="scroll failed"):
+                await indexer.delete_document_index(doc.id)
+        assert storage.points and _doc_freq(vocab, "opaqueterm") == 1
+        await indexer.delete_document_index(doc.id)
+        assert not storage.points and _doc_freq(vocab, "opaqueterm") == 0
+        assert vocab.get_codebase_doc_count(DOCS_CODEBASE_ID) == 0
 
     @pytest.mark.asyncio
     async def test_a_partial_deletion_keeps_the_contribution(
@@ -534,7 +548,8 @@ class TestDeleteDocumentVocabulary:
 
         storage.delete_by_filter = drop_one_then_fail
 
-        await indexer.delete_document_index(doc.id)
+        with pytest.raises(IndexDeletionError, match="connection reset"):
+            await indexer.delete_document_index(doc.id)
 
         assert vocab.get_codebase_doc_count(DOCS_CODEBASE_ID) == 1
         assert _doc_freq(vocab, "survivingterm") == 1
@@ -610,30 +625,52 @@ class TestIndexAllVocabulary:
         assert _doc_freq(vocab, "alpha") == 1
         assert _doc_freq(vocab, "beta") == 1
 
-    @pytest.mark.asyncio
-    async def test_force_run_keeps_documents_it_could_not_re_extract(
-        self, tmp_path, store, vocab, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("left_out", ["missing file", "queued again"])
+    async def test_force_run_keeps_documents_it_leaves_out(
+        self, tmp_path, store, vocab, monkeypatch: pytest.MonkeyPatch, left_out
     ) -> None:
-        """A force rebuild skips documents whose file has gone missing, but it
-        does not delete their points either. Dropping their tokens would leave
-        searchable content with no vocabulary contribution."""
-        from unittest.mock import AsyncMock
-
+        """A force rebuild skips documents whose file has gone missing or that
+        wait to be processed, but it does not delete their points either.
+        Dropping their tokens would leave searchable content with no vocabulary
+        contribution."""
         indexer, _ = _make_indexer(store, vocab)
         monkeypatch.setattr(indexer, "ensure_collection", AsyncMock())
 
         present = _register(store, tmp_path, "present.txt", "presentterm")
-        missing = _register(store, tmp_path, "missing.txt", "missingterm")
+        other = _register(store, tmp_path, "other.txt", "otherterm")
         await indexer.index_document(present.id, "presentterm")
-        await indexer.index_document(missing.id, "missingterm")
+        await indexer.index_document(other.id, "otherterm")
+        # Whatever went wrong before is put right, too.
+        vocab.update_codebase_incremental(DOCS_CODEBASE_ID, [{"presentterm", "ghost"}], [], 1)
 
-        (tmp_path / "missing.txt").unlink()
-
+        if left_out == "missing file":
+            (tmp_path / "other.txt").unlink()
+        else:
+            store.mark_queued(other.id)
         await indexer.index_all(force=True)
 
         assert _doc_freq(vocab, "presentterm") == 1
-        assert _doc_freq(vocab, "missingterm") == 1
+        assert _doc_freq(vocab, "otherterm") == 1
+        assert _doc_freq(vocab, "ghost") == 0
         assert vocab.get_codebase_doc_count(DOCS_CODEBASE_ID) == 2
+
+
+    async def test_failed_recount_is_an_error(
+        self, tmp_path, store, vocab, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """It was asked for to repair the counts, so nobody must believe that it did."""
+        indexer, _ = _make_indexer(store, vocab)
+        monkeypatch.setattr(indexer, "ensure_collection", AsyncMock())
+        document = _register(store, tmp_path, "one.txt", "alpha")
+        locked = MagicMock(side_effect=sqlite3.OperationalError("database is locked"))
+        monkeypatch.setattr(vocab, "register_codebase_frequencies", locked)
+        deps = Deps(get_document_indexer=AsyncMock(return_value=indexer))
+        result = await index_documents(force=True, deps=deps)
+        assert result["error_code"] == "internal_error"
+        assert "database is locked" in result["message"]
+        assert store.read(document.id).extraction_status == "extracted"
+        # Nothing is recounted otherwise.
+        assert (await indexer.index_all())["indexed"] == 1
 
 
 class TestStoredTokenSymmetry:
@@ -726,8 +763,7 @@ class TestSummaryMetadataVocabulary:
         await indexer.index_document(doc.id, "ordinarybody")
         count = vocab.get_codebase_doc_count(DOCS_CODEBASE_ID)
 
-        doc = store.update(doc.id, filename="zxqnewbasename.txt")
-        await indexer.update_document_filename_in_index(doc)
+        await _rename(store, indexer, doc, "zxqnewbasename.txt")
 
         freqs = vocab._get_doc_freq()
         assert freqs["zxqnewbasename"] == 1
@@ -793,12 +829,9 @@ class TestSummaryMetadataVocabulary:
         doc = _register(store, tmp_path, "zxqalpha.txt", "stablebody")
         await indexer.index_document(doc.id, "stablebody")
         for _ in range(4):
-            doc = store.update(doc.id, filename="zxqbeta.txt")
-            await indexer.update_document_filename_in_index(doc)
-            doc = store.update(doc.id, filename="zxqalpha.txt")
-            await indexer.update_document_filename_in_index(doc)
-        doc = store.update(doc.id, filename="zxqbeta.txt")
-        await indexer.update_document_filename_in_index(doc)
+            doc = await _rename(store, indexer, doc, "zxqbeta.txt")
+            doc = await _rename(store, indexer, doc, "zxqalpha.txt")
+        await _rename(store, indexer, doc, "zxqbeta.txt")
 
         fresh = GlobalVocabulary(db_path=tmp_path / "fresh-names.db")
         fresh_store = DocumentStore(db_path=tmp_path / "fresh-names-docs.db")
@@ -809,6 +842,56 @@ class TestSummaryMetadataVocabulary:
             _assert_same_contribution(vocab, fresh)
         finally:
             fresh_store.close()
+
+    async def test_move_embeds_the_summary_only_for_another_name(
+        self, tmp_path, store, vocab, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        indexer, storage = self._indexer(store, vocab, monkeypatch)
+        doc = _register(store, tmp_path, "zxqalpha.txt", "stablebody")
+        await indexer.index_document(doc.id, "stablebody")
+        embed = AsyncMock(side_effect=indexer.embedder.embed_all)
+        indexer.embedder.embed_all = embed
+        former = doc.path
+        for path in ("/moved/zxqalpha.txt", "/moved/zxqbeta.txt"):
+            store.update(doc.id, path=path, filename=path.rpartition("/")[2])
+            await indexer.relocate_document(doc.id, former, path)
+            former = path
+            for point in storage.points.values():
+                assert (point.payload["path"], point.payload["filename"]) == (
+                    path,
+                    path.rpartition("/")[2],
+                )
+            assert embed.await_count == path.endswith("zxqbeta.txt")
+        assert _summary_point(storage, doc.id).payload["content"] == "zxqbeta.txt"
+        assert (_doc_freq(vocab, "zxqalpha"), _doc_freq(vocab, "zxqbeta")) == (0, 1)
+        assert vocab.get_codebase_doc_count(DOCS_CODEBASE_ID) == 1
+
+    async def test_document_without_points_gets_no_summary(
+        self, tmp_path, store, vocab, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Nobody would have counted it, but its next indexing would think so."""
+        indexer, storage = self._indexer(store, vocab, monkeypatch)
+        doc = _register(store, tmp_path, "notes.txt", "bodytoken")
+        store.update(doc.id, extraction_status=ExtractionStatus.INDEXED)
+        await _rename(store, indexer, doc, "new.txt")
+        await indexer.update_document_tags_in_index(store.update_tags(doc.id, ["zxqtag"]))
+        assert not storage.points and not vocab._get_doc_freq()
+        await indexer.index_document(doc.id, "bodytoken")
+        assert vocab.get_codebase_doc_count(DOCS_CODEBASE_ID) == 1
+        assert _doc_freq(vocab, "bodytoken") == _doc_freq(vocab, "zxqtag") == 1
+
+    async def test_summary_of_former_content_is_left_alone(
+        self, tmp_path, store, vocab, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """It would claim to be that of the new one, whose indexing is still to come."""
+        indexer, storage = self._indexer(store, vocab, monkeypatch)
+        doc = _register(store, tmp_path, "notes.txt", "bodytoken")
+        await indexer.index_document(doc.id, "bodytoken")
+        store.update(doc.id, content_hash="changed", extraction_status=ExtractionStatus.QUEUED)
+        await indexer.update_document_tags_in_index(store.update_tags(doc.id, ["zxqtag"]))
+        summary = _summary_point(storage, doc.id).payload
+        assert summary["content"] == "notes.txt" and summary["content_hash"] != "changed"
+        assert summary["tags"] == ["zxqtag"] and _doc_freq(vocab, "zxqtag") == 0
 
     @pytest.mark.asyncio
     async def test_summary_refresh_failure_restores_the_stored_contribution(
@@ -822,11 +905,11 @@ class TestSummaryMetadataVocabulary:
         count = vocab.get_codebase_doc_count(DOCS_CODEBASE_ID)
         doc = store.update_tags(doc.id, ["zxqnewtag"])
 
-        async def fail_refresh(_document) -> None:
-            raise RuntimeError("summary unavailable")
-
-        monkeypatch.setattr(indexer, "_refresh_summary", fail_refresh)
-        await indexer.update_document_tags_in_index(doc)
+        fail = AsyncMock(side_effect=RuntimeError("summary unavailable"))
+        with monkeypatch.context() as context:
+            context.setattr("mcp_docs.indexing.indexer.upsert_fragment_group", fail)
+            await indexer.update_document_tags_in_index(doc)
+        fail.assert_awaited_once()
 
         freqs = vocab._get_doc_freq()
         # The new term reached the append-only vocabulary, then its document
@@ -888,16 +971,16 @@ class TestSummaryMetadataVocabulary:
         pending = _register(store, tmp_path, "pending.txt", "pendingbody")
         pending = store.update_tags(pending.id, ["zxqpendingtag"])
         await indexer.update_document_tags_in_index(pending)
-        pending = store.update(pending.id, filename="zxqrenamedpending.txt")
-        await indexer.update_document_filename_in_index(pending)
+        await _rename(store, indexer, pending, "zxqrenamedpending.txt")
 
         assert vocab._get_doc_freq() == before
         assert vocab.get_codebase_doc_count(DOCS_CODEBASE_ID) == count
 
     @pytest.mark.asyncio
-    async def test_unreadable_points_refresh_without_a_vocabulary_change(
+    async def test_unreadable_points_are_left_to_the_next_run(
         self, tmp_path, store, vocab, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """A summary without its counts would hide that something is missing."""
         indexer, storage = self._indexer(store, vocab, monkeypatch)
         doc = _register(store, tmp_path, "notes.txt", "bodytoken")
         doc = store.update_tags(doc.id, ["zxqoldtag"])
@@ -906,19 +989,311 @@ class TestSummaryMetadataVocabulary:
         count = vocab.get_codebase_doc_count(DOCS_CODEBASE_ID)
         doc = store.update_tags(doc.id, ["zxqnewtag"])
 
-        real_scroll = storage.scroll_points
-        calls = {"n": 0}
+        real_scroll = storage.scroll_records
 
         async def flaky_scroll(*args, **kwargs):
-            calls["n"] += 1
-            if calls["n"] == 1:
+            if kwargs.get("with_vectors"):
                 raise RuntimeError("scroll failed")
-            return await real_scroll(*args, **kwargs)
+            async for record in real_scroll(*args, **kwargs):
+                yield record
 
-        storage.scroll_points = flaky_scroll
+        storage.scroll_records = flaky_scroll
         await indexer.update_document_tags_in_index(doc)
 
-        content = _summary_point(storage, doc.id).payload["content"]
-        assert "zxqnewtag" in content
+        assert "zxqnewtag" not in _summary_point(storage, doc.id).payload["content"]
         assert vocab._get_doc_freq() == before
         assert vocab.get_codebase_doc_count(DOCS_CODEBASE_ID) == count
+
+        storage.scroll_records = real_scroll
+        assert (await indexer.index_all())["indexed"] == 1
+        assert "zxqnewtag" in _summary_point(storage, doc.id).payload["content"]
+        assert (_doc_freq(vocab, "zxqoldtag"), _doc_freq(vocab, "zxqnewtag")) == (0, 1)
+        assert vocab.get_codebase_doc_count(DOCS_CODEBASE_ID) == count
+
+
+# Release 1.x of vector-core split names differently: it dropped numbers, cut
+# plurals of acronyms short, and did not index names whole.
+NAMES = "MAX_RETRIES for RTX3090 and LLMs via getUserData_v2"
+
+
+class TestDocumentsIndexedByOlderReleases:
+    """Their points hold tokens that the current tokenizer no longer makes of the
+    text. Subtracting today's tokens would leave the old ones counted for good."""
+
+    @pytest.fixture
+    def old_release(self, monkeypatch):
+        """Make a vocabulary split text like release 1.x until undone."""
+
+        def tokenize(text: str) -> list[str]:
+            return sorted(
+                token
+                for token in former_tokens(text)
+                if len(token) > 1 and token not in DEFAULT_STOP_TOKENS
+            )
+
+        def apply(vocab: GlobalVocabulary):
+            context = pytest.MonkeyPatch()
+            context.setattr(vocab, "tokenize", tokenize)
+            return context
+
+        return apply
+
+    @staticmethod
+    async def _index_as_before(indexer, store, tmp_path, vocab, old_release):
+        """A document from an older release, next to one from the current release."""
+        old = _register(store, tmp_path, "OldName_v1.txt", NAMES)
+        before = old_release(vocab)
+        await indexer.index_document(old.id, NAMES)
+        before.undo()
+        assert vocab._get_doc_freq().keys().isdisjoint({"max_retries", "rtx3090", "3090"})
+        other = _register(store, tmp_path, "other.txt", f"{NAMES} again")
+        await indexer.index_document(other.id, f"{NAMES} again")
+        return store.read(old.id), other
+
+    async def _fresh(self, tmp_path, monkeypatch, *documents) -> GlobalVocabulary:
+        """What the vocabulary would hold if it had only ever seen these documents."""
+        fresh = GlobalVocabulary(db_path=tmp_path / "fresh.db")
+        store = DocumentStore(db_path=tmp_path / "fresh-documents.db")
+        try:
+            indexer, _ = _make_indexer(store, fresh)
+            monkeypatch.setattr(indexer, "ensure_collection", AsyncMock())
+            for name, tags, text in documents:
+                document = _register(store, tmp_path, name, text)
+                document = store.update_tags(document.id, tags)
+                await indexer.index_document(document.id, text)
+        finally:
+            store.close()
+        return fresh
+
+    @staticmethod
+    def _assert_equal(vocab: GlobalVocabulary, fresh: GlobalVocabulary) -> None:
+        _assert_same_contribution(vocab, fresh)
+        # Document lengths normalize the weights of every codebase.
+        assert vocab.average_length == fresh.average_length > 0
+
+    async def test_delete_retires_the_tokens_it_was_registered_with(
+        self, tmp_path, store, vocab, monkeypatch, old_release
+    ) -> None:
+        indexer, _ = _make_indexer(store, vocab)
+        monkeypatch.setattr(indexer, "ensure_collection", AsyncMock())
+        old, _ = await self._index_as_before(indexer, store, tmp_path, vocab, old_release)
+        await indexer.delete_document_index(old.id)
+        fresh = await self._fresh(tmp_path, monkeypatch, ("other.txt", [], f"{NAMES} again"))
+        self._assert_equal(vocab, fresh)
+
+    @pytest.mark.parametrize("force", [None, False, True])
+    async def test_reindex_replaces_them(
+        self, tmp_path, store, vocab, monkeypatch, old_release, force
+    ) -> None:
+        indexer, _ = _make_indexer(store, vocab)
+        monkeypatch.setattr(indexer, "ensure_collection", AsyncMock())
+        old, _ = await self._index_as_before(indexer, store, tmp_path, vocab, old_release)
+        if force is None:
+            await indexer.index_document(old.id, NAMES)
+        else:
+            store.update(old.id, title="Changed")  # Makes the incremental run take it, too
+            assert (await indexer.index_all(force=force))["errors"] is None
+            await indexer.index_document(old.id, NAMES)
+        store.update(old.id, title=None)
+        content = [("OldName_v1.txt", [], NAMES), ("other.txt", [], f"{NAMES} again")]
+        fresh = await self._fresh(tmp_path, monkeypatch, *content)
+        if force is not None:
+            tokens = set(vocab.tokenize("Changed"))
+            assert all(vocab._get_doc_freq()[token] == 1 for token in tokens)
+            fresh.update_codebase_incremental(DOCS_CODEBASE_ID, [tokens], [], 0)
+        self._assert_equal(vocab, fresh)
+
+    async def test_tag_change_keeps_those_of_the_chunks(
+        self, tmp_path, store, vocab, monkeypatch, old_release
+    ) -> None:
+        indexer, _ = _make_indexer(store, vocab)
+        monkeypatch.setattr(indexer, "ensure_collection", AsyncMock())
+        old, _ = await self._index_as_before(indexer, store, tmp_path, vocab, old_release)
+        old = store.update_tags(old.id, ["zxqtag"])
+        await indexer.update_document_tags_in_index(old)
+        indexed, stored = await indexer._indexed_token_set(old.id)
+        assert indexed and {"zxqtag", "oldname_v1", "ma"} <= stored
+        assert "max_retries" not in stored  # Its chunk was not indexed again.
+        await indexer.delete_document_index(old.id)
+        fresh = await self._fresh(tmp_path, monkeypatch, ("other.txt", [], f"{NAMES} again"))
+        self._assert_equal(vocab, fresh)
+
+
+class TestInterruptedWrites:
+    """The contribution describes the stored points whatever cuts an operation short."""
+
+    @pytest.fixture
+    def corpus(self, tmp_path, store, vocab, monkeypatch):
+        """Four extracted documents, none of them indexed yet."""
+        indexer, storage = _make_indexer(store, vocab)
+        monkeypatch.setattr(indexer, "ensure_collection", AsyncMock())
+        documents = []
+        for name in ("first", "second", "third", "fourth"):
+            document = _register(store, tmp_path, f"{name}.txt", f"{name}term shared")
+            store.update(document.id, extraction_status=ExtractionStatus.EXTRACTED)
+            documents.append(document)
+        return indexer, storage, documents
+
+    @staticmethod
+    def _counts(vocab) -> tuple[int, int]:
+        return vocab.get_codebase_doc_count(DOCS_CODEBASE_ID), _doc_freq(vocab, "shared")
+
+    @staticmethod
+    async def _cancel_at(monkeypatch, name, operation, check) -> None:
+        """Run an operation, and cancel it when it calls a function of the indexer.
+
+        The MCP server cancels requests like this, which interrupts every await that follows.
+        """
+        with anyio.CancelScope() as request:
+
+            async def cancel(*args, **kwargs):
+                check()
+                request.cancel()
+                await asyncio.sleep(10)
+
+            with monkeypatch.context() as context:
+                context.setattr(name, cancel)
+                await operation()
+        assert request.cancelled_caught
+
+    @pytest.mark.parametrize("bulk", [False, True])
+    async def test_embedding_comes_before_counting(self, vocab, corpus, bulk) -> None:
+        """It takes long, so this is where a process is most likely to be killed."""
+        indexer, storage, documents = corpus
+        embed = indexer.embedder.embed_all
+        counts = []
+
+        async def record(texts, **kwargs):
+            counts.append((self._counts(vocab)[0], len(storage.points) // 2))
+            return await embed(texts, **kwargs)
+
+        indexer.embedder.embed_all = record
+        if bulk:
+            assert (await indexer.index_all())["indexed"] == 4
+        else:
+            for document in documents:
+                await indexer.index_document(document.id, "shared")
+        # A summary and a chunk are embedded for each document.
+        assert counts == [(written, written) for written in (0, 0, 1, 1, 2, 2, 3, 3)]
+        assert self._counts(vocab) == (4, 4)
+
+    async def test_cancelled_write_is_taken_back(self, vocab, corpus, monkeypatch) -> None:
+        indexer, storage, (first, *_) = corpus
+
+        def check():
+            assert self._counts(vocab) == (1, 1)
+
+        await self._cancel_at(
+            monkeypatch,
+            "mcp_docs.indexing.indexer.upsert_fragment_group",
+            lambda: indexer.index_document(first.id, "firstterm shared"),
+            check,
+        )
+        assert self._counts(vocab) == (0, 0) and not storage.points
+
+    async def test_cancelled_tag_change_is_taken_back(
+        self, store, vocab, corpus, monkeypatch
+    ) -> None:
+        indexer, storage, (first, *_) = corpus
+        await indexer.index_document(first.id, "firstterm shared")
+        await indexer.update_document_tags_in_index(store.update_tags(first.id, ["oldtag"]))
+        changed = store.update_tags(first.id, ["newtag"])
+
+        def check():
+            assert (_doc_freq(vocab, "oldtag"), _doc_freq(vocab, "newtag")) == (0, 1)
+
+        await self._cancel_at(
+            monkeypatch,
+            "mcp_docs.indexing.indexer.upsert_fragment_group",
+            lambda: indexer.update_document_tags_in_index(changed),
+            check,
+        )
+        assert "oldtag" in _summary_point(storage, first.id).payload["content"]
+        assert (_doc_freq(vocab, "oldtag"), _doc_freq(vocab, "newtag")) == (1, 0)
+
+    async def test_cancelled_delete_is_completed(self, vocab, corpus) -> None:
+        indexer, storage, (first, *_) = corpus
+        await indexer.index_document(first.id, "firstterm shared")
+        delete = storage.delete_by_filter
+        with anyio.CancelScope() as request:
+
+            async def cancel(*args, **kwargs):
+                await delete(*args, **kwargs)
+                request.cancel()
+                await asyncio.sleep(0)
+
+            storage.delete_by_filter = cancel
+            await indexer.delete_document_index(first.id)
+            await asyncio.sleep(0)
+        assert request.cancelled_caught
+        assert self._counts(vocab) == (0, 0) and not storage.points
+
+    @pytest.mark.parametrize("force", [False, True])
+    async def test_outage_ends_the_pass(self, store, vocab, corpus, force) -> None:
+        """Every document would otherwise wait out the whole retry budget."""
+        indexer, _, (first, *_) = corpus
+        await indexer.index_document(first.id, "firstterm shared")
+        embed = indexer.embedder.embed_all
+        requests = []
+
+        async def fail_from_third_on(texts, **kwargs):
+            requests.append(texts)
+            if any("third" in text for text in texts):
+                raise EmbeddingUnavailableError("http://embed", 0.0, "embedding offline")
+            return await embed(texts, **kwargs)
+
+        indexer.embedder.embed_all = fail_from_third_on
+        # Documents are taken from the most recently updated to the oldest.
+        for document in reversed(corpus[2]):
+            status = store.read(document.id).extraction_status
+            store.update(document.id, extraction_status=ExtractionStatus(status))
+        result = await indexer.index_all(force=force, include_visuals=True)
+        assert len(result["errors"]) == 1 and "embedding offline" in result["errors"][0]
+        assert "2 document(s) not indexed" in result["errors"][0]
+        assert "outage" not in result and "visuals" not in result
+        assert sum("third" in text for texts in requests for text in texts) == 1
+        assert not any("fourth" in text for texts in requests for text in texts)
+        assert self._counts(vocab) == (2, 2)
+        assert _doc_freq(vocab, "thirdterm") == _doc_freq(vocab, "fourthterm") == 0
+
+    async def test_interrupted_pass_keeps_what_was_written(self, vocab, corpus) -> None:
+        indexer, storage, _ = corpus
+        embed = indexer.embedder.embed_all
+        with anyio.CancelScope() as request:
+
+            async def cancel_at_second(texts, **kwargs):
+                if any("second" in text for text in texts):
+                    request.cancel()
+                    await asyncio.sleep(10)
+                return await embed(texts, **kwargs)
+
+            indexer.embedder.embed_all = cancel_at_second
+            await indexer.index_all()
+        assert request.cancelled_caught
+        written = len(storage.points) // 2
+        assert 0 < written < 4 and self._counts(vocab) == (written, written)
+        assert _doc_freq(vocab, "secondterm") == 0
+
+
+class TestRetryBudgets:
+    """A single document must not hold the collection lock as long as bulk indexing may."""
+
+    async def test_single_writes_are_bounded(self, tmp_path, store, vocab, monkeypatch) -> None:
+        indexer, _ = _make_indexer(store, vocab)
+        monkeypatch.setattr(indexer, "ensure_collection", AsyncMock())
+        embed = indexer.embedder.embed_all
+        budgets = []
+
+        async def record(texts, **kwargs):
+            budgets.append(kwargs.get("retry_timeout"))
+            return await embed(texts, **kwargs)
+
+        indexer.embedder.embed_all = record
+        document = _register(store, tmp_path, "report.txt", "report")
+        await indexer.index_document(document.id, "report")
+        await indexer.update_document_tags_in_index(store.update_tags(document.id, ["new"]))
+        await _rename(store, indexer, document, "b.txt")
+        assert set(budgets) == {SINGLE_WRITE_RETRY_TIMEOUT}
+        budgets.clear()
+        assert (await indexer.index_all(force=True))["indexed"] == 1
+        assert set(budgets) == {None}

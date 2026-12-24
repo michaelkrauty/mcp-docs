@@ -22,7 +22,7 @@ async def test_page_image_from_media_store_cache(tmp_path, monkeypatch):
     blobs = MediaStore(tmp_path / "media")
     data = b"cached image bytes"
     digest = blobs.put(data)
-    document = SimpleNamespace(doc_type=DocumentType.PDF, path="missing.pdf")
+    document = SimpleNamespace(id=document_id, doc_type=DocumentType.PDF, path="missing.pdf")
     visual = SimpleNamespace(
         media_sha256=digest, mime="image/png", width=12, height=34, content_hash=""
     )
@@ -60,7 +60,7 @@ async def test_page_image_renders_pdf_on_demand(tmp_path, monkeypatch):
     with path.open("wb") as file:
         writer.write(file)
     document_id = uuid4()
-    document = SimpleNamespace(doc_type=DocumentType.PDF, path=str(path))
+    document = SimpleNamespace(id=document_id, doc_type=DocumentType.PDF, path=str(path))
     store = Mock(read=Mock(return_value=document), get_visual=Mock(return_value=None))
     monkeypatch.setattr(visuals, "media_store", lambda: MediaStore(tmp_path / "media"))
     result = await documents.get_document_page_image(
@@ -84,7 +84,10 @@ async def test_index_visuals_single_and_all(tmp_path, force):
     path.touch()
     document_id = uuid4()
     document = SimpleNamespace(
-        path=str(path), doc_type=DocumentType.PDF, extraction_status=ExtractionStatus.INDEXED
+        id=document_id,
+        path=str(path),
+        doc_type=DocumentType.PDF,
+        extraction_status=ExtractionStatus.INDEXED,
     )
     store = Mock(read=Mock(return_value=document))
     indexer = SimpleNamespace(
@@ -113,7 +116,8 @@ def test_visual_migration_and_atomic_replacement(tmp_path):
     source = tmp_path / "a.pdf"
     source.write_bytes(b"pdf")
     doc = store.register(source)
-    store.upsert_visual(doc.id, 1, media_sha256="old", mime="image/png", width=1, height=1)
+    old = DocumentVisual(str(doc.id), 1, "old", "image/png", 1, 1, "indexed", "now")
+    store.replace_visuals(doc.id, [old])
     conn = store._get_conn()
     conn.execute("ALTER TABLE document_visuals DROP COLUMN content_hash")
     conn.commit()
@@ -138,10 +142,12 @@ def test_revert_failed_visuals_guards_hash_and_status(tmp_path):
     source.write_bytes(b"pdf")
     doc = store.register(source)
     store.update(doc.id, extraction_status=ExtractionStatus.INDEXED)
-    assert not store.revert_failed_visuals(doc.id, "wrong")
-    assert store.revert_failed_visuals(doc.id, doc.content_hash)
-    assert not store.revert_failed_visuals(doc.id, doc.content_hash)
-    assert store.read(doc.id).extraction_status == ExtractionStatus.EXTRACTED
+    former = doc.model_copy(update={"content_hash": "former"})
+    assert not store.revert_failed_visuals(former, "boom")
+    assert store.revert_failed_visuals(doc, "boom")
+    assert not store.revert_failed_visuals(doc, "late")
+    reverted = store.read(doc.id)
+    assert (reverted.extraction_status, reverted.extraction_error) == ("extracted", "boom")
 
 
 @pytest.mark.asyncio
@@ -152,7 +158,9 @@ async def test_page_image_renders_when_cache_stale_or_vanished(tmp_path, monkeyp
     path = tmp_path / "document.pdf"
     path.touch()
     document_id = uuid4()
-    document = SimpleNamespace(doc_type=DocumentType.PDF, path=str(path), content_hash="current")
+    document = SimpleNamespace(
+        id=document_id, doc_type=DocumentType.PDF, path=str(path), content_hash="current"
+    )
     visual = SimpleNamespace(
         media_sha256="cached",
         mime="image/png",
