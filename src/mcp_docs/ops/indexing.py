@@ -2,19 +2,14 @@
 
 import asyncio
 import logging
+import shlex
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from vector_core import (
-    EmbeddingClient,
-    QdrantStorage,
-    list_embedding_generations,
-    parse_uuid_or_none,
-)
 from vector_core.errors import ErrorCode, error_response
 
-from mcp_docs.models import DocumentType, ExtractionStatus, SourceChangedError
-from mcp_docs.ops._common import DEFAULT_DEPS, Deps, is_error
+from mcp_docs.models import Document, DocumentType, ExtractionStatus, SourceChangedError
+from mcp_docs.ops._common import DEFAULT_DEPS, Deps, is_error, resolve_document
 from mcp_docs.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -62,26 +57,33 @@ async def index_documents(
     return await index_document(document_id, deps=deps)
 
 
+def _not_extracted(document: Document) -> dict:
+    """Explain why a document cannot be indexed yet, and what to do about it."""
+    retry = f"`docs add {shlex.quote(document.path)}` (MCP: register_document)"
+    if document.extraction_status == ExtractionStatus.FAILED:
+        reason = (document.extraction_error or "unknown error").rstrip(".")
+        message = f"Extraction failed: {reason}. Retry with {retry}"
+    else:
+        message = f"Document is not extracted yet (status: {document.extraction_status}). "
+        message += f"Nothing is processing it, so use {retry}"
+    return error_response(ErrorCode.CONFLICT, message)
+
+
 async def index_document(document_id: str, *, deps: Deps = DEFAULT_DEPS) -> dict:
     """Index a single document for search."""
-    uuid = parse_uuid_or_none(document_id)
-    if uuid is None:
-        return error_response(ErrorCode.INVALID_UUID, f"Invalid document ID: {document_id}")
-
     store = deps.store()
-    document = store.read(uuid)
-
-    if document is None:
-        return error_response(ErrorCode.NOT_FOUND, f"Document not found: {document_id}")
-
-    indexable_statuses = {ExtractionStatus.EXTRACTED, ExtractionStatus.INDEXED}
-    if document.extraction_status not in indexable_statuses:
+    document = resolve_document(store, document_id)
+    if isinstance(document, dict):
+        return document
+    if store.is_being_processed(document.id):
         return error_response(
             ErrorCode.CONFLICT,
-            f"Document not ready for indexing (status: {document.extraction_status}). "
-            "Wait for extraction to complete.",
+            f"A running process is working on it (status: {document.extraction_status})",
         )
+    if document.extraction_status not in {ExtractionStatus.EXTRACTED, ExtractionStatus.INDEXED}:
+        return _not_extracted(document)
 
+    uuid = document.id
     attempt = None
     try:
         indexer = await deps.indexer()
@@ -108,23 +110,22 @@ async def index_document(document_id: str, *, deps: Deps = DEFAULT_DEPS) -> dict
             await indexer.supports_images()
         )
         if required and not visual:
-            store.revert_failed_visuals(uuid, document.content_hash)
-            return error_response(
-                ErrorCode.VALIDATION_FAILED,
-                "Visual indexing requires an image-capable embedding profile",
-            )
+            error = "Visual indexing requires an image-capable embedding profile"
+            store.revert_failed_visuals(document, error)
+            return error_response(ErrorCode.VALIDATION_FAILED, error)
         if required:
-            attempt = store.start_visual_indexing(document)
+            attempt = store.start_indexing(document)
         points = await indexer.index_document(
             uuid,
             extracted.text,
             expected_content_hash=document.content_hash,
+            verify_source=True,
             mark_indexed=not required,
         )
 
         result = {
             "success": True,
-            "document_id": document_id,
+            "document_id": str(uuid),
             "points_indexed": points,
             "status": "indexed",
         }
@@ -134,7 +135,7 @@ async def index_document(document_id: str, *, deps: Deps = DEFAULT_DEPS) -> dict
                     document, force=True, extraction_method=extracted.extraction_method
                 )
                 if attempt is not None:
-                    store.complete_visual_indexing(document, attempt)
+                    store.complete_indexing(document, attempt)
             except SourceChangedError:
                 raise
             except Exception as e:
@@ -143,16 +144,17 @@ async def index_document(document_id: str, *, deps: Deps = DEFAULT_DEPS) -> dict
                 logger.warning(f"Visual indexing failed for {document_id}, text kept: {e}")
                 result["visual_error"] = str(e)
         return result
-    except SourceChangedError as e:
-        if attempt is not None:
-            store.finish_indexing_attempt(uuid, attempt, str(e))
-        logger.warning(f"Failed to index document {document_id}: {e}")
-        return error_response(ErrorCode.CONFLICT, f"Indexing failed: {e}")
     except Exception as e:
         if attempt is not None:
-            store.finish_indexing_attempt(uuid, attempt, str(e))
+            store.end_processing_attempt(uuid, attempt, ExtractionStatus.EXTRACTED, str(e))
         logger.error(f"Failed to index document {document_id}: {e}")
-        return error_response(ErrorCode.INTERNAL_ERROR, f"Indexing failed: {e}")
+        code = (
+            ErrorCode.CONFLICT if isinstance(e, SourceChangedError) else ErrorCode.INTERNAL_ERROR
+        )
+        return error_response(code, f"Indexing failed: {e}")
+    finally:
+        if attempt is not None:
+            store.release_attempt(uuid, attempt)
 
 
 async def index_all_documents(force: bool = False, *, deps: Deps = DEFAULT_DEPS) -> dict:
@@ -169,11 +171,12 @@ async def index_document_visuals(
     document_id: str | None = None, force: bool = False, *, deps: Deps = DEFAULT_DEPS
 ) -> dict:
     """Embed page images (PDFs) and standalone images: one document, or all when None."""
-    uuid = None
+    document = None
     if document_id is not None:
-        uuid = parse_uuid_or_none(document_id)
-        if uuid is None:
-            return error_response(ErrorCode.INVALID_UUID, f"Invalid document ID: {document_id}")
+        found = resolve_document(deps.store(), document_id)
+        if isinstance(found, dict):
+            return found
+        document = found
     try:
         indexer = await deps.indexer()
         if not await indexer.supports_images():
@@ -181,11 +184,8 @@ async def index_document_visuals(
                 ErrorCode.VALIDATION_FAILED,
                 "Visual indexing requires an image-capable embedding profile",
             )
-        if uuid is None:
-            return await indexer.index_all_visuals(force=force)
-        document = deps.store().read(uuid)
         if document is None:
-            return error_response(ErrorCode.NOT_FOUND, f"Document not found: {document_id}")
+            return await indexer.index_all_visuals(force=force)
         if document.extraction_status != ExtractionStatus.INDEXED:
             return error_response(
                 ErrorCode.CONFLICT,
@@ -202,11 +202,11 @@ async def index_document_visuals(
             pages = await indexer.index_document_visuals(document, force=force)
         except SourceChangedError:
             raise
-        except Exception:
+        except Exception as e:
             if document.requires_visuals():
-                deps.store().revert_failed_visuals(uuid, document.content_hash)
+                deps.store().revert_failed_visuals(document, f"Visual indexing failed: {e}")
             raise
-        return {"success": True, "document_id": document_id, "visuals_indexed": pages}
+        return {"success": True, "document_id": str(document.id), "visuals_indexed": pages}
     except SourceChangedError as e:
         return error_response(ErrorCode.CONFLICT, f"Visual indexing failed: {e}")
     except Exception as e:
@@ -214,8 +214,10 @@ async def index_document_visuals(
         return error_response(ErrorCode.INTERNAL_ERROR, f"Visual indexing failed: {e}")
 
 
-async def get_embedding_status(*, deps: Deps = DEFAULT_DEPS) -> dict:
+async def get_embedding_status() -> dict:
     """Inspect the embedding configuration and the index's generations."""
+    from vector_core import EmbeddingClient, QdrantStorage, list_embedding_generations
+
     try:
         logical_name = settings.collection_name
         if not logical_name:
@@ -226,11 +228,9 @@ async def get_embedding_status(*, deps: Deps = DEFAULT_DEPS) -> dict:
             async with EmbeddingClient.from_settings(settings) as embedder:
                 identity = embedder.configured_identity()
 
-        storage = (deps.qdrant_storage or QdrantStorage)(embedding_dim=settings.embedding_dim)
+        storage = QdrantStorage(embedding_dim=settings.embedding_dim)
         try:
-            generations = await (deps.list_embedding_generations or list_embedding_generations)(
-                storage, logical_name
-            )
+            generations = await list_embedding_generations(storage, logical_name)
         finally:
             await storage.close()
 
@@ -279,7 +279,7 @@ async def get_embedding_status(*, deps: Deps = DEFAULT_DEPS) -> dict:
 
 async def get_status(*, deps: Deps = DEFAULT_DEPS) -> dict:
     """Combine the embedding status with registry, queue and visual counts."""
-    embedding = await get_embedding_status(deps=deps)
+    embedding = await get_embedding_status()
     if is_error(embedding):
         return embedding
     store = deps.store()

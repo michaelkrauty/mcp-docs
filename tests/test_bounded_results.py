@@ -1,0 +1,323 @@
+"""Results are bounded unless whole passages are asked for, and say what they leave out."""
+
+import re
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
+
+import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
+from qdrant_client.models import Filter, MatchPhrase, MatchValue
+
+from mcp_docs.ops._common import Deps
+from mcp_docs.ops.documents import get_document
+from mcp_docs.ops.search import keyword_search, search_documents
+from mcp_docs.search.engine import (
+    EXCERPT_CHARS,
+    LEAD_CHARS,
+    DocumentSearchEngine,
+    SearchResult,
+)
+
+pytestmark = pytest.mark.usefixtures("embedding_generation")
+
+FILLER = "The committee met again.\nNothing was decided about the matter at hand, as usual.\n"
+
+
+def words(text):
+    return re.findall(r"[^\W_]+", text.lower())
+
+
+class Collection:
+    """Points in memory, matched as by a server with full-text indexes."""
+
+    def __init__(self, *payloads):
+        self.points = dict(enumerate(payloads, start=1))
+        self.read = 0  # Points returned by a scroll
+        self.retrieved = []  # IDs of points read with their text
+        self.ensure_payload_indexes = AsyncMock()
+
+    async def get_client(self):
+        return self
+
+    def matches(self, condition, payload):
+        if isinstance(condition, Filter):
+            return any(self.matches(option, payload) for option in condition.should)
+        value = payload.get(condition.key)
+        if isinstance(condition.match, MatchPhrase):
+            text, phrase = words(value or ""), words(condition.match.phrase)
+            return any(text[i : i + len(phrase)] == phrase for i in range(len(text)))
+        assert isinstance(condition.match, MatchValue)
+        return value == condition.match.value
+
+    async def scroll_records(self, collection, conditions, *, payload_fields, limit=1000):
+        assert "content" not in payload_fields
+        for point_id, payload in self.points.items():
+            if all(self.matches(condition, payload) for condition in conditions):
+                self.read += 1
+                fields = {key: payload[key] for key in payload_fields if key in payload}
+                yield SimpleNamespace(id=point_id, payload=fields)
+
+    async def retrieve(self, collection, *, ids, with_payload, with_vectors):
+        self.retrieved += ids
+        return [SimpleNamespace(id=key, payload=self.points[key]) for key in reversed(ids)]
+
+
+def engine_for(*payloads):
+    engine = DocumentSearchEngine(Collection(*payloads), AsyncMock(), MagicMock(), "docs")
+    return engine, Deps(get_search_engine=AsyncMock(return_value=engine))
+
+
+def document(filename, *chunks, title=None, tags=(), doc_type="txt"):
+    """The payloads of an indexed document: its summary and its chunks."""
+    common = {
+        "document_id": str(uuid4()),
+        "filename": filename,
+        "path": f"/docs/{filename}",
+        "doc_type": doc_type,
+        "title": title,
+        "tags": list(tags),
+    }
+    parts = [filename, title, tags and f"Tags: {', '.join(tags)}"]
+    summary = {**common, "type": "document", "content": " | ".join(filter(None, parts))}
+    return [
+        summary,
+        *(
+            {**common, "type": "doc_chunk", "chunk_index": index, "content": text}
+            for index, text in enumerate(chunks)
+        ),
+    ]
+
+
+def excerpt(text, query=None, full=False, **payload):
+    payload = {"document_id": str(uuid4()), "content": text, **payload}
+    return SearchResult.from_payload(payload, query=query, full=full).to_dict()
+
+
+class TestExcerpt:
+    def test_shows_the_match_with_its_context(self):
+        text = FILLER * 200 + "The Annual\nReport covers the harbor project.\n" + FILLER * 200
+        hit = excerpt(text, "annual report", char_start=5000)
+        assert "The Annual\nReport covers" in hit["content"]
+        assert len(hit["content"]) <= EXCERPT_CHARS
+        assert (hit["truncated"], hit["content_chars"]) == (True, len(text))
+        # Whole lines, at the offsets given for them.
+        assert hit["content"].startswith(("The committee", "Nothing was"))
+        assert hit["content"].endswith((".", "usual."))
+        assert text[hit["char_start"] - 5000 : hit["char_end"] - 5000] == hit["content"]
+
+    def test_prefers_the_phrase_then_most_of_the_words(self):
+        apart = f"budget {FILLER * 20}review {FILLER * 20}"
+        together = "a review of the harbor budget. "
+        hit = excerpt(apart + together + FILLER * 20, "the harbor budget review")
+        assert together.strip() in hit["content"]
+        phrase = "harbor budget review "
+        hit = excerpt(apart + together + FILLER * 20 + phrase + FILLER * 20, phrase)
+        assert phrase in hit["content"] and together not in hit["content"]
+
+    def test_common_words_are_no_match(self):
+        text = "the " + FILLER * 20 + "the turbine " + FILLER * 20
+        assert "turbine" in excerpt(text, "the turbine of the plant")["content"]
+
+    def test_without_a_match_shows_the_beginning(self):
+        text = FILLER * 200
+        for query in (None, "unrelated", "?!"):
+            hit = excerpt(text, query)
+            assert text.startswith(hit["content"]) and hit["truncated"]
+            assert EXCERPT_CHARS - LEAD_CHARS <= len(hit["content"]) <= EXCERPT_CHARS
+            assert hit["content"].endswith((".", "usual."))
+
+    def test_short_passages_and_full_content_are_whole(self):
+        assert excerpt("short text", "text")["content"] == "short text"
+        assert excerpt("short text", "text")["truncated"] is False
+        text = FILLER * 200
+        hit = excerpt(text, "decided", full=True, char_start=0)
+        assert hit["content"] == text and hit["truncated"] is False
+        assert (hit["char_start"], hit["char_end"], hit["content_chars"]) == (0, *[len(text)] * 2)
+
+    @given(
+        st.lists(st.sampled_from(["a", " ", "\n", "._é", "needle", "x" * 300]), max_size=60),
+        st.sampled_from([None, "needle", "a needle", "x" * 300, "é"]),
+    )
+    @settings(deadline=None, suppress_health_check=[HealthCheck.too_slow])
+    def test_is_always_an_exact_slice(self, parts, query):
+        text = "".join(parts)
+        hit = excerpt(text, query, char_start=7)
+        content = hit["content"]
+        assert text[hit["char_start"] - 7 : hit["char_end"] - 7] == content
+        assert len(content) <= EXCERPT_CHARS
+        assert hit["truncated"] == (len(content) < len(text))
+        if query == "needle" and query in words(text):
+            assert query in words(content)
+
+
+class TestSearchDocuments:
+    @pytest.fixture
+    def search(self):
+        """Search a collection that holds one long and one short passage."""
+        long, short = (document("a.txt", FILLER * 200), document("b.txt", "short"))
+        hits = [
+            SimpleNamespace(id=i, score=0.5, payload=p) for i, p in enumerate([long[1], short[1]])
+        ]
+        engine, deps = engine_for()
+        engine._searcher = AsyncMock()
+
+        async def run(**kwargs):
+            engine._searcher.search.side_effect = lambda **call: hits[: call["limit"]]
+            return await search_documents("matter", deps=deps, **kwargs)
+
+        return run
+
+    async def test_hits_are_bounded_by_default(self, search):
+        result = await search()
+        first, second = result["results"]
+        assert len(first["content"]) <= EXCERPT_CHARS and first["truncated"]
+        assert first["content_chars"] == len(FILLER) * 200
+        assert (second["content"], second["truncated"]) == ("short", False)
+        assert (await search(include_full_content=True))["results"][0]["content"] == FILLER * 200
+
+    async def test_tells_whether_there_are_more(self, search):
+        assert (await search(limit=2))["truncated"] is False
+        result = await search(limit=1)
+        assert len(result["results"]) == 1 and result["truncated"] is True
+
+
+class TestKeywordSearch:
+    async def test_names_come_first_and_documents_once(self):
+        body = document("notes.txt", *[f"{FILLER * 20}An Annual report. {FILLER * 20}"] * 50)
+        named = document("Annual-Report.pdf", "Unrelated body")
+        titled = document("scan.pdf", title="The annual report")
+        other = document("other.txt", "annual summary, report")
+        foreign = {"type": "doc_chunk", "content": "annual report", "document_id": "unknown"}
+        engine, deps = engine_for(foreign, *body, *named, *titled, *other)
+        result = await keyword_search(" annual report ", deps=deps)
+        assert [row["filename"] for row in result["results"]] == [
+            "Annual-Report.pdf",
+            "scan.pdf",
+            "notes.txt",
+        ]
+        assert result["truncated"] is False and result["notes"] == []
+        named_hit, _, body_hit = result["results"]
+        assert named_hit["id"] == named[0]["document_id"] and "score" not in named_hit
+        assert named_hit["content"] == "Annual-Report.pdf" and not named_hit["truncated"]
+        assert "An Annual report." in body_hit["content"]
+        assert len(body_hit["content"]) <= EXCERPT_CHARS and body_hit["truncated"]
+        # Only the text of what is returned was read.
+        assert len(engine.storage.retrieved) == 3
+        full = await keyword_search("annual report", include_full_content=True, deps=deps)
+        assert full["results"][2]["content"] == body[1]["content"]
+
+    async def test_limit_counts_documents_and_reports_more(self):
+        documents = [document(f"{name}.txt", *["the invoice"] * 9) for name in "abcde"]
+        engine, deps = engine_for(*(payload for points in documents for payload in points))
+        result = await keyword_search("invoice", limit=3, deps=deps)
+        assert [row["filename"] for row in result["results"]] == ["a.txt", "b.txt", "c.txt"]
+        assert result["truncated"] is True
+        assert engine.storage.read == 3 * 9 + 1  # Stops at the document after the last
+        assert (await keyword_search("invoice", limit=5, deps=deps))["truncated"] is False
+
+    async def test_default_limit(self):
+        points = [document(f"invoice {number}.txt")[0] for number in range(25)]
+        _, deps = engine_for(*points)
+        result = await keyword_search("invoice", deps=deps)
+        assert len(result["results"]) == 20 and result["truncated"] is True
+
+    async def test_fields_and_type(self):
+        points = [
+            *document("report.pdf", "nothing", doc_type="pdf"),
+            *document("a.txt", "a report"),
+        ]
+        _, deps = engine_for(*points)
+
+        async def found(**options):
+            result = await keyword_search("report", deps=deps, **options)
+            return {row["filename"] for row in result["results"]}
+
+        assert await found() == {"report.pdf", "a.txt"}
+        assert await found(search_content=False) == {"report.pdf"}
+        assert await found(search_filename=False) == {"a.txt"}
+        assert await found(doc_type="txt") == {"a.txt"}
+        for options in ({"search_filename": False, "search_content": False}, {"doc_type": "x"}):
+            result = await keyword_search("report", deps=deps, **options)
+            assert result["error_code"] in {"validation_failed", "invalid_input"}
+
+
+    @pytest.mark.parametrize(
+        ("keyword", "in_names", "in_content"),
+        [
+            ("draft", True, False),  # Only the filename has it.
+            ("Cash_Flow", False, True),  # The title has it,
+            ("fiscal year", False, True),  # or a tag,
+            ("tags", False, False),  # or just the label of the tags,
+            ("txt cash", False, False),  # or the filename together with the title.
+        ],
+    )
+    async def test_summaries_match_by_name_title_or_tag(self, keyword, in_names, in_content):
+        """Their content holds all of these."""
+        points = document("q3-draft.txt", title="Cash flow", tags=["fiscal year", "2024"])
+        assert points[0]["content"] == "q3-draft.txt | Cash flow | Tags: fiscal year, 2024"
+        _, deps = engine_for(*points)
+        for names, content in ((True, True), (True, False), (False, True)):
+            result = await keyword_search(
+                keyword, search_filename=names, search_content=content, deps=deps
+            )
+            expected = (names and in_names) or (content and in_content)
+            assert len(result["results"]) == expected, (names, content)
+
+
+class TestDocumentChunks:
+    @pytest.fixture
+    def read(self, document_store, sample_text):
+        """Read chunks of a registered document that has 25, stored in reverse order."""
+        registered = document_store.register(sample_text)
+        self.text = FILLER * 100
+        payloads = document("sample.txt", *[f"{index} {self.text}" for index in range(25)])
+        for payload in payloads:
+            payload.update(document_id=str(registered.id), char_start=100)
+        marker = {
+            "schema": 1,
+            "parent_id": 1,
+            "source_hash": "0" * 64,
+            "start": 10,
+            "end": 20,
+            "index": 1,
+            "count": 2,
+        }
+        derived = {**payloads[1], "content": "derived", "embedding_fragment": marker}
+        engine, deps = engine_for(derived, *reversed(payloads), *document("other.txt", "other"))
+        self.storage = engine.storage
+        deps = Deps(
+            get_document_store=lambda: document_store, get_search_engine=deps.get_search_engine
+        )
+
+        async def run(**kwargs):
+            return await get_document(str(sample_text), include_chunks=True, deps=deps, **kwargs)
+
+        return run
+
+    async def test_first_page_of_previews(self, read):
+        result = await read()
+        assert (result["total_chunks"], result["truncated"]) == (25, True)
+        assert [chunk["chunk_index"] for chunk in result["chunks"]] == list(range(10))
+        first = result["chunks"][0]
+        assert first["content"].startswith("0 The committee") and first["truncated"] is True
+        assert len(first["content"]) <= EXCERPT_CHARS
+        assert first["content_chars"] == len(self.text) + 2
+        assert (first["char_start"], first["char_end"]) == (100, 100 + len(first["content"]))
+        # What the document already says is not repeated, and other chunks were not read.
+        assert not {"path", "title", "tags", "document_id", "score"} & first.keys()
+        assert len(self.storage.retrieved) == 10
+
+    async def test_following_pages(self, read):
+        result = await read(chunk_offset=20, chunk_limit=10)
+        assert [chunk["chunk_index"] for chunk in result["chunks"]] == list(range(20, 25))
+        assert result["truncated"] is False
+        result = await read(chunk_offset=99)
+        assert (result["chunks"], result["total_chunks"], result["truncated"]) == ([], 25, False)
+
+    async def test_whole_chunks_on_request(self, read):
+        result = await read(chunk_offset=3, chunk_limit=1, include_full_content=True)
+        (chunk,) = result["chunks"]
+        assert chunk["content"] == f"3 {self.text}" and chunk["truncated"] is False
+        assert result["truncated"] is True  # There are more chunks.

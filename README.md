@@ -8,7 +8,7 @@ Supports stateless MCP `2026-07-28` requests and legacy MCP clients from the sam
 
 - **Python 3.12+**
 - **Linux or macOS** (uses POSIX file locking via vector-core; not compatible with Windows)
-- [Qdrant](https://qdrant.tech/) vector database (default: `localhost:6333`)
+- [Qdrant](https://qdrant.tech/) 1.16+ vector database (default: `localhost:6333`)
 - An OpenAI-compatible embedding API (e.g., llama.cpp, Ollama, or any `/v1/embeddings` endpoint; default: `localhost:8080`)
 - **Vision endpoint** *(optional)* — OpenAI-compatible vision model for automatic OCR fallback on scanned PDFs
 - **poppler** *(optional, for OCR)* — `apt install poppler-utils` (Linux) or `brew install poppler` (macOS)
@@ -18,7 +18,7 @@ Supports stateless MCP `2026-07-28` requests and legacy MCP clients from the sam
 Requires [vector-core](https://github.com/michaelkrauty/vector-core).
 
 ```bash
-pip install git+https://github.com/michaelkrauty/vector-core.git@v1.14.0
+pip install git+https://github.com/michaelkrauty/vector-core.git@v2.0.0
 pip install git+https://github.com/michaelkrauty/mcp-docs.git
 ```
 
@@ -39,33 +39,38 @@ With Qdrant and your embedding endpoint configured, register a file or directory
 export VECTOR_COLLECTION_NAME=my-documents
 docs add report.pdf --tag finance
 docs root add ./reports --name reports
-docs "tax return" -t pdf --tag finance -n 5
+docs "tax return" -T pdf -t finance -n 5
 docs grep annual report --name-only --files
+docs show report.pdf --chunks
 docs root scan --all
 docs status --json
 ```
 
-`docs QUERY` is shorthand for `docs search QUERY`. Use `docs -- status` to search for a command name. Search results include passages by default; add `--no-chunks` for one hit per document. `--files` prints just the paths. Use `--similar DOC_ID` instead of a query to find related documents. Run `docs skill` to print the short [bundled guide](skills/docs/SKILL.md) for agents.
+`docs QUERY` is shorthand for `docs search QUERY`. Use `docs -- status` to search for a command name. Search results include passages by default; add `--no-chunks` for one hit per document. `-t` filters by tag, `-T` by document type, and `--files` prints just the paths. Use `--similar TARGET` instead of a query to find related documents. Run `docs skill` to print the short [bundled guide](skills/docs/SKILL.md) for agents.
 
 | Command | Purpose |
 |---------|---------|
 | `docs [search] QUERY` | Search by meaning, by image (`--image`) or by similarity (`--similar`) |
 | `docs grep QUERY` | Match a whole word or phrase in names and content |
 | `docs ls` | List registered documents, with filters |
-| `docs show DOC_ID` | Show metadata, passages (`--chunks`) or a page image (`--page N --out PATH`); `--hash SHA256` finds a document by content |
-| `docs add PATH` | Register, extract and index a file |
-| `docs tag DOC_ID TAG...` | Replace a document's tags |
-| `docs rm DOC_ID` | Unregister a document, keeping its file |
+| `docs show TARGET...` | Show metadata, passages (`--chunks`) or a page image (`--page N`); `--hash SHA256` finds a document by content |
+| `docs add FILE...` | Register, extract and index files, or retry failed ones |
+| `docs tag TARGET TAG...` | Replace a document's tags, or remove them all with `--clear` |
+| `docs rm TARGET...` | Unregister documents, keeping their files |
 | `docs root [ls\|add\|rm\|scan]` | Manage scanned directories |
-| `docs index DOC_ID` or `--all` | Reindex documents, or only their images with `--visuals` |
+| `docs index TARGET` or `--all` | Reindex documents, or only their images with `--visuals` |
 | `docs status` | Show embedding, queue and visual status |
 | `docs mcp`, `docs skill` | Start the MCP server, print the bundled guide |
 
-Run `docs COMMAND --help` for options. Move, rename or delete files with ordinary shell tools, then run `docs root scan`: moved and renamed files are matched by content hash and keep their document ID and tags.
+A `TARGET` is a document ID or the path of a registered file. `ls` also answers to `list`. Run `docs COMMAND --help` for options. Move, rename or delete files with ordinary shell tools, then run `docs root scan`: moved and renamed files are matched by content hash and keep their document ID and tags.
 
-`add`, `root add` and `root scan` wait for the documents they submit, with progress on stderr. `--no-wait` leaves those documents queued in SQLite for the next MCP processor startup. It does not launch a background service. `docs status` counts documents in each processing state and `docs ls --extraction-status queued` lists the waiting ones. CLI commands never recover unrelated work from earlier runs.
+Search and `grep` results show an excerpt of up to 800 characters around the match, with the length of the whole passage in `content_chars`. `--full` prints whole passages, which can hold 80,000 characters each. `docs show TARGET --chunks` prints the beginnings of the first 10 chunks; page through the rest with `--chunk-offset` and `--chunk-limit`, and add `--full` for their complete text.
 
-Use `--json` before or after a command for one JSON value on stdout. Lists with no results return `[]`. `-q` hides progress, `-v` enables logging, and `-vv` enables debug logs. Exit codes are `0` for success, `1` for runtime failure, `2` for invalid arguments and `130` for interruption. Errors go to stderr and leave stdout empty.
+`add`, `root add` and `root scan` wait for the documents they submit, with progress on stderr. Running `docs add` again retries a file whose extraction or indexing failed, and updates the document of a file that has changed. If a command is interrupted, scanning the root again continues where it stopped. `--no-wait` leaves the documents queued in SQLite, and an MCP server processes them in the background when it next starts. `docs status` counts documents in each processing state and `docs ls --extraction-status queued` lists the waiting ones. CLI commands never recover unrelated work from earlier runs.
+
+`docs root rm DIR` keeps the directory's documents. With `--delete-documents` it lists the documents that would be unregistered, and does so only with `--apply`. This and `docs rm` fail for a document that cannot be removed from the index. It then stays registered, so that you can try again.
+
+Use `--json` before or after a command for one JSON value on stdout. Lists, and commands given several targets, return `{"results": [...], "truncated": false, "notes": []}`, where `truncated` tells that there are more results than were asked for. An error is `{"error": {"code": "...", "message": "..."}}` on stdout; without `--json` it goes to stderr. A command with several targets goes on after a failure and reports it in place of that target's result. Scans and index runs go on as well, and then fail with the code `incomplete`: the message names what failed, and the `details` of the error hold the result. `-q` hides progress and notes, `-v` enables logging, and `-vv` enables debug logs. Exit codes are `0` for success, `1` for runtime failure, `2` for invalid arguments or configuration and `130` for interruption.
 
 ### Visual search
 
@@ -78,17 +83,17 @@ docs index DOC_ID --visuals --force
 docs search "a mountain" --modality visual
 docs search "sunset" --image photo.png --modality all
 docs --image photo.png
-docs show DOC_ID --page 1 --out page.png
+docs show DOC_ID --page 1 --out page.jpg
 docs status --json
 ```
 
-`--modality` selects `text` (default), `visual`, or `all` (fused rankings). An image query searches visuals by default; an optional query supplies its caption. `--modality all` also searches text. `docs show DOC_ID --page N` returns metadata and writes image bytes only when `--out` is supplied. Pages are numbered from 1; standalone images have one page. The MCP equivalents are `search_documents`, `index_documents(visuals=True)` and `get_document_page_image`, which returns image content. The indexed image is used when available; otherwise the source is rendered. `docs status` reports visual counts in addition to document and queue counts.
+`--modality` selects `text` (default), `visual`, or `all` (fused rankings). An image query searches visuals by default; an optional query supplies its caption. `--modality all` also searches text. `docs show DOC_ID --page N` saves the page image to `--out`, or to a file in the vector-core cache directory, and prints its path. Pages are numbered from 1; standalone images have one page. The MCP equivalents are `search_documents`, `index_documents(visuals=True)` and `get_document_page_image`, which returns image content. The indexed image is used when available; otherwise the source is rendered. `docs status` reports visual counts in addition to document and queue counts.
 
 PDF visual selection and scanned PDF processing are configurable below. `auto` selects leading pages of scanned, text-thin or image-bearing PDFs, not individual illustrated pages. Standalone images are not affected by the PDF page policy.
 
 ### MCP server
 
-`docs mcp`, `mcp-docs` and `python -m mcp_docs` start the same stdio server. Existing MCP client configurations still work.
+`docs mcp`, `mcp-docs` and `python -m mcp_docs` start the same stdio server. When it starts, it processes in the background what was left queued, interrupted or unindexed, except for documents that another running process has taken. It retries failed extractions once a day.
 
 ```bash
 # Register with Claude Code (set env vars to match your setup):
@@ -133,14 +138,16 @@ claude mcp add docs \
 | `search_documents` | Hybrid search by text or image, or by similarity to a document (`similar_to`) |
 | `keyword_search` | Case-insensitive whole-word and phrase matching in filenames and content |
 | `list_documents` | List documents with tag, status, type and root filters |
-| `get_document` | Get a document by `document_id` or `content_hash`, optionally with its indexed chunks |
+| `get_document` | Get a document by `document_id` or `content_hash`, optionally with a page of its indexed chunks |
 | `get_document_page_image` | View a PDF page or standalone image |
-| `register_document` | Register a file for indexing, with deduplication |
+| `register_document` | Register a file for indexing, with deduplication, or retry a failed one |
 | `update_document_tags` | Replace a document's tags |
 | `delete_document` | Remove a document from the registry and index, keeping its file |
-| `manage_roots` | List, add, remove or scan document roots (`action`) |
+| `manage_roots` | List, add, remove or scan document roots (`action`); `delete_documents` only previews without `apply` |
 | `index_documents` | Reindex one document or all, or only their visuals |
-| `get_status` | Embedding configuration, index generations, and document, queue and visual counts (read-only) |
+| `get_status` | Embedding configuration, index generations, and document, queue and visual counts |
+
+Results are the same as those of the CLI with `--json`, bounded unless `include_full_content` is set. Only registrations and scans do not wait for the documents that they submit: whether these could be processed is in their `extraction_status` and `extraction_error`. A `document_id` can also be the path of a registered file. Errors are marked as such (`isError`) and hold the same `error` object, also for a scan or an index run that is `incomplete`. A call with invalid arguments, or with one that the tool does not have, is refused with the code `invalid_input`. The tools carry annotations that tell read-only from destructive ones.
 
 ## Supported Formats
 
@@ -169,7 +176,7 @@ claude mcp add docs \
 | `Active` | Path exists, hash matches |
 | `Modified` | Path exists, different hash |
 | `Relocated` | Found at different path (same hash) |
-| `Deleted` | File not found anywhere |
+| `Deleted` | File not found anywhere, or now with the content of another document |
 
 ## Extraction Pipeline
 
@@ -177,6 +184,8 @@ claude mcp add docs \
 Queued → Processing → Extracted → Indexed
                   ↘ Failed (with error message)
 ```
+
+A document whose indexing failed stays extracted, with the error message.
 
 ## Data Model
 
@@ -245,10 +254,10 @@ max_workers = 2
 | `DOCS_MAX_CHUNK_CHARS` | `80000` | Chunk size (~20k tokens) |
 | `DOCS_CHUNK_OVERLAP_CHARS` | `500` | Overlap between chunks |
 | `DOCS_MAX_WORKERS` | `2` | Background processing workers, and the most `index_documents` extractions run at once |
-| `DOCS_MAX_TAGS_PER_DOCUMENT` | `20` | Tag limit |
+| `DOCS_MAX_TAGS_PER_DOCUMENT` | `20` | Tag limit; more tags are rejected |
 | `DOCS_MAX_TAG_LENGTH` | `50` | Maximum length of a single tag |
 
-Plus inherited vector-core settings (`VECTOR_QDRANT_URL`, `VECTOR_EMBEDDING_URL`, etc.).
+Plus inherited vector-core settings (`VECTOR_QDRANT_URL`, `VECTOR_EMBEDDING_URL`, etc.). While the embedding service is unavailable, `docs index --all` retries for `VECTOR_EMBEDDING_DOCUMENT_RETRY_TIMEOUT_SECONDS` (10 minutes) before it stops, whereas writing a single document gives up after 30 seconds.
 
 ### Changing embedding models
 
@@ -295,7 +304,7 @@ After cutover, processes still using the old model need the restart. `docs statu
 
 ### Content coverage and result semantics
 
-Document passages preserve exact extracted-text slices, including headings and oversized section or paragraph tails. Every retained source span is embedded within the configured model's exact token budget; request batching handles transport limits separately. Search results show the matching passage and source character offsets when available. Fragment results also expose `embedding_span` and `evidence_span`, relative to their canonical retained chunk. A canonical sparse match can describe text beyond its first dense span: `evidence_kind="keyword_excerpt"` explicitly identifies a query-matching excerpt from that retained text, without claiming it is the dense-vector span. `get_document(include_chunks=True)` returns complete canonical retained chunks, excluding derived search fragments. Character offsets refer to extracted text, not bytes or positions in the original PDF or office file; older retained chunks may not have original-document offsets.
+Document passages preserve exact extracted-text slices, including headings and oversized section or paragraph tails. Every retained source span is embedded within the configured model's exact token budget; request batching handles transport limits separately. Search results show an excerpt of the matching passage: the exact phrase of the query if it occurs, else the part with most of its words, else the beginning. `char_start` and `char_end` locate that content in the document when available. Results from chunks that were embedded in several fragments also expose `embedding_span` and `evidence_span`, relative to their canonical retained chunk. A canonical sparse match can describe text beyond its first dense span: `evidence_kind="keyword_excerpt"` explicitly identifies a query-matching excerpt from that retained text, without claiming it is the dense-vector span. `get_document(include_chunks=True, include_full_content=True)` returns complete canonical retained chunks, excluding derived search fragments. Character offsets refer to extracted text, not bytes or positions in the original PDF or office file; older retained chunks may not have original-document offsets.
 
 `search_documents(include_chunks=False)` searches document content and groups matches into one result per document. The default passage mode can return several matches from the same document. Filename, title and tag summaries provide auxiliary metadata matches in both modes. `search_documents(similar_to=...)` compares every indexed source passage against other documents' passages in bounded concurrent batches and ranks each document by its best passage-pair similarity, excluding the source document before retrieval and fetching full payloads only for final winners. Query failures cancel outstanding work and fail the request rather than return partial results. It does not replace body content with metadata summaries or average away distinctive tails.
 

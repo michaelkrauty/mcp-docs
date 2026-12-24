@@ -1,14 +1,25 @@
 """Tests for document storage."""
 
+import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
-from mcp_docs.models import Document, DocumentStatus, DocumentType, ExtractionStatus
-from mcp_docs.storage.database import DocumentStore, compute_file_hash
+from mcp_docs.models import (
+    Document,
+    DocumentStatus,
+    DocumentType,
+    ExtractedContent,
+    ExtractionStatus,
+    SourceChangedError,
+)
+from mcp_docs.settings import settings
+from mcp_docs.storage.database import DocumentStore, _process_key, compute_file_hash
 
 
 @pytest.fixture
@@ -390,142 +401,205 @@ class TestConcurrentRegistration:
         assert doc2.path == str(file_b)
 
 
-class TestBatchPathUpdates:
-    """Prefix updates must stop at the directory boundary and treat LIKE
-    wildcards in directory names literally."""
-
-    def _register_at(self, store: DocumentStore, temp_dir: Path, rel: str) -> Document:
-        file_path = temp_dir / rel
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-        file_path.write_text(f"unique content for {rel}")
-        return store.register(file_path)
-
-    def test_rename_does_not_touch_sibling_with_shared_prefix(
-        self, store: DocumentStore, temp_dir: Path
+class TestGetByPath:
+    def test_returns_the_latest_document_of_a_path(
+        self, store: DocumentStore, sample_file: Path
     ) -> None:
-        doc_a = self._register_at(store, temp_dir, "docs/a.txt")
-        doc_b = self._register_at(store, temp_dir, "docs2/b.txt")
+        """Releases before 3.0 registered a changed file as another document."""
+        assert store.get_by_path(str(sample_file)) is None
+        first = store.register(sample_file, "hash-1")
+        latest = store.register(sample_file, "hash-2")
+        assert store.get_by_path(str(sample_file)) == latest
+        store.update(latest.id, status=DocumentStatus.DELETED)
+        assert store.get_by_path(str(sample_file)) == first
 
-        count = store.update_paths_batch(
-            str(temp_dir / "docs"), str(temp_dir / "archive")
-        )
 
-        assert count == 1
-        assert store.read(doc_a.id).path == str(temp_dir / "archive" / "a.txt")
-        assert store.read(doc_b.id).path == str(temp_dir / "docs2" / "b.txt")
-
-    def test_underscore_in_directory_name_is_literal(
-        self, store: DocumentStore, temp_dir: Path
+class TestTagLimits:
+    def test_tags_are_normalized_before_they_are_counted(
+        self, store: DocumentStore, sample_file: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        doc_a = self._register_at(store, temp_dir, "my_dir/a.txt")
-        doc_b = self._register_at(store, temp_dir, "myxdir/b.txt")
+        monkeypatch.setattr(settings, "max_tags_per_document", 2)
+        doc = store.register(sample_file, tags=["B", " b ", "", "a"])
+        assert doc.tags == ["a", "b"]
+        with pytest.raises(ValueError, match="3 tags exceed the limit of 2"):
+            store.update_tags(doc.id, ["a", "b", "c"])
+        assert store.read(doc.id).tags == ["a", "b"]
 
-        count = store.update_paths_batch(
-            str(temp_dir / "my_dir"), str(temp_dir / "renamed")
-        )
+    def test_long_tags_are_rejected(self, store: DocumentStore, sample_file: Path) -> None:
+        longest = "x" * settings.max_tag_length
+        with pytest.raises(ValueError, match=f"limit of {settings.max_tag_length} characters"):
+            store.register(sample_file, tags=["ok", f"{longest}x"])
+        assert store.count() == 0  # Nothing was registered without its tags.
+        assert store.register(sample_file, tags=[longest]).tags == [longest]
 
-        assert count == 1
-        assert store.read(doc_a.id).path == str(temp_dir / "renamed" / "a.txt")
-        assert store.read(doc_b.id).path == str(temp_dir / "myxdir" / "b.txt")
 
-    def test_trailing_slash_on_prefix_is_accepted(
-        self, store: DocumentStore, temp_dir: Path
+class TestProcessingAttempts:
+    """Processes share the registry, so each must know what the others work on."""
+
+    @pytest.fixture
+    def doc(self, store: DocumentStore, sample_file: Path) -> Document:
+        return store.register(sample_file)
+
+    @staticmethod
+    def _owner(store: DocumentStore, doc: Document, attempt: str) -> None:
+        conn = store._get_conn()
+        with conn:
+            conn.execute(
+                "UPDATE processing_attempts SET token = ? WHERE document_id = ?",
+                (attempt, str(doc.id)),
+            )
+
+    def test_only_one_process_can_claim(self, store: DocumentStore, doc: Document) -> None:
+        other = DocumentStore(store.db_path)
+        try:
+            ours, theirs = store.mark_queued(doc.id), other.mark_queued(doc.id)
+            assert ours and theirs and ours != theirs
+            assert store.claim(doc.id, ours)
+            assert not other.claim(doc.id, theirs)
+            assert not store.claim(uuid4(), ours)
+            ours = store.mark_queued(doc.id)
+            store.update(doc.id, status=DocumentStatus.DELETED)
+            assert not store.claim(doc.id, ours)
+            # The one that came too late does not touch the attempt of the other.
+            other.release_attempt(doc.id, theirs)
+            assert store.is_being_processed(doc.id)
+        finally:
+            other.close()
+
+    def test_liveness_of_the_owner(self, store: DocumentStore, doc: Document) -> None:
+        assert not store.is_being_processed(doc.id)  # Registered, but nobody took it.
+        attempt = store.mark_queued(doc.id)
+        assert store.is_being_processed(doc.id)
+        assert store.claim(doc.id, attempt)
+        content = ExtractedContent(text="", title=None, page_count=1, word_count=0)
+        assert store.complete_extraction(store.read(doc.id), attempt, content)
+        assert store.is_being_processed(doc.id)  # Its indexing is still to come.
+        store.release_attempt(doc.id, attempt)
+        assert not store.is_being_processed(doc.id)
+
+        store.mark_queued(doc.id)
+        with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as process:
+            owner = _process_key(process.pid)
+            self._owner(store, doc, f"{owner}:attempt")
+            assert store.is_being_processed(doc.id)
+            if Path("/proc/self/stat").exists():  # After a restart, say, IDs start over.
+                self._owner(store, doc, f"{owner}0:attempt")
+                assert not store.is_being_processed(doc.id)
+                self._owner(store, doc, f"{owner}:attempt")
+                process.stdin.close()
+                os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+                assert not store.is_being_processed(doc.id)  # Its parent has yet to notice.
+            else:
+                process.stdin.close()
+        self._owner(store, doc, f"{owner}:attempt")
+        assert not store.is_being_processed(doc.id)
+        # Releases before 3.0 did not record the process.
+        self._owner(store, doc, str(uuid4()))
+        assert not store.is_being_processed(doc.id)
+
+    def test_queueing_depends_on_the_expected_status(
+        self, store: DocumentStore, doc: Document
     ) -> None:
-        doc_a = self._register_at(store, temp_dir, "docs/a.txt")
+        store.update(doc.id, extraction_status=ExtractionStatus.FAILED, extraction_error="boom")
+        assert not store.mark_queued(doc.id, previous=ExtractionStatus.PROCESSING)
+        assert store.read(doc.id).extraction_error == "boom"
+        assert store.mark_queued(doc.id, previous=ExtractionStatus.FAILED)
+        queued = store.read(doc.id)
+        assert (queued.extraction_status, queued.extraction_error) == ("queued", None)
+        assert not store.mark_queued(uuid4())
 
-        count = store.update_paths_batch(
-            str(temp_dir / "docs") + "/", str(temp_dir / "archive") + "/"
-        )
-
-        assert count == 1
-        assert store.read(doc_a.id).path == str(temp_dir / "archive" / "a.txt")
-
-    def test_document_roots_batch_respects_boundary(
-        self, store: DocumentStore, temp_dir: Path
+    @pytest.mark.parametrize("meanwhile", ["changed", "queued", "claimed", "deleted"])
+    def test_an_attempt_that_is_too_late_changes_nothing(
+        self, store: DocumentStore, doc: Document, meanwhile: str
     ) -> None:
-        doc_a = self._register_at(store, temp_dir, "docs/a.txt")
-        doc_b = self._register_at(store, temp_dir, "docs2/b.txt")
+        content = ExtractedContent(text="old", title="Old", page_count=1, word_count=1)
+        late = store.mark_queued(doc.id)
+        assert store.claim(doc.id, late)
+        if meanwhile == "changed":  # Whoever has registered the change will queue it next.
+            store.update(doc.id, content_hash="new", extraction_status=ExtractionStatus.QUEUED)
+        elif meanwhile == "deleted":
+            store.update(doc.id, status=DocumentStatus.DELETED)
+        else:
+            newer = store.mark_queued(doc.id)
+            if meanwhile == "claimed":
+                assert store.claim(doc.id, newer)
+        current = store.read(doc.id)
 
-        count = store.update_document_roots_batch(
-            str(temp_dir / "docs"), "/new/root"
-        )
+        assert store.read_owned(doc.id, late) is None
+        for write, *arguments in (
+            (store.follow_content, "late", 1),
+            (store.complete_extraction, content),
+            (store.complete_indexing,),
+        ):
+            with pytest.raises(SourceChangedError):
+                write(doc, late, *arguments)
+        assert not store.end_processing_attempt(doc.id, late, ExtractionStatus.FAILED, "late")
+        store.release_attempt(doc.id, late)
+        assert store.read(doc.id) == current
+        if meanwhile == "queued":
+            assert store.claim(doc.id, newer)
+        if meanwhile in ("queued", "claimed"):
+            assert store.read_owned(doc.id, newer)
 
-        assert count == 1
-        assert store.read(doc_a.id).document_root == "/new/root"
-        assert store.read(doc_b.id).document_root != "/new/root"
-
-    def test_case_only_sibling_directory_untouched(
-        self, store: DocumentStore, temp_dir: Path
+    def test_an_attempt_records_what_it_has_read(
+        self, store: DocumentStore, doc: Document, temp_dir: Path
     ) -> None:
-        """SQLite LIKE is case-insensitive; the prefix match must not be."""
-        doc_a = self._register_at(store, temp_dir, "docs/a.txt")
-        doc_b = self._register_at(store, temp_dir, "Docs/b.txt")
+        content = ExtractedContent(text="new", title="New", page_count=1, word_count=1)
+        attempt = store.mark_queued(doc.id)
+        assert store.claim(doc.id, attempt)
+        changed = store.follow_content(doc, attempt, "new", 3)
+        assert (changed.content_hash, changed.size_bytes) == ("new", 3)
+        with pytest.raises(SourceChangedError):
+            store.complete_extraction(doc, attempt, content)
+        # Another document may have the content by now.
+        (temp_dir / "other.txt").write_text("other")
+        other = store.register(temp_dir / "other.txt")
+        with pytest.raises(SourceChangedError):
+            store.follow_content(changed, attempt, other.content_hash, 5)
+        # A file that has moved still has the content, but its former path tells nothing about it.
+        store.update(doc.id, path="/elsewhere.txt")
+        with pytest.raises(SourceChangedError):
+            store.follow_content(changed, attempt, "newer", 5)
+        extracted = store.complete_extraction(changed, attempt, content)
+        assert (extracted.extraction_status, extracted.title) == ("extracted", "New")
+        assert store.complete_indexing(extracted, attempt).extraction_status == "indexed"
+        # What the new version lacks is not kept from the old one.
+        attempt = store.mark_queued(doc.id)
+        assert store.claim(doc.id, attempt)
+        content = ExtractedContent(text="new", title=None, page_count=None, word_count=1)
+        extracted = store.complete_extraction(changed, attempt, content)
+        assert (extracted.title, extracted.page_count) == (None, None)
 
-        count = store.update_paths_batch(
-            str(temp_dir / "docs"), str(temp_dir / "archive")
-        )
-
-        assert count == 1
-        assert store.read(doc_a.id).path == str(temp_dir / "archive" / "a.txt")
-        assert store.read(doc_b.id).path == str(temp_dir / "Docs" / "b.txt")
-
-
-class TestQueryByPathPrefix:
-    """Directory queries must stop at the path boundary and treat LIKE
-    wildcards / case literally, like the batch update functions."""
-
-    def _register_at(self, store: DocumentStore, temp_dir: Path, rel: str) -> Document:
-        file_path = temp_dir / rel
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-        file_path.write_text(f"unique content for {rel}")
-        return store.register(file_path)
-
-    def test_returns_only_children_under_dir(
-        self, store: DocumentStore, temp_dir: Path
+    def test_only_the_current_attempt_records_a_failure(
+        self, store: DocumentStore, doc: Document
     ) -> None:
-        self._register_at(store, temp_dir, "docs/a.txt")
-        self._register_at(store, temp_dir, "docs/sub/b.txt")
-        self._register_at(store, temp_dir, "docs2/c.txt")
+        content = ExtractedContent(text="text", title=None, page_count=None, word_count=1)
+        previous = store.mark_queued(doc.id)
+        assert store.claim(doc.id, previous)
+        current = store.mark_queued(doc.id)
+        assert store.claim(doc.id, current)
+        extracted = store.complete_extraction(doc, current, content)
+        kept = ExtractionStatus.EXTRACTED
+        assert not store.end_processing_attempt(doc.id, previous, kept, "stale failure")
+        assert store.read(doc.id).extraction_error is None
+        assert store.end_processing_attempt(doc.id, current, kept, "failure")
+        assert store.read(doc.id).extraction_error == "failure"
+        # A later success clears it, and is not undone by whoever comes last.
+        assert store.mark_indexed(extracted)
+        assert not store.end_processing_attempt(doc.id, current, kept, "late failure")
+        done = store.read(doc.id)
+        assert (done.extraction_status, done.extraction_error) == ("indexed", None)
 
-        results = store.query_by_path_prefix(str(temp_dir / "docs") + "/")
-
-        paths = {r.path for r in results}
-        assert paths == {
-            str(temp_dir / "docs" / "a.txt"),
-            str(temp_dir / "docs" / "sub" / "b.txt"),
-        }
-
-    def test_excludes_underscore_sibling(
-        self, store: DocumentStore, temp_dir: Path
+    @pytest.mark.parametrize("meanwhile", ["changed", "queued"])
+    def test_an_index_run_leaves_a_newer_queue_entry(
+        self, store: DocumentStore, doc: Document, meanwhile: str
     ) -> None:
-        """SQLite LIKE treats "_" as a single-char wildcard; the match must not."""
-        doc_a = self._register_at(store, temp_dir, "my_docs/a.txt")
-        self._register_at(store, temp_dir, "myXdocs/b.txt")
-
-        results = store.query_by_path_prefix(str(temp_dir / "my_docs") + "/")
-
-        assert [r.id for r in results] == [doc_a.id]
-
-    def test_excludes_case_only_sibling(
-        self, store: DocumentStore, temp_dir: Path
-    ) -> None:
-        """SQLite LIKE is ASCII case-insensitive; the prefix match must not be."""
-        doc_a = self._register_at(store, temp_dir, "docs/a.txt")
-        self._register_at(store, temp_dir, "Docs/b.txt")
-
-        results = store.query_by_path_prefix(str(temp_dir / "docs") + "/")
-
-        assert [r.id for r in results] == [doc_a.id]
-
-    def test_prefix_without_trailing_slash_is_anchored(
-        self, store: DocumentStore, temp_dir: Path
-    ) -> None:
-        doc_a = self._register_at(store, temp_dir, "my_docs/a.txt")
-        self._register_at(store, temp_dir, "myXdocs/b.txt")
-
-        results = store.query_by_path_prefix(str(temp_dir / "my_docs"))
-
-        assert [r.id for r in results] == [doc_a.id]
+        extracted = store.update(doc.id, extraction_status=ExtractionStatus.EXTRACTED)
+        store.mark_queued(doc.id)
+        if meanwhile == "changed":
+            store.update(doc.id, content_hash="new")
+        assert not store.mark_indexed(extracted)
+        assert store.read(doc.id).extraction_status == "queued"
 
 
 class TestExtractionErrorSentinel:

@@ -3,18 +3,27 @@
 import asyncio
 import base64
 import logging
+from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from uuid import UUID
 
-from vector_core import parse_uuid_or_none, validate_limit
+from vector_core import validate_limit
+from vector_core.cli_utils import make_list_envelope
 from vector_core.errors import ErrorCode, error_response
 
-from mcp_docs.models import DocumentStatus, DocumentType, ExtractionStatus
-from mcp_docs.ops._common import DEFAULT_DEPS, Deps, is_error
+from mcp_docs.models import (
+    DocumentNotFoundError,
+    DocumentStatus,
+    DocumentType,
+    ExtractionStatus,
+    IndexDeletionError,
+)
+from mcp_docs.ops._common import DEFAULT_DEPS, Deps, check_complete, resolve_document
 from mcp_docs.ops._validation import validate_doc_type
-from mcp_docs.ops.search import get_document_chunks
+from mcp_docs.scanning.scanner import DocumentScanner, ScanResult
 from mcp_docs.settings import settings
-from mcp_docs.storage.database import DocumentStore, compute_file_hash
+from mcp_docs.storage.database import DocumentStore, compute_file_hash, normalize_tags
 
 logger = logging.getLogger(__name__)
 
@@ -25,8 +34,8 @@ async def register_document(
     *,
     deps: Deps = DEFAULT_DEPS,
 ) -> dict:
-    """Register a document for indexing."""
-    file_path = Path(path).resolve()
+    """Register a file and queue it, also if an earlier attempt left it unindexed."""
+    file_path = Path(path).expanduser().resolve()
 
     if not file_path.exists():
         return error_response(ErrorCode.FILE_NOT_FOUND, f"File not found: {path}")
@@ -43,86 +52,109 @@ async def register_document(
             "Image documents require an image-capable embedding profile",
         )
 
+    try:
+        tags = normalize_tags(tags or [])
+    except ValueError as e:
+        return error_response(ErrorCode.VALIDATION_FAILED, str(e))
+
     store = deps.store()
-
-    # Compute content hash
+    scanner = DocumentScanner(store)
+    root = scanner.root_of(file_path)
+    result = ScanResult(root_path=root or "", scanned_at=datetime.now(UTC))
+    reconcile = partial(
+        scanner.reconcile,
+        file_path,
+        document_root=root,
+        result=result,
+        tags=tags,
+        take_over_copies=True,
+    )
     content_hash = compute_file_hash(file_path)
-
-    # Check existing before registration for the "already_registered" flag and
-    # to detect a path change (register() handles race conditions atomically via
-    # INSERT OR IGNORE).
-    existing = store.get_by_hash(content_hash)
-    was_registered = existing is not None
-
-    if existing is not None and existing.path != str(file_path):
+    owner = store.get_by_hash(content_hash)
+    involved = {*store.list_present(str(file_path)), *([owner.id] if owner else [])}
+    if len(involved) <= 1 and (owner is None or owner.path == str(file_path)):
+        pending = await reconcile(content_hash=content_hash)
+    else:
+        # The content comes from another file, so documents move or leave the index.
         indexer = await deps.indexer()
         async with indexer.collection_operation(write=True):
-            existing = store.get_by_hash(content_hash)
-            document = store.register(path=file_path, content_hash=content_hash, tags=tags or [])
-            if existing is not None:
-                await indexer.update_document_path_in_index(document.id, document.path)
-                if existing.filename != document.filename:
-                    await indexer.update_document_filename_in_index(document)
-        if existing is not None:
-            return {**document.to_dict(), "already_registered": True}
+            try:
+                pending = await reconcile(
+                    content_hash=compute_file_hash(file_path),  # The lock may have taken long.
+                    delete_callback=indexer.delete_document_index,
+                    relocate_callback=indexer.relocate_document,
+                )
+            except IndexDeletionError as e:
+                return error_response(
+                    ErrorCode.QDRANT_ERROR,
+                    f"The former content of {file_path} can still be found. {e}. "
+                    "Register the file again later",
+                )
+
+    for error in result.errors:
+        logger.warning(error)
+    document = store.get_by_path(str(file_path))
+    if document is None:
+        raise DocumentNotFoundError(f"Document was deleted during registration: {file_path}")
+    if document.id not in pending and not (
+        document.extraction_status == ExtractionStatus.INDEXED
+        or store.is_being_processed(document.id)
+    ):
+        pending.append(document.id)
+    rejected = False
+    if pending:
         processor = await deps.processor()
-        await processor.enqueue(document.id, file_path)
-        return document.to_dict()
+        for document_id in pending:
+            rejected |= await processor.enqueue(document_id) is False
+        document = store.read(document.id) or document
 
-    # Register document (atomically handles duplicates)
-    document = store.register(
-        path=file_path,
-        content_hash=content_hash,
-        tags=tags or [],
-    )
-
-    # Return with already_registered flag if it was pre-existing
-    if was_registered:
-        return {
-            **document.to_dict(),
-            "already_registered": True,
-        }
-
-    # Enqueue for background processing
-    try:
-        processor = await deps.processor()
-        await processor.enqueue(document.id, file_path)
-    except Exception as e:
-        logger.warning(f"Failed to enqueue document for processing: {e}")
-
-    return document.to_dict()
+    registered = document.to_dict()
+    if not result.files_new:
+        registered["already_registered"] = True
+    full = "Registered, but not processed, as too many documents wait for it. Try again later"
+    return check_complete(registered, [full] if rejected else [])
 
 
 async def get_document(
     document_id: str | None = None,
     content_hash: str | None = None,
     include_chunks: bool = False,
+    chunk_offset: int = 0,
+    chunk_limit: int = 10,
+    include_full_content: bool = False,
     *,
     deps: Deps = DEFAULT_DEPS,
 ) -> dict:
-    """Get document metadata by ID or content hash, optionally with its indexed chunks."""
+    """Get a document by ID, path or content hash, optionally with some of its indexed chunks."""
+    store = deps.store()
     if document_id is not None and content_hash is None:
-        uuid = parse_uuid_or_none(document_id)
-        if uuid is None:
-            return error_response(ErrorCode.INVALID_UUID, f"Invalid document ID: {document_id}")
-        document = deps.store().read(uuid)
-        missing = f"Document not found: {document_id}"
+        document = resolve_document(store, document_id)
+        if isinstance(document, dict):
+            return document
     elif content_hash is not None and document_id is None:
-        document = deps.store().get_by_hash(content_hash)
-        missing = f"Document not found with hash: {content_hash[:16]}..."
+        by_hash = store.get_by_hash(content_hash)
+        if by_hash is None:
+            return error_response(
+                ErrorCode.NOT_FOUND, f"Document not found with hash: {content_hash[:16]}..."
+            )
+        document = by_hash
     else:
         return error_response(
             ErrorCode.INVALID_INPUT, "Exactly one of document_id or content_hash is required"
         )
 
-    if document is None:
-        return error_response(ErrorCode.NOT_FOUND, missing)
-
     result = document.to_dict()
     if include_chunks:
-        chunks = await get_document_chunks(str(document.id), deps=deps)
-        if isinstance(chunks, dict) and is_error(chunks):
-            return chunks
+        chunk_offset = max(0, chunk_offset)
+        engine = await deps.search_engine()
+        chunks, total = await engine.get_document_chunks(
+            document.id,
+            offset=chunk_offset,
+            limit=validate_limit(chunk_limit),
+            include_full_content=include_full_content,
+        )
+        result["total_chunks"] = total
+        result["truncated"] = chunk_offset + len(chunks) < total
         result["chunks"] = chunks
     return result
 
@@ -134,25 +166,23 @@ async def update_document_tags(
     deps: Deps = DEFAULT_DEPS,
 ) -> dict:
     """Update tags for a document."""
-    uuid = parse_uuid_or_none(document_id)
-    if uuid is None:
-        return error_response(ErrorCode.INVALID_UUID, f"Invalid document ID: {document_id}")
-
     store = deps.store()
-
-    # Check document exists
-    document = store.read(uuid)
-    if document is None:
-        return error_response(ErrorCode.NOT_FOUND, f"Document not found: {document_id}")
+    document = resolve_document(store, document_id)
+    if isinstance(document, dict):
+        return document
+    try:
+        tags = normalize_tags(tags)
+    except ValueError as e:
+        return error_response(ErrorCode.VALIDATION_FAILED, str(e))
 
     # Fail before changing source metadata if this process cannot use the index.
     indexer = await deps.indexer()
     async with indexer.collection_operation(write=True):
-        updated = store.update_tags(uuid, tags)
+        updated = store.update_tags(document.id, tags)
         try:
             await indexer.update_document_tags_in_index(updated)
         except Exception as e:
-            logger.warning(f"Failed to sync tags to index for {document_id}: {e}")
+            logger.warning(f"Failed to sync tags to index for {document.id}: {e}")
 
     return updated.to_dict()
 
@@ -160,45 +190,44 @@ async def update_document_tags(
 async def delete_document_artifacts(
     store: DocumentStore,
     document_id: UUID,
-    content_hash: str | None,
     *,
+    document_root: str | None = None,
     deps: Deps = DEFAULT_DEPS,
-) -> int:
-    """Remove one document's side effects, then its registry row.
+) -> int | None:
+    """Remove one document from the index, and only then from the registry.
 
-    Marks any fact sources that cite the document's content hash as deleted,
-    removes the document's points from the vector index, and deletes the
-    registry row. Index and fact-source cleanup are best-effort (failures are
-    logged) so a transient backend error never blocks removal of the row, but
-    the vector-index cleanup is always attempted. Returns the number of fact
-    sources marked deleted.
+    Nothing could remove its points any more once it is forgotten. So unless they
+    are confirmed gone, the error is raised and the document stays registered, to be
+    deleted again. Marking the fact sources that cite its content hash as deleted is
+    best-effort. Returns their number, or None if the document does not exist, or is
+    not in ``document_root``, by the time that no one else can move it.
 
     Shared by delete_document and remove_document_root so both deletion paths
     clean up identically; a prior divergence left remove_document_root deleting
     registry rows while orphaning their vector-index points.
     """
+    import anyio
+
     indexer = await deps.indexer()
     async with indexer.collection_operation(write=True):
-        sources_marked = 0
-        if content_hash:
+        document = store.read(document_id)
+        if document is None or document_root not in (None, document.document_root):
+            return None
+        # A cancelled request must not leave a part of the document behind.
+        with anyio.CancelScope(shield=True):
+            await indexer.delete_document_index(document_id)
+            sources_marked = 0
             try:
                 integrity = deps.integrity_manager()
-                sources_marked = integrity.mark_document_deleted(content_hash)
+                sources_marked = integrity.mark_document_deleted(document.content_hash)
                 if sources_marked > 0:
                     logger.info(
                         f"Marked {sources_marked} fact sources as deleted "
-                        f"for document {content_hash[:16]}..."
+                        f"for document {document.content_hash[:16]}..."
                     )
             except Exception as e:
                 logger.warning(f"Failed to mark fact sources as deleted: {e}")
-
-        try:
-            await indexer.delete_document_index(document_id)
-        except Exception as e:
-            logger.warning(f"Failed to delete document index: {e}")
-
-        store.delete_visuals(document_id)
-        store.delete(document_id)
+            store.delete(document_id)
     return sources_marked
 
 
@@ -210,15 +239,12 @@ async def get_document_page_image(
     Serves the stored visual when the page was indexed, and otherwise renders
     it from the registered source file.
     """
-    uuid = parse_uuid_or_none(document_id)
-    if uuid is None:
-        return error_response(ErrorCode.INVALID_UUID, f"Invalid document ID: {document_id}")
     if isinstance(page, bool) or not isinstance(page, int) or page < 1:
         return error_response(ErrorCode.VALIDATION_FAILED, "page must be an integer >= 1")
     store = deps.store()
-    document = store.read(uuid)
-    if document is None:
-        return error_response(ErrorCode.NOT_FOUND, f"Document not found: {document_id}")
+    document = resolve_document(store, document_id)
+    if isinstance(document, dict):
+        return document
     if document.doc_type not in {DocumentType.PDF, DocumentType.IMAGE}:
         return error_response(
             ErrorCode.VALIDATION_FAILED, f"{document.doc_type} documents have no page images"
@@ -227,7 +253,7 @@ async def get_document_page_image(
     from mcp_docs.indexing.visuals import media_store, render_page
 
     try:
-        visual = store.get_visual(uuid, page)
+        visual = store.get_visual(document.id, page)
         data = None
         if visual is not None and (
             not visual.content_hash or visual.content_hash == document.content_hash
@@ -255,7 +281,7 @@ async def get_document_page_image(
         logger.warning(f"Failed to load page {page} of {document_id}: {e}")
         return error_response(ErrorCode.INTERNAL_ERROR, f"Page image failed: {e}")
     return {
-        "document_id": str(uuid),
+        "document_id": str(document.id),
         "page_number": page,
         "media_sha256": sha256,
         "mime": mime,
@@ -267,22 +293,23 @@ async def get_document_page_image(
 
 async def delete_document(document_id: str, *, deps: Deps = DEFAULT_DEPS) -> dict:
     """Delete a document from the registry."""
-    uuid = parse_uuid_or_none(document_id)
-    if uuid is None:
-        return error_response(ErrorCode.INVALID_UUID, f"Invalid document ID: {document_id}")
-
     store = deps.store()
+    document = resolve_document(store, document_id)
+    if isinstance(document, dict):
+        return document
 
-    # Check document exists
-    document = store.read(uuid)
-    if document is None:
-        return error_response(ErrorCode.NOT_FOUND, f"Document not found: {document_id}")
-
-    sources_marked = await delete_document_artifacts(store, uuid, document.content_hash, deps=deps)
+    try:
+        sources_marked = await delete_document_artifacts(store, document.id, deps=deps)
+    except IndexDeletionError as e:
+        return error_response(
+            ErrorCode.QDRANT_ERROR, f"{e}. It stays registered, so try again later"
+        )
+    if sources_marked is None:
+        return error_response(ErrorCode.NOT_FOUND, f"Document not found any more: {document_id}")
 
     return {
         "success": True,
-        "deleted_id": document_id,
+        "deleted_id": str(document.id),
         "deleted_path": document.path,
         "sources_marked_deleted": sources_marked,
     }
@@ -297,7 +324,7 @@ async def list_documents(
     limit: int = 50,
     *,
     deps: Deps = DEFAULT_DEPS,
-) -> list[dict] | dict:
+) -> dict:
     """List registered documents with optional filters."""
     store = deps.store()
     limit = validate_limit(limit, default=50)
@@ -334,8 +361,10 @@ async def list_documents(
         status=status_enum,
         extraction_status=extraction_enum,
         doc_type=doc_type_value,
-        document_root=document_root,
-        limit=limit,
+        document_root=str(Path(document_root).expanduser().resolve()) if document_root else None,
+        limit=limit + 1,
     )
 
-    return [s.to_dict() for s in summaries]
+    return make_list_envelope(
+        [s.to_dict() for s in summaries[:limit]], truncated=len(summaries) > limit
+    )

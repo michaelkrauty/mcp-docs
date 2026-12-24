@@ -34,14 +34,14 @@ def doc(count):
 )
 def test_empty_selection_never_reads(monkeypatch, config, policy, cap, method, count):
     config.visual_pages, config.visual_max_pages = policy, cap
-    monkeypatch.setattr(visuals, "PdfReader", MagicMock(side_effect=AssertionError("disk read")))
+    monkeypatch.setattr("pypdf.PdfReader", MagicMock(side_effect=AssertionError("disk read")))
     assert visuals.select_pdf_pages(Path("missing"), doc(count), method) == []
 
 
 def test_unknown_page_count_and_clamp(monkeypatch, config):
     pages = [SimpleNamespace(extract_text=lambda: "word " * 10)]
     monkeypatch.setattr(
-        visuals, "PdfReader", lambda _: SimpleNamespace(is_encrypted=False, pages=pages)
+        "pypdf.PdfReader", lambda _: SimpleNamespace(is_encrypted=False, pages=pages)
     )
     assert visuals.select_pdf_pages(Path("x"), doc(None)) == [1]
     assert visuals.select_pdf_pages(Path("x"), doc(5)) == [1]
@@ -51,13 +51,13 @@ def test_unknown_page_count_and_clamp(monkeypatch, config):
 
 @pytest.mark.parametrize("error", [PdfReadError("broken"), FileNotDecryptedError("locked")])
 def test_pdf_read_failure(monkeypatch, config, error):
-    monkeypatch.setattr(visuals, "PdfReader", MagicMock(side_effect=error))
+    monkeypatch.setattr("pypdf.PdfReader", MagicMock(side_effect=error))
     with pytest.raises(ValueError, match="Cannot read PDF"):
         visuals.select_pdf_pages(Path("x"), doc(None))
 
 
 def test_encrypted_pdf(monkeypatch, config):
-    monkeypatch.setattr(visuals, "PdfReader", lambda _: SimpleNamespace(is_encrypted=True))
+    monkeypatch.setattr("pypdf.PdfReader", lambda _: SimpleNamespace(is_encrypted=True))
     with pytest.raises(ValueError, match="encrypted PDF"):
         visuals.select_pdf_pages(Path("x"), doc(None))
 

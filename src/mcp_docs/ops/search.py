@@ -1,25 +1,29 @@
-"""Search operations: hybrid, keyword, similarity, and chunk listing."""
+"""Search operations: hybrid, keyword and similarity."""
 
 import asyncio
-import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
-from qdrant_client.models import FieldCondition, Filter, MatchAny, MatchPhrase, MatchValue
-from vector_core import parse_uuid_or_none, validate_limit
+from vector_core import validate_limit
+from vector_core.cli_utils import make_list_envelope
 from vector_core.errors import ErrorCode, error_response
 
 from mcp_docs.models import DocumentNotFoundError
-from mcp_docs.ops._common import DEFAULT_DEPS, Deps
+from mcp_docs.ops._common import DEFAULT_DEPS, Deps, resolve_document
 from mcp_docs.ops._validation import validate_doc_type
 
 if TYPE_CHECKING:
-    from mcp_docs.search.engine import Modality
-
-logger = logging.getLogger(__name__)
+    from mcp_docs.search.engine import Modality, SearchResult
 
 MODALITIES: tuple[Literal["text", "visual", "all"], ...] = ("text", "visual", "all")
 MAX_QUERY_IMAGE_BYTES = 50 * 1024 * 1024
+
+
+def _envelope(results: "list[SearchResult]", limit: int) -> dict[str, Any]:
+    """The first ``limit`` results, of which one more was requested to tell if there are more."""
+    return make_list_envelope(
+        [result.to_dict() for result in results[:limit]], truncated=len(results) > limit
+    )
 
 
 async def search_documents(
@@ -31,9 +35,10 @@ async def search_documents(
     modality: str = "text",
     image_path: str | None = None,
     similar_to: str | None = None,
+    include_full_content: bool = False,
     *,
     deps: Deps = DEFAULT_DEPS,
-) -> list[dict] | dict:
+) -> dict:
     """Search documents by text, image, or both, or by similarity to another document."""
     if similar_to is not None:
         conflicts = {
@@ -48,7 +53,9 @@ async def search_documents(
             return error_response(
                 ErrorCode.VALIDATION_FAILED, f"similar_to cannot be combined with: {names}"
             )
-        return await find_similar_documents(similar_to, limit=limit, deps=deps)
+        return await find_similar_documents(
+            similar_to, limit=limit, include_full_content=include_full_content, deps=deps
+        )
     if modality not in MODALITIES:
         return error_response(
             ErrorCode.VALIDATION_FAILED,
@@ -96,28 +103,30 @@ async def search_documents(
     try:
         results = await engine.search(
             query=query,
-            limit=limit,
+            limit=limit + 1,
             doc_type=doc_type_value,
             tags=tags,
             include_chunks=include_chunks,
             modality=cast("Modality", modality),
             image=image,
+            include_full_content=include_full_content,
         )
     except ValueError as e:
         return error_response(ErrorCode.VALIDATION_FAILED, str(e))
 
-    return [r.to_dict() for r in results]
+    return _envelope(results, limit)
 
 
 async def keyword_search(
     keyword: str,
-    limit: int = 100,
+    limit: int = 20,
     doc_type: str | None = None,
     search_filename: bool = True,
     search_content: bool = True,
+    include_full_content: bool = False,
     *,
     deps: Deps = DEFAULT_DEPS,
-) -> list[dict] | dict:
+) -> dict:
     """Search documents for an exact word or phrase, ignoring case."""
     if not keyword or not keyword.strip():
         return error_response(ErrorCode.VALIDATION_FAILED, "Keyword cannot be empty")
@@ -132,121 +141,39 @@ async def keyword_search(
     if doc_type_error is not None:
         return doc_type_error
 
-    keyword = keyword.strip()
-    limit = min(max(1, limit), 1000)
-
+    limit = validate_limit(limit, default=20, maximum=1000)
     engine = await deps.search_engine()
-    async with engine.collection_operation(write=False):
-        collection_name = engine.collection_name
-        await engine.ensure_keyword_indexes(collection_name)
-    assert engine.storage is not None
-    client = await engine.storage.get_client()
-
-    # Build filter conditions for keyword matching. A phrase condition on the
-    # full-text index matches the keyword's words, in order, ignoring case.
-    should_conditions = []
-    if search_content:
-        should_conditions.append(FieldCondition(key="content", match=MatchPhrase(phrase=keyword)))
-    if search_filename:
-        should_conditions.append(FieldCondition(key="filename", match=MatchPhrase(phrase=keyword)))
-
-    # Build must conditions for additional filters
-    must_conditions = [FieldCondition(key="type", match=MatchAny(any=["document", "doc_chunk"]))]
-    if doc_type_value:
-        must_conditions.append(
-            FieldCondition(key="doc_type", match=MatchValue(value=doc_type_value))
-        )
-
-    # Scroll through matching points, paginating until we have `limit` distinct
-    # documents or the matches are exhausted. keyword_search matches points (one
-    # summary point plus one per chunk per document), so a single over-fetched
-    # page can be filled by a few content-heavy documents whose chunks all match,
-    # leaving other matching documents undiscovered. Following the scroll offset
-    # avoids silently dropping them. Pages bound memory without limiting coverage.
-    scroll_filter = Filter(should=[*should_conditions], must=[*must_conditions])
-    page_size = min(max(limit * 2, 64), 512)
-    # Return only the metadata fields the result uses. Fetching every scanned
-    # chunk point's full `content` body while paginating would transfer large
-    # text the result never reads, which is costly on the content-heavy matches
-    # this pagination exists to handle. The filter still matches on content
-    # server-side; this only limits what is returned.
-    payload_fields = ["document_id", "filename", "path", "doc_type", "title", "tags"]
-
-    # Deduplicate by document_id and build results
-    seen_docs: set[str] = set()
-    results: list[dict] = []
-    offset = None
-    while len(results) < limit:
-        points, offset = await client.scroll(
-            collection_name,
-            scroll_filter=scroll_filter,
-            limit=page_size,
-            offset=offset,
-            with_payload=payload_fields,
-        )
-        if not points:
-            break
-
-        for point in points:
-            payload = point.payload or {}
-            doc_id = payload.get("document_id", "")
-
-            if doc_id in seen_docs:
-                continue
-            seen_docs.add(doc_id)
-
-            results.append(
-                {
-                    "document_id": doc_id,
-                    "filename": payload.get("filename", ""),
-                    "path": payload.get("path", ""),
-                    "doc_type": payload.get("doc_type", ""),
-                    "title": payload.get("title"),
-                    "tags": payload.get("tags", []),
-                }
-            )
-
-            if len(results) >= limit:
-                break
-
-        if offset is None:
-            break
-
-    return results
+    results = await engine.keyword_search(
+        keyword.strip(),
+        limit=limit + 1,
+        doc_type=doc_type_value,
+        search_filename=search_filename,
+        search_content=search_content,
+        include_full_content=include_full_content,
+    )
+    return _envelope(results, limit)
 
 
 async def find_similar_documents(
     document_id: str,
     limit: int = 10,
+    include_full_content: bool = False,
     *,
     deps: Deps = DEFAULT_DEPS,
-) -> list[dict] | dict:
+) -> dict:
     """Find documents similar to a given document."""
-    uuid = parse_uuid_or_none(document_id)
-    if uuid is None:
-        return error_response(ErrorCode.INVALID_UUID, f"Invalid document ID: {document_id}")
+    document = resolve_document(deps.store(), document_id)
+    if isinstance(document, dict):
+        return document
 
     engine = await deps.search_engine()
     limit = validate_limit(limit)
 
     try:
         results = await engine.find_similar(
-            document_id=uuid,
-            limit=limit,
+            document_id=document.id, limit=limit + 1, include_full_content=include_full_content
         )
     except DocumentNotFoundError:
         return error_response(ErrorCode.NOT_FOUND, f"Document not found in index: {document_id}")
 
-    return [r.to_dict() for r in results]
-
-
-async def get_document_chunks(document_id: str, *, deps: Deps = DEFAULT_DEPS) -> list[dict] | dict:
-    """Get all indexed chunks for a document."""
-    uuid = parse_uuid_or_none(document_id)
-    if uuid is None:
-        return error_response(ErrorCode.INVALID_UUID, f"Invalid document ID: {document_id}")
-
-    engine = await deps.search_engine()
-    chunks = await engine.get_document_chunks(uuid)
-
-    return [c.to_dict() for c in chunks]
+    return _envelope(results, limit)

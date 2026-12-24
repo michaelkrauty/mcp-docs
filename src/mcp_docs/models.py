@@ -91,16 +91,17 @@ class DocumentNotFoundError(DocumentError):
     pass
 
 
-class DuplicateDocumentError(DocumentError):
-    """Document with same content hash already exists."""
-
-    pass
-
-
 class ExtractionError(DocumentError):
     """Document content extraction failed."""
 
     pass
+
+
+class IndexDeletionError(DocumentError):
+    """A document is, or may be, still in the index, as its removal failed."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"Could not remove the document from the index: {reason}")
 
 
 class SourceChangedError(ExtractionError):
@@ -198,8 +199,8 @@ class DocumentRoot(BaseModel):
     enabled: bool = True
 
     def to_dict(self) -> dict:
-        """Convert to dictionary for serialization (backward compatibility)."""
-        return self.model_dump(mode="json")
+        """Convert to dictionary for serialization. A root is identified by its path."""
+        return {"id": self.path, **self.model_dump(mode="json")}
 
 
 class ExtractedContent(BaseModel):

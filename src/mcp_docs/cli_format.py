@@ -1,13 +1,12 @@
-"""Output formatting for the docs command line interface."""
+"""Text and JSON output of the docs command."""
 
 from __future__ import annotations
 
-import json
-import math
 import os
-import re
 import sys
 from typing import Any, TextIO
+
+from vector_core.cli_utils import emit_error, emit_json, sanitize_terminal_text
 
 
 def use_color(no_color_flag: bool, stream: TextIO) -> bool:
@@ -15,37 +14,15 @@ def use_color(no_color_flag: bool, stream: TextIO) -> bool:
     return not no_color_flag and not os.environ.get("NO_COLOR") and stream.isatty()
 
 
-def clean_text(text: str) -> str:
-    """Replace lone surrogates so output can be encoded as UTF-8."""
-    return re.sub(r"[\ud800-\udfff]", "\ufffd", text)
-
-
-def _safe(value: Any) -> Any:
-    if isinstance(value, str):
-        return clean_text(value)
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    if isinstance(value, dict):
-        return {_safe(key): _safe(item) for key, item in value.items()}
-    if isinstance(value, list | tuple):
-        return [_safe(item) for item in value]
-    return value
-
-
 def _render(value: Any, color: bool, indent: int = 0) -> list[str]:
     """Render arbitrary operation payloads without hiding their fields."""
     prefix = " " * indent
     if isinstance(value, dict):
         lines: list[str] = []
-        if {"page_number", "bytes", "mime"} <= value.keys():
-            size = ""
-            if "width" in value and "height" in value:
-                size = f"{value['width']}x{value['height']}, "
-            destination = f" -> {value['out']}" if value.get("out") else ""
-            return [
-                f"{prefix}Page {value['page_number']}: {value['mime']}, "
-                f"{size}{value['bytes']} bytes{destination}"
-            ]
+        if {"page_number", "bytes", "mime", "out"} <= value.keys():
+            size = f"{value['width']}x{value['height']}, " if "width" in value else ""
+            summary = f"Page {value['page_number']}: {value['mime']}, {size}{value['bytes']} bytes"
+            return [f"{prefix}{summary} -> {sanitize_terminal_text(value['out'])}"]
         if value.get("point_type") in {"doc_image", "doc_page"}:
             page = value.get("page_number")
             lines.append(f"{prefix}[visual p.{page}]" if page is not None else f"{prefix}[visual]")
@@ -59,8 +36,7 @@ def _render(value: Any, color: bool, indent: int = 0) -> list[str]:
                     lines.append(f"{prefix}{label}:")
                     lines.extend(_render(item, color, indent + 2))
             elif item is not None:
-                text = str(item)
-                parts = text.splitlines() or [""]
+                parts = sanitize_terminal_text(str(item)).splitlines() or [""]
                 lines.append(f"{prefix}{label}: {parts[0]}")
                 lines.extend(f"{prefix}  {part}" for part in parts[1:])
         return lines
@@ -73,7 +49,7 @@ def _render(value: Any, color: bool, indent: int = 0) -> list[str]:
                     lines.append("")
                 lines.extend(rendered)
         return lines
-    return [f"{prefix}{value}"] if value is not None else []
+    return [f"{prefix}{sanitize_terminal_text(str(value))}"] if value is not None else []
 
 
 class Printer:
@@ -82,48 +58,34 @@ class Printer:
     def __init__(
         self,
         *,
-        fmt: str = "text",
+        json_output: bool = False,
         quiet: bool = False,
         color: bool = False,
         files_only: bool = False,
-        out: TextIO | None = None,
-        err: TextIO | None = None,
     ) -> None:
-        self.fmt = fmt
+        self.json_output = json_output
         self.quiet = quiet
         self.color = color
         self.files_only = files_only
-        self.out = out if out is not None else sys.stdout
-        self.err = err if err is not None else sys.stderr
-
-    @property
-    def is_json(self) -> bool:
-        return self.fmt == "json"
 
     def note(self, message: str) -> None:
-        if message and not self.quiet:
-            self.err.write(clean_text(f"docs: {' '.join(message.split())}\n"))
+        if not self.quiet:
+            text = sanitize_terminal_text(" ".join(message.split()))
+            print(f"docs: {text}", file=sys.stderr, flush=True)
 
-    def json(self, payload: Any) -> None:
-        text = json.dumps(
-            _safe(payload), indent=2, ensure_ascii=False, allow_nan=False, default=str
-        )
-        self.out.write(clean_text(text) + "\n")
-
-    def result(self, payload: Any) -> None:
-        if self.is_json:
-            self.json(payload)
+    def result(self, payload: dict) -> None:
+        """Print a result, or the items of a list of results, with failed ones on stderr."""
+        if self.json_output:
+            emit_json(payload)
             return
+        rows = payload["results"] if "results" in payload else [payload]
+        failed = [row for row in rows if "error" in row]
+        done = [row for row in rows if "error" not in row]
         if self.files_only:
-            items = payload if isinstance(payload, list) else [payload]
-            paths = dict.fromkeys(
-                item["path"]
-                for item in items
-                if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"]
-            )
-            for path in paths:
-                self.out.write(clean_text(path) + "\n")
-            return
-        lines = _render(payload, self.color)
+            lines = list(dict.fromkeys(sanitize_terminal_text(row["path"]) for row in done))
+        else:
+            lines = _render(done, self.color)
         if lines:
-            self.out.write(clean_text("\n".join(lines)) + "\n")
+            print("\n".join(lines))
+        for row in failed:
+            emit_error(row["error"]["code"], f"{row['target']}: {row['error']['message']}")

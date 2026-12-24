@@ -1,8 +1,9 @@
 """SQLite-based document storage with thread-safe operations."""
 
 import logging
+import os
 import sqlite3
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -19,6 +20,7 @@ from mcp_docs.models import (
     DocumentStatus,
     DocumentSummary,
     DocumentType,
+    ExtractedContent,
     ExtractionStatus,
     SourceChangedError,
 )
@@ -27,16 +29,47 @@ from mcp_docs.settings import settings
 logger = logging.getLogger(__name__)
 
 
-class ProcessingSnapshot(NamedTuple):
-    """Queue state from one SQLite snapshot, without loading tags or file metadata."""
+def normalize_tags(tags: Iterable[str]) -> list[str]:
+    """Lowercase, strip and deduplicate tags, and enforce the configured limits."""
+    normalized = list(dict.fromkeys(filter(None, (tag.lower().strip() for tag in tags))))
+    if len(normalized) > settings.max_tags_per_document:
+        raise ValueError(
+            f"{len(normalized)} tags exceed the limit of {settings.max_tags_per_document} "
+            "per document (DOCS_MAX_TAGS_PER_DOCUMENT)"
+        )
+    for tag in normalized:
+        if len(tag) > settings.max_tag_length:
+            raise ValueError(
+                f"Tag {tag[:20]!r}... exceeds the limit of {settings.max_tag_length} characters "
+                "(DOCS_MAX_TAG_LENGTH)"
+            )
+    return normalized
 
-    extraction_status: ExtractionStatus
-    indexed_at: datetime
-    title: str | None
-    page_count: int | None
-    word_count: int | None
-    error: str | None
-    indexing: bool
+
+def _process_key(pid: int) -> str:
+    """Identify a process by its ID and, where /proc tells, its start time, as IDs are reused."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_bytes()
+    except OSError:
+        return str(pid)
+    fields = stat.rpartition(b")")[2].decode().split()
+    # A process that has ended stays there until its parent takes note.
+    return f"{pid}-{'ended' if fields[0] == 'Z' else fields[19]}"
+
+
+def _is_alive(attempt: str) -> bool:
+    """Whether the process that recorded a processing attempt still runs."""
+    process, named, _ = attempt.partition(":")
+    if not named:
+        return False  # Issued before 3.0.
+    pid = int(process.partition("-")[0])
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass  # It belongs to another user.
+    return _process_key(pid) == process
 
 
 class DocumentVisual(NamedTuple):
@@ -123,21 +156,11 @@ class DocumentStore(ThreadSafeSQLiteStore):
             )
         """)
 
-        # Worker ownership is independent of mutable document metadata.
+        # Which process has a document in its queue or works on it (see below)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS processing_attempts (
                 document_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
                 token TEXT NOT NULL
-            )
-        """)
-
-        # EXTRACTED alone is terminal for legacy and extraction-only jobs. For
-        # automatic indexing, a row means pending (NULL error) or failed.
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS automatic_indexing (
-                document_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
-                token TEXT NOT NULL,
-                error TEXT
             )
         """)
 
@@ -188,6 +211,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
 
         # Indexes
         conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(content_hash)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_path ON documents(path)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_status ON documents(status)")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_documents_extraction ON documents(extraction_status)"
@@ -214,16 +238,17 @@ class DocumentStore(ThreadSafeSQLiteStore):
         Args:
             path: Path to document file
             content_hash: Pre-computed SHA-256 hash (computed if not provided)
-            document_root: Root directory this document belongs to
-            tags: Initial tags
+            document_root: Root directory that the path belongs to, if any
+            tags: Initial tags, ignored for an existing document
 
         Returns:
             Document (existing if duplicate, new otherwise)
 
         Raises:
             FileNotFoundError: If file doesn't exist
-            DuplicateDocumentError: If document already registered (with existing doc attached)
+            ValueError: If the tags exceed the configured limits
         """
+        tags = normalize_tags(tags or [])
         if not path.exists():
             raise FileNotFoundError(f"File not found: {path}")
 
@@ -263,30 +288,27 @@ class DocumentStore(ThreadSafeSQLiteStore):
 
         # Check if insert succeeded or was ignored due to duplicate
         if cursor.rowcount == 0:
-            # Duplicate - return existing document (update path if moved)
+            # Duplicate - return existing document (update its place if moved)
             conn.commit()  # Release any locks
             existing = self.get_by_hash(content_hash)
-            if existing and existing.path != str(path):
-                self._update_path(existing.id, str(path))
-                existing = self.read(existing.id)
             if existing is None:
                 raise DocumentNotFoundError("Duplicate document disappeared during registration")
+            if existing.path != str(path):
+                existing = self.update(
+                    existing.id, path=str(path), filename=path.name, document_root=document_root
+                )
             return existing
 
-        # New document - add tags. Mirror update_tags(): drop blank/whitespace
-        # tags so register and update_tags agree on an identical tag list and no
-        # empty-string tag enters stored state or the index payload.
-        if tags:
-            for tag in tags:
-                normalized = tag.lower().strip()
-                if normalized:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO document_tags (document_id, tag) VALUES (?, ?)",
-                        (str(doc_id), normalized),
-                    )
-
+        self._insert_tags(conn, doc_id, tags)
         conn.commit()
         return self._require_document(doc_id)
+
+    @staticmethod
+    def _insert_tags(conn: sqlite3.Connection, document_id: UUID, tags: list[str]) -> None:
+        conn.executemany(
+            "INSERT INTO document_tags (document_id, tag) VALUES (?, ?)",
+            [(str(document_id), tag) for tag in tags],
+        )
 
     def _require_document(self, document_id: UUID) -> Document:
         document = self.read(document_id)
@@ -354,7 +376,8 @@ class DocumentStore(ThreadSafeSQLiteStore):
         path: str | None = None,
         filename: str | None = None,
         content_hash: str | None = None,
-        document_root: str | None = None,
+        document_root: str | None | UnsetType = UNSET,
+        size_bytes: int | None = None,
     ) -> Document:
         """
         Update document metadata.
@@ -372,7 +395,9 @@ class DocumentStore(ThreadSafeSQLiteStore):
             path: New path (for relocations)
             filename: New basename (when a relocation also renames the file)
             content_hash: New content hash (when file modified)
-            document_root: New document root
+            document_root: New document root (pass None for a file outside of
+                every root; leave UNSET to keep the current value)
+            size_bytes: New file size (when file modified)
 
         Returns:
             Updated Document
@@ -437,9 +462,13 @@ class DocumentStore(ThreadSafeSQLiteStore):
                 updates.append("content_hash = ?")
                 params.append(content_hash)
 
-        if document_root is not None:
+        if is_set(document_root):
             updates.append("document_root = ?")
             params.append(document_root)
+
+        if size_bytes is not None:
+            updates.append("size_bytes = ?")
+            params.append(size_bytes)
 
         if updates:
             updates.append("indexed_at = ?")
@@ -454,59 +483,217 @@ class DocumentStore(ThreadSafeSQLiteStore):
 
         return self._require_document(document_id)
 
-    def cancel_queued(self, document_id: UUID) -> bool:
-        """Cancel only if a worker has not already claimed this row."""
+    # Processing attempts
+    #
+    # While a process has a document in its queue or works on it, a row names
+    # the attempt and the process. Only a queued document can be claimed, so two
+    # processes that both hold it in memory do not process it twice, and one
+    # that starts can tell what is being worked on from what was left behind.
+    #
+    # The attempt that claimed a document owns it until it is queued once more,
+    # deleted or done with. All that an attempt writes is subject to that, and to
+    # the content it has worked on, so one that comes too late changes nothing.
+
+    _OWNED = (
+        "id = ? AND status != 'deleted' AND extraction_status IN ('processing', 'extracted') "
+        "AND EXISTS (SELECT 1 FROM processing_attempts WHERE document_id = documents.id "
+        "AND token = ?)"
+    )
+
+    @staticmethod
+    def _record_attempt(
+        conn: sqlite3.Connection, document_id: UUID, attempt: str | None = None
+    ) -> str:
+        attempt = attempt or f"{_process_key(os.getpid())}:{uuid4()}"
+        conn.execute(
+            "INSERT OR REPLACE INTO processing_attempts(document_id, token) VALUES (?, ?)",
+            (str(document_id), attempt),
+        )
+        return attempt
+
+    def mark_queued(
+        self, document_id: UUID, *, previous: ExtractionStatus | None = None
+    ) -> str | None:
+        """Mark a document as waiting for this process, clearing an earlier error.
+
+        Returns the attempt to claim it with, or None if it does not exist or, with
+        ``previous``, no longer has that status.
+        """
         conn = self._get_conn()
         with conn:
             cursor = conn.execute(
-                "UPDATE documents SET extraction_status = 'cancelled', extraction_error = NULL, "
-                "indexed_at = ? WHERE id = ? AND extraction_status = 'queued'",
+                "UPDATE documents SET extraction_status = 'queued', extraction_error = NULL, "
+                "indexed_at = ? WHERE id = ? "
+                "AND extraction_status = COALESCE(?, extraction_status)",
+                (
+                    datetime.now(UTC).isoformat(),
+                    str(document_id),
+                    previous.value if previous else None,
+                ),
+            )
+            return self._record_attempt(conn, document_id) if cursor.rowcount == 1 else None
+
+    def is_being_processed(self, document_id: UUID) -> bool:
+        """Whether a running process has the document in its queue or works on it."""
+        row = (
+            self._get_conn()
+            .execute(
+                "SELECT token FROM processing_attempts WHERE document_id = ?", (str(document_id),)
+            )
+            .fetchone()
+        )
+        return row is not None and _is_alive(row[0])
+
+    def claim(self, document_id: UUID, attempt: str) -> bool:
+        """Start processing a queued document, unless it is gone, deleted or already claimed."""
+        conn = self._get_conn()
+        with conn:
+            cursor = conn.execute(
+                "UPDATE documents SET extraction_status = 'processing', indexed_at = ? "
+                "WHERE id = ? AND extraction_status = 'queued' AND status != 'deleted'",
                 (datetime.now(UTC).isoformat(), str(document_id)),
+            )
+            if cursor.rowcount == 1:
+                self._record_attempt(conn, document_id, attempt)
+        return cursor.rowcount == 1
+
+    def release_attempt(self, document_id: UUID, attempt: str) -> None:
+        """Let any process take the document again."""
+        conn = self._get_conn()
+        with conn:
+            conn.execute(
+                "DELETE FROM processing_attempts WHERE document_id = ? AND token = ?",
+                (str(document_id), attempt),
+            )
+
+    def read_owned(self, document_id: UUID, attempt: str) -> Document | None:
+        """Read a document that an attempt has claimed, unless it no longer owns it."""
+        row = (
+            self._get_conn()
+            .execute(f"SELECT 1 FROM documents WHERE {self._OWNED}", (str(document_id), attempt))
+            .fetchone()
+        )
+        return self.read(document_id) if row else None
+
+    def _update_owned(
+        self,
+        document: Document,
+        attempt: str,
+        known: tuple[str, ...] = ("content_hash",),
+        **changes: Any,
+    ) -> Document:
+        """Change a document that an attempt owns, if the ``known`` columns are as it knows them.
+
+        Raises:
+            SourceChangedError: If that is not so, or another document has the new content
+        """
+        changes["indexed_at"] = datetime.now(UTC).isoformat()
+        conn = self._get_conn()
+        with conn:
+            cursor = conn.execute(
+                f"UPDATE OR IGNORE documents SET {', '.join(f'{name} = ?' for name in changes)} "
+                f"WHERE {self._OWNED} {' '.join(f'AND {name} = ?' for name in known)}",
+                (
+                    *changes.values(),
+                    str(document.id),
+                    attempt,
+                    *(getattr(document, name) for name in known),
+                ),
+            )
+            updated = self.read(document.id) if cursor.rowcount == 1 else None
+        if updated is None:
+            raise SourceChangedError("Document was changed, deleted or queued again meanwhile")
+        return updated
+
+    def follow_content(
+        self, document: Document, attempt: str, content_hash: str, size_bytes: int
+    ) -> Document:
+        """Register the content that the file of a document has by now."""
+        return self._update_owned(
+            document,
+            attempt,
+            ("content_hash", "path"),
+            content_hash=content_hash,
+            size_bytes=size_bytes,
+        )
+
+    def complete_extraction(
+        self, document: Document, attempt: str, content: ExtractedContent
+    ) -> Document:
+        """Record what was extracted from a document. Its indexing comes next."""
+        return self._update_owned(
+            document,
+            attempt,
+            extraction_status="extracted",
+            extraction_error=None,
+            title=content.title,
+            page_count=content.page_count,
+            word_count=content.word_count,
+        )
+
+    def complete_indexing(self, document: Document, attempt: str) -> Document:
+        """Record that all of a document is indexed."""
+        return self._update_owned(
+            document, attempt, extraction_status="indexed", extraction_error=None
+        )
+
+    def end_processing_attempt(
+        self, document_id: UUID, attempt: str, status: ExtractionStatus, error: str | None = None
+    ) -> bool:
+        """Record how an attempt ended short of indexing, if it still owns the document.
+
+        The status is FAILED for the extraction, EXTRACTED for what follows it, or
+        QUEUED if neither is to blame.
+        """
+        conn = self._get_conn()
+        with conn:
+            cursor = conn.execute(
+                "UPDATE documents SET extraction_status = ?, extraction_error = ?, indexed_at = ? "
+                f"WHERE {self._OWNED}",
+                (
+                    status.value,
+                    error,
+                    datetime.now(UTC).isoformat(),
+                    str(document_id),
+                    attempt,
+                ),
             )
         return cursor.rowcount == 1
 
-    def start_processing_attempt(self, document_id: UUID, *, indexing: bool = False) -> str | None:
-        """Claim a non-cancelled document and assign an immutable attempt token."""
+    def mark_indexed(self, document: Document) -> bool:
+        """Record that an extracted document is indexed, outside of a processing attempt.
+
+        Not if it has got other content or was queued again meanwhile.
+        """
         conn = self._get_conn()
-        token = str(uuid4())
         with conn:
             cursor = conn.execute(
-                "UPDATE documents SET extraction_status = ?, indexed_at = ? "
-                "WHERE id = ? AND extraction_status != 'cancelled'",
+                "UPDATE documents SET extraction_status = 'indexed', extraction_error = NULL, "
+                "title = COALESCE(?, title), page_count = COALESCE(?, page_count), "
+                "word_count = COALESCE(?, word_count), indexed_at = ? "
+                "WHERE id = ? AND content_hash = ? "
+                "AND extraction_status IN ('extracted', 'indexed')",
                 (
-                    ExtractionStatus.PROCESSING.value,
+                    document.title,
+                    document.page_count,
+                    document.word_count,
                     datetime.now(UTC).isoformat(),
-                    str(document_id),
+                    str(document.id),
+                    document.content_hash,
                 ),
             )
-            if cursor.rowcount != 1:
-                row = conn.execute("SELECT 1 FROM documents WHERE id = ?", (str(document_id),))
-                if row.fetchone():
-                    return None
-                raise DocumentNotFoundError(f"Document not found: {document_id}")
-            conn.execute(
-                "INSERT INTO processing_attempts(document_id, token) VALUES (?, ?) "
-                "ON CONFLICT(document_id) DO UPDATE SET token = excluded.token",
-                (str(document_id), token),
-            )
-            conn.execute(
-                "DELETE FROM automatic_indexing WHERE document_id = ?", (str(document_id),)
-            )
-            if indexing:
-                conn.execute(
-                    "INSERT INTO automatic_indexing(document_id, token) VALUES (?, ?)",
-                    (str(document_id), token),
-                )
-        return token
+        return cursor.rowcount == 1
 
-    def start_visual_indexing(self, document: Document) -> str:
-        """Keep manual and recovery jobs pending like an automatic indexing attempt."""
+    def start_indexing(self, document: Document) -> str:
+        """Take a document back to extracted until the index is up to date, as a new attempt.
+
+        It is then resumed if that does not succeed.
+        """
         conn = self._get_conn()
-        token = str(uuid4())
         with conn:
             cursor = conn.execute(
-                "UPDATE documents SET extraction_status = 'extracted', indexed_at = ?, "
-                "word_count = ?, page_count = ? WHERE id = ? AND content_hash = ? "
+                "UPDATE documents SET extraction_status = 'extracted', extraction_error = NULL, "
+                "indexed_at = ?, word_count = ?, page_count = ? WHERE id = ? AND content_hash = ? "
                 "AND extraction_status IN ('extracted', 'indexed')",
                 (
                     datetime.now(UTC).isoformat(),
@@ -517,84 +704,23 @@ class DocumentStore(ThreadSafeSQLiteStore):
                 ),
             )
             if cursor.rowcount != 1:
-                raise SourceChangedError("Document changed before visual indexing")
-            conn.execute(
-                "INSERT OR REPLACE INTO automatic_indexing(document_id, token) VALUES (?, ?)",
-                (str(document.id), token),
-            )
-        return token
+                raise SourceChangedError("Document changed before it was indexed")
+            return self._record_attempt(conn, document.id)
 
-    def complete_visual_indexing(self, document: Document, attempt: str) -> None:
-        """Publish completion only for the version and attempt that wrote the visuals."""
+    def mark_deleted(self, document: Document) -> bool:
+        """Mark a document as deleted, unless its file or content is another one meanwhile."""
         conn = self._get_conn()
         with conn:
             cursor = conn.execute(
-                "UPDATE documents SET extraction_status = 'indexed', indexed_at = ? "
-                "WHERE id = ? AND content_hash = ? AND extraction_status = 'extracted' "
-                "AND EXISTS (SELECT 1 FROM automatic_indexing WHERE document_id = documents.id "
-                "AND token = ?)",
-                (datetime.now(UTC).isoformat(), str(document.id), document.content_hash, attempt),
+                "UPDATE documents SET status = 'deleted', indexed_at = ? "
+                "WHERE id = ? AND path = ? AND content_hash = ?",
+                (
+                    datetime.now(UTC).isoformat(),
+                    str(document.id),
+                    document.path,
+                    document.content_hash,
+                ),
             )
-            if cursor.rowcount != 1:
-                raise SourceChangedError("Document changed during visual indexing")
-            conn.execute(
-                "DELETE FROM automatic_indexing WHERE document_id = ? AND token = ?",
-                (str(document.id), attempt),
-            )
-
-    def finish_indexing_attempt(self, document_id: UUID, attempt: str, error: str | None) -> None:
-        """Only the current attempt can resolve its automatic indexing marker."""
-        conn = self._get_conn()
-        with conn:
-            if error is None:
-                conn.execute(
-                    "DELETE FROM automatic_indexing WHERE document_id = ? AND token = ?",
-                    (str(document_id), attempt),
-                )
-            else:
-                conn.execute(
-                    "UPDATE automatic_indexing SET error = ? WHERE document_id = ? AND token = ?",
-                    (error, str(document_id), attempt),
-                )
-
-    def processing_snapshot(self, document_id: UUID) -> ProcessingSnapshot | None:
-        """Read extraction and automatic indexing together so polling cannot race a transition."""
-        row = self._get_conn().execute(
-            """
-            SELECT d.extraction_status, d.indexed_at, d.title, d.page_count, d.word_count,
-                   CASE WHEN d.extraction_status = 'failed' THEN d.extraction_error
-                        ELSE i.error END,
-                   i.token IS NOT NULL AND i.error IS NULL
-            FROM documents d LEFT JOIN automatic_indexing i
-              ON i.document_id = d.id AND d.extraction_status = 'extracted'
-            WHERE d.id = ?
-            """,
-            (str(document_id),),
-        ).fetchone()
-        if row is None:
-            return None
-        return ProcessingSnapshot(
-            ExtractionStatus(row[0]), datetime.fromisoformat(row[1]),
-            row[2], row[3], row[4], row[5], bool(row[6]),
-        )
-
-    def fail_processing_attempt(self, document_id: UUID, attempt: str, error: str) -> bool:
-        """Persist failure only while this exact processing attempt still owns the row."""
-        conn = self._get_conn()
-        cursor = conn.execute(
-            "UPDATE documents SET extraction_status = ?, extraction_error = ?, indexed_at = ? "
-            "WHERE id = ? AND extraction_status = ? AND EXISTS ("
-            "SELECT 1 FROM processing_attempts WHERE document_id = documents.id AND token = ?)",
-            (
-                ExtractionStatus.FAILED.value,
-                error,
-                datetime.now(UTC).isoformat(),
-                str(document_id),
-                ExtractionStatus.PROCESSING.value,
-                attempt,
-            ),
-        )
-        conn.commit()
         return cursor.rowcount == 1
 
     def update_tags(
@@ -614,29 +740,15 @@ class DocumentStore(ThreadSafeSQLiteStore):
 
         Raises:
             DocumentNotFoundError: If not found
+            ValueError: If the tags exceed the configured limits
         """
-        # Verify exists
-        if self.read(document_id) is None:
-            raise DocumentNotFoundError(f"Document not found: {document_id}")
+        tags = normalize_tags(tags)
+        self._require_document(document_id)
 
         conn = self._get_conn()
-
-        # Delete existing tags
-        conn.execute(
-            "DELETE FROM document_tags WHERE document_id = ?",
-            (str(document_id),),
-        )
-
-        # Add new tags
-        for tag in tags:
-            normalized = tag.lower().strip()
-            if normalized:
-                conn.execute(
-                    "INSERT OR IGNORE INTO document_tags (document_id, tag) VALUES (?, ?)",
-                    (str(document_id), normalized),
-                )
-
-        conn.commit()
+        with conn:
+            conn.execute("DELETE FROM document_tags WHERE document_id = ?", (str(document_id),))
+            self._insert_tags(conn, document_id, tags)
         return self._require_document(document_id)
 
     def delete(self, document_id: UUID) -> None:
@@ -656,38 +768,6 @@ class DocumentStore(ThreadSafeSQLiteStore):
         conn = self._get_conn()
         conn.execute("DELETE FROM documents WHERE id = ?", (str(document_id),))
         conn.commit()
-
-    def upsert_visual(
-        self,
-        document_id: UUID,
-        page_number: int,
-        *,
-        media_sha256: str,
-        mime: str,
-        width: int,
-        height: int,
-        status: str = "indexed",
-        content_hash: str = "",
-    ) -> None:
-        """Record one indexed visual, replacing any previous row for that page."""
-        conn = self._get_conn()
-        with conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO document_visuals (document_id, page_number, "
-                "media_sha256, mime, width, height, status, indexed_at, content_hash) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    str(document_id),
-                    page_number,
-                    media_sha256,
-                    mime,
-                    width,
-                    height,
-                    status,
-                    datetime.now(UTC).isoformat(),
-                    content_hash,
-                ),
-            )
 
     def replace_visuals(self, document_id: UUID, rows: list[DocumentVisual]) -> None:
         """Replace all visuals atomically, rejecting rows for another document."""
@@ -713,19 +793,19 @@ class DocumentStore(ThreadSafeSQLiteStore):
             )
         return int(cursor.rowcount)
 
-    def revert_failed_visuals(self, document_id: UUID, content_hash: str) -> bool:
-        """Revert indexing only if the document is still the same version."""
+    def revert_failed_visuals(self, document: Document, error: str) -> bool:
+        """Take an indexed document back to extracted, unless it has got other content."""
         conn = self._get_conn()
         with conn:
             cursor = conn.execute(
-                "UPDATE documents SET extraction_status = ?, indexed_at = ? "
-                "WHERE id = ? AND content_hash = ? AND extraction_status = ?",
+                "UPDATE documents SET extraction_status = 'extracted', extraction_error = ?, "
+                "indexed_at = ? "
+                "WHERE id = ? AND content_hash = ? AND extraction_status = 'indexed'",
                 (
-                    ExtractionStatus.EXTRACTED.value,
+                    error,
                     datetime.now(UTC).isoformat(),
-                    str(document_id),
-                    content_hash,
-                    ExtractionStatus.INDEXED.value,
+                    str(document.id),
+                    document.content_hash,
                 ),
             )
         return bool(cursor.rowcount)
@@ -1025,25 +1105,6 @@ class DocumentStore(ThreadSafeSQLiteStore):
         )
         return [row[0] for row in cursor.fetchall()]
 
-    def _update_path(self, document_id: UUID, new_path: str) -> None:
-        """Update document path and filename (for relocations).
-
-        The filename always follows the path's basename, so they are updated
-        together to keep the registry consistent when the same content is
-        re-registered at a renamed location.
-        """
-        conn = self._get_conn()
-        conn.execute(
-            "UPDATE documents SET path = ?, filename = ?, indexed_at = ? WHERE id = ?",
-            (
-                new_path,
-                Path(new_path).name,
-                datetime.now(UTC).isoformat(),
-                str(document_id),
-            ),
-        )
-        conn.commit()
-
     # Document roots management
 
     def add_root(
@@ -1255,147 +1316,26 @@ class DocumentStore(ThreadSafeSQLiteStore):
 
     def get_by_path(self, path: str) -> Document | None:
         """
-        Get document by exact file path.
+        Get the document registered for a file path.
 
         Args:
-            path: Exact file path
+            path: Absolute file path
 
         Returns:
-            Document if found, None otherwise
+            Document if found, None otherwise. Of several, for contents that the
+            file had one after the other, the latest that is not deleted.
         """
-        conn = self._get_conn()
-        cursor = conn.execute("SELECT id FROM documents WHERE path = ?", (path,))
+        cursor = self._get_conn().execute(
+            "SELECT id FROM documents WHERE path = ? "
+            "ORDER BY status = 'deleted', created_at DESC LIMIT 1",
+            (path,),
+        )
         row = cursor.fetchone()
-        if row:
-            return self.read(UUID(row[0]))
-        return None
+        return self.read(UUID(row[0])) if row else None
 
-    def query_by_path_prefix(self, path_prefix: str, limit: int = 10000) -> list[DocumentSummary]:
-        """
-        Query documents strictly under a directory (for directory ops).
-
-        Only documents under the directory (path_prefix + "/") are returned.
-        The match is an exact, case-sensitive prefix comparison anchored at
-        the path-separator boundary - LIKE is unsuitable here because "%"/"_"
-        are wildcards AND SQLite LIKE is case-insensitive for ASCII, any of
-        which lets a query for "/data/my_docs/" wrongly return documents under
-        siblings like "/data/myXdocs/" (the "_" matched "X") or "/data/My_Docs/"
-        (case). This mirrors update_paths_batch / update_document_roots_batch.
-
-        Args:
-            path_prefix: Directory path (with or without trailing "/")
-            limit: Maximum results
-
-        Returns:
-            List of DocumentSummary objects
-        """
-        conn = self._get_conn()
-        old_dir = path_prefix.rstrip("/")
-        cursor = conn.execute(
-            """
-            SELECT id, path, content_hash, filename, doc_type, title,
-                   size_bytes, status, extraction_status, indexed_at
-            FROM documents WHERE SUBSTR(path, 1, ?) = ? ORDER BY path LIMIT ?
-            """,
-            (len(old_dir) + 1, old_dir + "/", limit),
+    def list_present(self, path: str) -> list[UUID]:
+        """IDs of the documents of a file path that are not deleted, normally one at most."""
+        rows = self._get_conn().execute(
+            "SELECT id FROM documents WHERE path = ? AND status != 'deleted'", (path,)
         )
-
-        summaries = []
-        for row in cursor.fetchall():
-            doc_id = UUID(row[0])
-            tags = self._get_tags(conn, doc_id)
-
-            summaries.append(
-                DocumentSummary(
-                    id=doc_id,
-                    path=row[1],
-                    content_hash=row[2],
-                    filename=row[3],
-                    doc_type=DocumentType(row[4]),
-                    title=row[5],
-                    size_bytes=row[6],
-                    tags=tags,
-                    status=DocumentStatus(row[7]),
-                    extraction_status=ExtractionStatus(row[8]),
-                    indexed_at=datetime.fromisoformat(row[9]),
-                )
-            )
-
-        return summaries
-
-    def update_paths_batch(self, old_prefix: str, new_prefix: str) -> int:
-        """
-        Batch update document paths by replacing a directory prefix.
-
-        Only documents strictly under the directory (old_prefix + "/") are
-        updated. The match is an exact, case-sensitive prefix comparison
-        anchored at the path-separator boundary — LIKE is unsuitable here
-        because "%"/"_" are wildcards AND SQLite LIKE is case-insensitive
-        for ASCII, any of which lets renaming "/data/docs" silently
-        corrupt siblings like "/data/docs2", "/data/my_dir"-vs-"myxdir",
-        or "/data/Docs".
-
-        Args:
-            old_prefix: Old directory path (with or without trailing "/")
-            new_prefix: New directory path
-
-        Returns:
-            Number of documents updated
-        """
-        conn = self._get_conn()
-        old_dir = old_prefix.rstrip("/")
-        new_dir = new_prefix.rstrip("/")
-
-        cursor = conn.execute(
-            """
-            UPDATE documents
-            SET path = ? || SUBSTR(path, ? + 1), indexed_at = ?
-            WHERE SUBSTR(path, 1, ?) = ?
-            """,
-            (
-                new_dir,
-                len(old_dir),
-                datetime.now(UTC).isoformat(),
-                len(old_dir) + 1,
-                old_dir + "/",
-            ),
-        )
-
-        count = cursor.rowcount
-        conn.commit()
-        return count
-
-    def update_document_roots_batch(self, old_prefix: str, new_root: str) -> int:
-        """
-        Batch update document_root for documents under a directory.
-
-        Matching is the same anchored, case-sensitive prefix comparison as
-        update_paths_batch.
-
-        Args:
-            old_prefix: Directory path to match (with or without trailing "/")
-            new_root: New document root
-
-        Returns:
-            Number of documents updated
-        """
-        conn = self._get_conn()
-        old_dir = old_prefix.rstrip("/")
-
-        cursor = conn.execute(
-            """
-            UPDATE documents
-            SET document_root = ?, indexed_at = ?
-            WHERE SUBSTR(path, 1, ?) = ?
-            """,
-            (
-                new_root,
-                datetime.now(UTC).isoformat(),
-                len(old_dir) + 1,
-                old_dir + "/",
-            ),
-        )
-
-        count = cursor.rowcount
-        conn.commit()
-        return count
+        return [UUID(row[0]) for row in rows]

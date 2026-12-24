@@ -3,131 +3,109 @@
 import json
 
 from mcp.types import ImageContent, TextContent
+from vector_core.mcp import wrap_mcp_error_envelope
 
 from mcp_docs.app import mcp
 from mcp_docs.ops import documents as ops
-from mcp_docs.ops._common import Deps
-from mcp_docs.singletons import (
-    get_document_indexer,
-    get_document_processor,
-    get_document_store,
-    get_integrity_manager,
-    get_search_engine,
-)
+from mcp_docs.tools._types import DESTRUCTIVE, READ_ONLY, DocType, Extraction, FileStatus
 
 
-def _deps() -> Deps:
-    """Providers resolved from this module's globals at call time (patchable)."""
-    return Deps(
-        get_document_indexer=get_document_indexer,
-        get_document_processor=get_document_processor,
-        get_document_store=get_document_store,
-        get_integrity_manager=get_integrity_manager,
-        get_search_engine=get_search_engine,
-    )
-
-
-@mcp.tool()
-async def register_document(
-    path: str,
-    tags: list[str] | None = None,
-) -> dict:
+@mcp.tool(annotations=DESTRUCTIVE)
+@wrap_mcp_error_envelope
+async def register_document(path: str, tags: list[str] | None = None) -> dict:
     """
-    Register a document for indexing.
+    Register a file, then extract and index it in the background.
 
-    Computes content hash to detect duplicates. If the same content
-    exists under a different path, returns the existing document.
+    How far that got is in the document's extraction_status and extraction_error.
+    A file is recognized by its content, so a moved or copied one keeps its
+    document. Register a file again to retry after a failure or a change.
 
     Args:
-        path: Absolute path to the document file
-        tags: Optional list of tags to apply
-
-    Returns:
-        Document metadata dict with id, status, and extraction_status
+        path: Absolute path of the file
+        tags: Tags for a new document
     """
-    return await ops.register_document(path, tags=tags, deps=_deps())
+    return await ops.register_document(path, tags=tags)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
+@wrap_mcp_error_envelope
 async def get_document(
     document_id: str | None = None,
     content_hash: str | None = None,
     include_chunks: bool = False,
+    chunk_offset: int = 0,
+    chunk_limit: int = 10,
+    include_full_content: bool = False,
 ) -> dict:
     """
-    Get document metadata by ID or content hash. Pass exactly one of them.
+    Get a document's metadata, and its indexed text a page of chunks at a time.
+
+    Pass exactly one of document_id and content_hash.
 
     Args:
-        document_id: Document UUID string
+        document_id: Document ID or file path
         content_hash: SHA-256 hash of the file content
-        include_chunks: Also return the indexed text under "chunks", in order
-
-    Returns:
-        Document metadata dict or error
+        include_chunks: Also return chunks of the text, in order
+        chunk_offset: Chunks to skip. Continue there while truncated is true.
+        chunk_limit: Maximum chunks to return
+        include_full_content: Return whole chunks, of up to 80,000 characters,
+            instead of the first 800 characters of each
     """
     return await ops.get_document(
-        document_id, content_hash=content_hash, include_chunks=include_chunks, deps=_deps()
+        document_id,
+        content_hash=content_hash,
+        include_chunks=include_chunks,
+        chunk_offset=chunk_offset,
+        chunk_limit=chunk_limit,
+        include_full_content=include_full_content,
     )
 
 
-@mcp.tool()
-async def update_document_tags(
-    document_id: str,
-    tags: list[str],
-) -> dict:
+@mcp.tool(annotations=DESTRUCTIVE)
+@wrap_mcp_error_envelope
+async def update_document_tags(document_id: str, tags: list[str]) -> dict:
     """
-    Update tags for a document.
-
-    Replaces all existing tags with the provided list.
+    Replace all tags of a document.
 
     Args:
-        document_id: Document UUID string
-        tags: New list of tags (replaces existing)
-
-    Returns:
-        Updated document metadata dict or error
+        document_id: Document ID or file path
+        tags: The new tags. An empty list removes all.
     """
-    return await ops.update_document_tags(document_id, tags, deps=_deps())
+    return await ops.update_document_tags(document_id, tags)
 
 
-@mcp.tool()
+@mcp.tool(annotations=DESTRUCTIVE)
+@wrap_mcp_error_envelope
 async def delete_document(document_id: str) -> dict:
     """
-    Delete a document from the registry.
-
-    Does not delete the actual file, only removes from registry.
+    Remove a document from the registry and the index, keeping its file.
 
     Args:
-        document_id: Document UUID string
-
-    Returns:
-        Success status or error
+        document_id: Document ID or file path
     """
-    return await ops.delete_document(document_id, deps=_deps())
+    return await ops.delete_document(document_id)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
+@wrap_mcp_error_envelope
 async def list_documents(
     tags: list[str] | None = None,
-    status: str | None = None,
-    extraction_status: str | None = None,
-    doc_type: str | None = None,
+    status: FileStatus | None = None,
+    extraction_status: Extraction | None = None,
+    doc_type: DocType | None = None,
     document_root: str | None = None,
     limit: int = 50,
-) -> list[dict] | dict:
+) -> dict:
     """
-    List registered documents with optional filters.
+    List registered documents, the most recently updated first.
 
     Args:
-        tags: Filter by tags (document must have ALL tags)
-        status: Filter by document status (active, modified, relocated, deleted)
-        extraction_status: Filter by extraction status (queued, processing, extracted, etc.)
-        doc_type: Filter by document type (pdf, docx, txt, md, etc.)
-        document_root: Filter by document root path
-        limit: Maximum documents to return (default 50)
-
-    Returns:
-        List of document summary dicts, or error dict on invalid input
+        tags: Only documents with ALL of these tags
+        status: Only files in this state
+        extraction_status: Only documents in this processing state
+        doc_type: Only this document type
+        document_root: Only documents of this root path
+        limit: Maximum documents to return
     """
     return await ops.list_documents(
         tags=tags,
@@ -136,28 +114,22 @@ async def list_documents(
         doc_type=doc_type,
         document_root=document_root,
         limit=limit,
-        deps=_deps(),
     )
 
 
-@mcp.tool(structured_output=False)
+@mcp.tool(annotations=READ_ONLY, structured_output=False)
+@wrap_mcp_error_envelope
 async def get_document_page_image(
     document_id: str, page: int = 1
 ) -> list[TextContent | ImageContent] | dict:
     """
-    Return one page image of a PDF, or a standalone image, so it can be viewed.
-
-    Serves the image indexed for visual search when there is one, and otherwise
-    renders the page from the registered file.
+    View one page of a PDF, or a standalone image.
 
     Args:
-        document_id: Document UUID string
-        page: 1-based page number (default 1; standalone images have one page)
-
-    Returns:
-        A text block with the image metadata followed by the image, or error dict
+        document_id: Document ID or file path
+        page: Page number from 1. A standalone image has one page.
     """
-    result = await ops.get_document_page_image(document_id, page, deps=_deps())
+    result = await ops.get_document_page_image(document_id, page)
     if "data_base64" not in result:
         return result
     data = result.pop("data_base64")

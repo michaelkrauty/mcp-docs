@@ -3,13 +3,14 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
+import pytest
 from vector_core.errors import ErrorCode, is_error_response
 
 from mcp_docs.models import ExtractionStatus
-from mcp_docs.tools._validation import validate_doc_type
-from mcp_docs.tools.documents import list_documents
-from mcp_docs.tools.indexing import index_documents
-from mcp_docs.tools.search import keyword_search, search_documents
+from mcp_docs.ops._validation import validate_doc_type
+from mcp_docs.ops.documents import list_documents
+from mcp_docs.ops.indexing import index_documents
+from mcp_docs.ops.search import keyword_search, search_documents
 
 
 class TestValidateDocType:
@@ -56,13 +57,13 @@ class TestValidateDocType:
         assert err is None
 
 
-class TestToolsRejectInvalidDocType:
-    """Each tool fails fast on an invalid doc_type instead of silently
+class TestOperationsRejectInvalidDocType:
+    """Each operation fails fast on an invalid doc_type instead of silently
     querying for a type that matches nothing."""
 
     async def test_list_documents_rejects_invalid_doc_type(self):
         store = MagicMock()
-        with patch("mcp_docs.tools.documents.get_document_store", return_value=store):
+        with patch("mcp_docs.singletons.get_document_store", return_value=store):
             result = await list_documents(doc_type="not-a-type")
         assert is_error_response(result)
         assert result["error_code"] == ErrorCode.INVALID_INPUT.value
@@ -70,7 +71,7 @@ class TestToolsRejectInvalidDocType:
 
     async def test_search_documents_rejects_invalid_doc_type(self):
         with patch(
-            "mcp_docs.tools.search.get_search_engine", new_callable=AsyncMock
+            "mcp_docs.singletons.get_search_engine", new_callable=AsyncMock
         ) as get_engine:
             result = await search_documents(query="q", doc_type="not-a-type")
         assert is_error_response(result)
@@ -79,7 +80,7 @@ class TestToolsRejectInvalidDocType:
 
     async def test_keyword_search_rejects_invalid_doc_type(self):
         with patch(
-            "mcp_docs.tools.search.get_search_engine", new_callable=AsyncMock
+            "mcp_docs.singletons.get_search_engine", new_callable=AsyncMock
         ) as get_engine:
             result = await keyword_search(keyword="q", doc_type="not-a-type")
         assert is_error_response(result)
@@ -93,7 +94,7 @@ class TestListDocumentsExtractionStatusValidation:
 
     async def test_invalid_status_error_lists_all_enum_values(self):
         store = MagicMock()
-        with patch("mcp_docs.tools.documents.get_document_store", return_value=store):
+        with patch("mcp_docs.singletons.get_document_store", return_value=store):
             result = await list_documents(extraction_status="bogus")
         assert is_error_response(result)
         assert result["error_code"] == ErrorCode.INVALID_INPUT.value
@@ -104,7 +105,7 @@ class TestListDocumentsExtractionStatusValidation:
     async def test_cancelled_status_is_accepted(self):
         store = MagicMock()
         store.list_summaries.return_value = []
-        with patch("mcp_docs.tools.documents.get_document_store", return_value=store):
+        with patch("mcp_docs.singletons.get_document_store", return_value=store):
             result = await list_documents(extraction_status="cancelled")
         assert not is_error_response(result)
         assert (
@@ -117,10 +118,10 @@ class TestListDocumentsExtractionStatusValidation:
         engine = AsyncMock()
         engine.search.return_value = []
         with patch(
-            "mcp_docs.tools.search.get_search_engine", new=AsyncMock(return_value=engine)
+            "mcp_docs.singletons.get_search_engine", new=AsyncMock(return_value=engine)
         ):
             result = await search_documents(query="q", doc_type="PDF")
-        assert result == []
+        assert result["results"] == []
         assert engine.search.call_args.kwargs["doc_type"] == "pdf"
 
 
@@ -129,13 +130,17 @@ class TestIndexDocumentErrorShape:
     dict) when the document is not in an indexable state, so callers using
     is_error_response() correctly detect the failure."""
 
-    async def test_not_ready_returns_conflict_error_response(self):
+    @pytest.mark.parametrize("taken", [False, True])
+    async def test_not_ready_returns_conflict_error_response(self, taken):
         doc_id = uuid4()
-        document = MagicMock()
+        document = MagicMock(path="/docs/a b.pdf", extraction_error=None)
         document.extraction_status = ExtractionStatus.QUEUED  # not extracted/indexed
         store = MagicMock()
         store.read.return_value = document
-        with patch("mcp_docs.tools.indexing.get_document_store", return_value=store):
+        store.is_being_processed.return_value = taken
+        with patch("mcp_docs.singletons.get_document_store", return_value=store):
             result = await index_documents(str(doc_id))
         assert is_error_response(result)
         assert result["error_code"] == ErrorCode.CONFLICT.value
+        advice = "running process is working on it" if taken else "docs add '/docs/a b.pdf'"
+        assert advice in result["message"]

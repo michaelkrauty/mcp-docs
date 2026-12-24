@@ -69,7 +69,14 @@ async def test_similarity_overlaps_eight_queries_and_covers_every_page():
 
     client.query_points_groups.side_effect = query
     client.retrieve.return_value = [
-        SimpleNamespace(id=128, payload={"type": "doc_chunk", "content": "last-page winner"})
+        SimpleNamespace(
+            id=128,
+            payload={
+                "document_id": str(target_id),
+                "type": "doc_chunk",
+                "content": "last-page winner",
+            },
+        )
     ]
     results = await asyncio.wait_for(fake_engine(client).find_similar(source_id, limit=1), 2)
     assert peak == 8

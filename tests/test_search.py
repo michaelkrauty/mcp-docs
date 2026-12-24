@@ -19,6 +19,8 @@ class TestSearchResult:
             document_id=uuid4(),
             score=0.95,
             content="Test content",
+            content_chars=12,
+            truncated=False,
             point_type="document",
             filename="test.pdf",
             path="/docs/test.pdf",
@@ -31,9 +33,12 @@ class TestSearchResult:
 
         d = result.to_dict()
 
-        assert "document_id" in d
+        assert d["id"] == str(result.document_id)
+        assert "document_id" not in d
         assert d["score"] == 0.95
         assert d["content"] == "Test content"
+        assert d["content_chars"] == 12
+        assert d["truncated"] is False
         assert d["point_type"] == "document"
         assert d["filename"] == "test.pdf"
         assert d["path"] == "/docs/test.pdf"
@@ -47,8 +52,9 @@ class TestSearchResult:
         """SearchResult.to_dict excludes None optional fields."""
         result = SearchResult(
             document_id=uuid4(),
-            score=0.8,
             content="Content",
+            content_chars=7,
+            truncated=False,
             point_type="document",
             filename="doc.txt",
             path="/doc.txt",
@@ -61,6 +67,7 @@ class TestSearchResult:
 
         d = result.to_dict()
 
+        assert "score" not in d
         assert "chunk_index" not in d
         assert "section_title" not in d
         assert d["title"] is None
@@ -237,66 +244,6 @@ class TestDocumentSearchEngineSearch:
         assert len(results) == 0
 
 
-class TestDocumentSearchEngineGetChunks:
-    """Tests for get_document_chunks method."""
-
-    @pytest.mark.asyncio
-    async def test_get_chunks_sorts_by_index(self) -> None:
-        """Chunks are returned sorted by chunk_index."""
-        engine = DocumentSearchEngine(collection_name="test")
-
-        mock_storage = AsyncMock()
-        doc_id = uuid4()
-
-        # Return chunks out of order
-        mock_storage.scroll_points.return_value = [
-            {
-                "document_id": str(doc_id),
-                "chunk_index": 2,
-                "type": "doc_chunk",
-                "content": "C",
-                "filename": "f",
-                "path": "p",
-                "doc_type": "t",
-                "tags": [],
-            },
-            {
-                "document_id": str(doc_id),
-                "chunk_index": 0,
-                "type": "doc_chunk",
-                "content": "A",
-                "filename": "f",
-                "path": "p",
-                "doc_type": "t",
-                "tags": [],
-            },
-            {
-                "document_id": str(doc_id),
-                "chunk_index": 1,
-                "type": "doc_chunk",
-                "content": "B",
-                "filename": "f",
-                "path": "p",
-                "doc_type": "t",
-                "tags": [],
-            },
-        ]
-
-        engine.storage = mock_storage
-        engine.embedder = AsyncMock()
-        engine._global_vocab = MagicMock()
-
-        chunks = await engine.get_document_chunks(doc_id)
-
-        assert len(chunks) == 3
-        assert chunks[0].chunk_index == 0
-        assert chunks[1].chunk_index == 1
-        assert chunks[2].chunk_index == 2
-        assert chunks[0].content == "A"
-        assert chunks[1].content == "B"
-        assert chunks[2].content == "C"
-
-
 class TestTagFilterNormalization:
     """Tag filters must be normalized like stored tags (lowercase+strip)."""
 
@@ -359,10 +306,35 @@ class TestDocumentSearchEngineFindSimilar:
         ].match.value == str(doc_id)
 
 
-class TestFindSimilarDocumentsTool:
+class TestFindSimilarDocuments:
     """search_documents(similar_to=...) must return an empty list for an indexed document
     with no neighbors, and only return NOT_FOUND when the document is genuinely
-    absent from the index."""
+    absent from the registry or the index."""
+
+    @pytest.fixture
+    def similar(self, document_store, sample_text):
+        """Search for documents similar to a registered one with a given engine result."""
+        from mcp_docs.ops._common import Deps
+        from mcp_docs.ops.search import search_documents
+
+        document = document_store.register(sample_text)
+
+        async def run(target=None, limit=10, **outcome):
+            engine = AsyncMock()
+            engine.find_similar.configure_mock(**outcome)
+            deps = Deps(
+                get_document_store=lambda: document_store,
+                get_search_engine=AsyncMock(return_value=engine),
+            )
+            result = await search_documents(
+                similar_to=target or str(document.id), limit=limit, deps=deps
+            )
+            if engine.find_similar.await_count:
+                kwargs = engine.find_similar.await_args.kwargs
+                assert (kwargs["document_id"], kwargs["limit"]) == (document.id, limit + 1)
+            return result
+
+        return run
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -376,171 +348,47 @@ class TestFindSimilarDocumentsTool:
         ],
     )
     async def test_rejects_conflicting_arguments(self, name, value) -> None:
-        from mcp_docs.tools.search import search_documents
+        from mcp_docs.ops.search import search_documents
 
         engine = AsyncMock()
-        with patch("mcp_docs.tools.search.get_search_engine", new=engine):
+        with patch("mcp_docs.singletons.get_search_engine", new=engine):
             result = await search_documents(similar_to=str(uuid4()), **{name: value})
         assert result["error_code"] == "validation_failed"
         assert name in result["message"]
         engine.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_no_neighbors_returns_empty_list(self) -> None:
-        from mcp_docs.tools.search import search_documents
-
-        engine = AsyncMock()
-        engine.find_similar.return_value = []
-        with patch("mcp_docs.tools.search.get_search_engine", new=AsyncMock(return_value=engine)):
-            result = await search_documents(similar_to=str(uuid4()))
-        assert result == []
+    async def test_no_neighbors_returns_empty_list(self, similar) -> None:
+        assert await similar(return_value=[]) == {"results": [], "truncated": False, "notes": []}
 
     @pytest.mark.asyncio
-    async def test_not_indexed_returns_not_found(self) -> None:
-        from vector_core.errors import ErrorCode
-
+    async def test_not_indexed_returns_not_found(self, similar) -> None:
         from mcp_docs.models import DocumentNotFoundError
-        from mcp_docs.tools.search import search_documents
 
-        engine = AsyncMock()
-        engine.find_similar.side_effect = DocumentNotFoundError("nope")
-        with patch("mcp_docs.tools.search.get_search_engine", new=AsyncMock(return_value=engine)):
-            result = await search_documents(similar_to=str(uuid4()))
-        assert isinstance(result, dict)
-        assert result["error_code"] == ErrorCode.NOT_FOUND.value
+        result = await similar(side_effect=DocumentNotFoundError("nope"))
+        assert result["error_code"] == "not_found" and "in index" in result["message"]
+        assert (await similar("missing.pdf"))["error_code"] == "not_found"
 
     @pytest.mark.asyncio
-    async def test_returns_neighbor_dicts(self) -> None:
-        from mcp_docs.tools.search import search_documents
-
-        neighbor = SearchResult(
-            document_id=uuid4(),
-            score=0.9,
-            content="c",
-            point_type="document",
-            filename="n.txt",
-            path="/n.txt",
-            title=None,
-            doc_type="txt",
-            tags=[],
-        )
-        engine = AsyncMock()
-        engine.find_similar.return_value = [neighbor]
-        with patch("mcp_docs.tools.search.get_search_engine", new=AsyncMock(return_value=engine)):
-            result = await search_documents(similar_to=str(uuid4()))
-        assert isinstance(result, list)
-        assert result[0]["filename"] == "n.txt"
+    async def test_returns_neighbors_and_whether_there_are_more(self, similar, sample_text) -> None:
+        neighbors = [
+            SearchResult.from_payload(
+                {"document_id": str(uuid4()), "filename": name, "content": "c"}, score=0.9
+            )
+            for name in ("a.txt", "b.txt")
+        ]
+        result = await similar(str(sample_text), return_value=neighbors)
+        assert [row["filename"] for row in result["results"]] == ["a.txt", "b.txt"]
+        assert result["truncated"] is False
+        result = await similar(limit=1, return_value=neighbors)
+        assert [row["filename"] for row in result["results"]] == ["a.txt"]
+        assert result["truncated"] is True
 
 
-class TestKeywordSearchPagination:
-    """keyword_search matches points (one summary point plus one per chunk per
-    document), so a single over-fetched scroll page can be filled by a few
-    content-heavy documents before `limit` DISTINCT documents are collected. It
-    must paginate through the scroll offset, not silently drop matching docs."""
-
-    @staticmethod
-    def _pt(doc: str):
-        from unittest.mock import MagicMock
-
-        m = MagicMock()
-        m.payload = {
-            "document_id": doc,
-            "filename": f"{doc}.txt",
-            "path": f"/{doc}.txt",
-            "doc_type": "txt",
-            "title": None,
-            "tags": [],
-        }
-        return m
-
-    @pytest.mark.asyncio
-    async def test_paginates_past_content_heavy_documents(self) -> None:
-        from mcp_docs.tools.search import keyword_search
-
-        # Page 1 (the over-fetch) is consumed by two content-heavy docs whose
-        # chunks all match; the distinct docs C, D, E only appear on page 2.
-        page1 = [self._pt(d) for d in ["A", "A", "B", "A", "B", "A"]]
-        page2 = [self._pt(d) for d in ["C", "D", "E"]]
-
-        mock_client = AsyncMock()
-        mock_client.scroll.side_effect = [(page1, "offset1"), (page2, None)]
-        engine = AsyncMock()
-        engine.storage.get_client.return_value = mock_client
-        engine.collection_operation = MagicMock(return_value=AsyncMock())
-
-        with patch(
-            "mcp_docs.tools.search.get_search_engine",
-            new=AsyncMock(return_value=engine),
-        ):
-            result = await keyword_search(keyword="invoice", limit=3)
-
-        assert isinstance(result, list)
-        # Must collect 3 distinct docs across both pages, not stop at [A, B].
-        assert [r["document_id"] for r in result] == ["A", "B", "C"]
-        # Only metadata fields are fetched, never the large chunk `content`.
-        with_payload = mock_client.scroll.await_args_list[0].kwargs["with_payload"]
-        assert isinstance(with_payload, list)
-        assert "content" not in with_payload
-        assert "document_id" in with_payload
-
-    @pytest.mark.asyncio
-    async def test_stops_at_limit_without_extra_scroll(self) -> None:
-        from mcp_docs.tools.search import keyword_search
-
-        page1 = [self._pt(d) for d in ["A", "B", "C", "D"]]
-        mock_client = AsyncMock()
-        mock_client.scroll.side_effect = [(page1, "offset1"), ([], None)]
-        engine = AsyncMock()
-        engine.storage.get_client.return_value = mock_client
-        engine.collection_operation = MagicMock(return_value=AsyncMock())
-
-        with patch(
-            "mcp_docs.tools.search.get_search_engine",
-            new=AsyncMock(return_value=engine),
-        ):
-            result = await keyword_search(keyword="x", limit=2)
-
-        assert [r["document_id"] for r in result] == ["A", "B"]
-        # The first page already yielded `limit` distinct docs: no second scroll.
-        assert mock_client.scroll.await_count == 1
-
-
-class TestKeywordSearchMatching:
+class TestKeywordSearchIndexes:
     """keyword_search is documented as case-insensitive. Qdrant only matches
-    that way on a field with a full-text index, so the tool must make sure the
-    index exists and match the keyword as a phrase on it."""
-
-    @staticmethod
-    def _engine(client: AsyncMock) -> AsyncMock:
-        engine = AsyncMock()
-        engine.storage.get_client.return_value = client
-        engine.collection_operation = MagicMock(return_value=AsyncMock())
-        engine.collection_name = "physical"
-        return engine
-
-    @pytest.mark.asyncio
-    async def test_matches_the_keyword_as_a_phrase_on_both_fields(self) -> None:
-        from qdrant_client.models import MatchPhrase
-
-        from mcp_docs.tools.search import keyword_search
-
-        client = AsyncMock()
-        client.scroll.return_value = ([], None)
-        engine = self._engine(client)
-
-        with patch(
-            "mcp_docs.tools.search.get_search_engine",
-            new=AsyncMock(return_value=engine),
-        ):
-            await keyword_search(keyword="  Annual Report ")
-
-        engine.ensure_keyword_indexes.assert_awaited_once_with("physical")
-        should = client.scroll.await_args.kwargs["scroll_filter"].should
-        assert {(c.key, c.match.phrase) for c in should} == {
-            ("content", "Annual Report"),
-            ("filename", "Annual Report"),
-        }
-        assert all(isinstance(c.match, MatchPhrase) for c in should)
+    that way on a field with a full-text index, so the engine must make sure
+    the index exists."""
 
     @pytest.mark.asyncio
     async def test_keyword_indexes_are_built_once_per_collection(self) -> None:

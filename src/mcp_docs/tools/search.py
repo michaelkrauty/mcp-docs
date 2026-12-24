@@ -1,57 +1,49 @@
 """Search tools."""
 
+from typing import Literal
+
+from vector_core.mcp import wrap_mcp_error_envelope
+
 from mcp_docs.app import mcp
 from mcp_docs.ops import search as ops
-from mcp_docs.ops._common import Deps
-from mcp_docs.singletons import (
-    get_search_engine,
-)
+from mcp_docs.tools._types import READ_ONLY, DocType
 
 
-def _deps() -> Deps:
-    """Providers resolved from this module's globals at call time (patchable)."""
-    return Deps(get_search_engine=get_search_engine)
-
-
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
+@wrap_mcp_error_envelope
 async def search_documents(
     query: str = "",
     limit: int = 10,
-    doc_type: str | None = None,
+    doc_type: DocType | None = None,
     tags: list[str] | None = None,
     include_chunks: bool = True,
-    modality: str = "text",
+    modality: Literal["text", "visual", "all"] = "text",
     image_path: str | None = None,
     similar_to: str | None = None,
-) -> list[dict] | dict:
+    include_full_content: bool = False,
+) -> dict:
     """
-    Search documents using hybrid semantic search.
+    Search documents by meaning and keywords, by image, or by similarity.
 
-    Combines dense (meaning) and sparse (keyword) vectors for best results.
-    Under an image-capable embedding profile it also searches page images of
-    PDFs and standalone images, by text or by a query image. With similar_to it
-    ranks other documents by their best matching passage pair instead.
+    Each result shows an excerpt of its passage around the best match.
+    content_chars is the length of the whole passage.
 
     Args:
-        query: Natural language search query (optional with image_path,
-            not allowed with similar_to)
-        limit: Maximum results to return (default 10)
-        doc_type: Filter by document type (pdf, docx, txt, md, etc.)
-        tags: Filter by tags (document must have ALL tags)
-        include_chunks: If True, return matching passages and auxiliary metadata.
-            If False, return one best matching passage or metadata result per
-            document. Both modes search document content.
-        modality: "text" (default) searches text, "visual" searches page images
-            and standalone images, "all" fuses both rankings.
-        image_path: Path to a query image (png, jpeg, webp). The query may then
-            be empty; it is used as a caption when given. Searches visuals, or
-            visuals and text with modality="all".
-        similar_to: Document UUID string to find similar documents for. Combine
-            only with limit; returns one result per document.
-
-    Returns:
-        List of search results with relevance scores, or an error dict on
-        invalid input.
+        query: What to look for. Optional with image_path, not allowed with
+            similar_to.
+        limit: Maximum results to return
+        doc_type: Only this document type
+        tags: Only documents with ALL of these tags
+        include_chunks: Return every matching passage. False returns only the
+            best one of each document.
+        modality: Search text, page images and standalone images ("visual",
+            which needs an image-capable embedding profile), or both
+        image_path: Path of a query image (png, jpeg, webp), with query as its
+            caption. Searches visuals, and text too with modality="all".
+        similar_to: ID or file path of a document to find similar ones for,
+            each returned once. Only limit and include_full_content apply.
+        include_full_content: Return whole passages, of up to 80,000 characters
+            each, instead of excerpts
     """
     return await ops.search_documents(
         query,
@@ -62,35 +54,36 @@ async def search_documents(
         modality=modality,
         image_path=image_path,
         similar_to=similar_to,
-        deps=_deps(),
+        include_full_content=include_full_content,
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
+@wrap_mcp_error_envelope
 async def keyword_search(
     keyword: str,
-    limit: int = 10,
-    doc_type: str | None = None,
+    limit: int = 20,
+    doc_type: DocType | None = None,
     search_filename: bool = True,
     search_content: bool = True,
-) -> list[dict] | dict:
+    include_full_content: bool = False,
+) -> dict:
     """
-    Search documents for an exact word or phrase, ignoring case.
+    Find documents that contain an exact word or phrase, ignoring case.
 
-    Use this for proper nouns, specific terms, or exact phrase searches
-    where semantic search may miss results. Matching is by whole words:
-    "invoice" does not match "invoices", and punctuation separates words,
-    so "annual report" matches the filename "Annual-Report-2024.pdf".
+    Use this for names, terms and phrases that search_documents may miss. It
+    matches whole words: "invoice" does not match "invoices", and "annual
+    report" matches the filename "Annual-Report-2024.pdf". Each document is
+    returned once, with an excerpt around the match.
 
     Args:
-        keyword: Word or phrase to search for (case-insensitive)
-        limit: Maximum results to return (default 10, max 1000)
-        doc_type: Filter by document type (pdf, docx, txt, md, etc.)
-        search_filename: Search in filenames (default True)
-        search_content: Search in document content (default True)
-
-    Returns:
-        List of matching documents with their paths
+        keyword: Word or phrase to look for
+        limit: Maximum documents to return, up to 1000
+        doc_type: Only this document type
+        search_filename: Search filenames
+        search_content: Search text, titles and tags
+        include_full_content: Return whole passages, of up to 80,000 characters
+            each, instead of excerpts
     """
     return await ops.keyword_search(
         keyword,
@@ -98,5 +91,5 @@ async def keyword_search(
         doc_type=doc_type,
         search_filename=search_filename,
         search_content=search_content,
-        deps=_deps(),
+        include_full_content=include_full_content,
     )

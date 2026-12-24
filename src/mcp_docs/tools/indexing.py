@@ -1,61 +1,44 @@
 """Indexing and status tools."""
 
-from vector_core import QdrantStorage, list_embedding_generations
+from pydantic import StrictBool
+from vector_core.mcp import wrap_mcp_error_envelope
 
 from mcp_docs.app import mcp
 from mcp_docs.ops import indexing as ops
-from mcp_docs.ops._common import Deps
-from mcp_docs.singletons import (
-    get_document_indexer,
-    get_document_store,
-)
+from mcp_docs.ops._common import check_complete
+from mcp_docs.tools._types import DESTRUCTIVE, READ_ONLY
 
 
-def _deps() -> Deps:
-    """Providers resolved from this module's globals at call time (patchable)."""
-    return Deps(
-        get_document_indexer=get_document_indexer,
-        get_document_store=get_document_store,
-        qdrant_storage=QdrantStorage,
-        list_embedding_generations=list_embedding_generations,
-    )
-
-
-@mcp.tool()
+@mcp.tool(annotations=DESTRUCTIVE)
+@wrap_mcp_error_envelope
 async def index_documents(
-    document_id: str | None = None, force: bool = False, visuals: bool = False
+    document_id: str | None = None, force: StrictBool = False, visuals: StrictBool = False
 ) -> dict:
     """
-    Index one extracted document, or every document with an available source.
+    Reindex one document, or all documents whose files are available.
 
     Registration and scans index automatically; use this to repair or rebuild.
-    Missing originals keep their retained searchable index unchanged.
+    Documents without their file keep their index, listed in unavailable_sources.
+    If some documents fail, so does the call, with the code incomplete and the
+    result in the details of the error.
 
     Args:
-        document_id: Document UUID string, or omit for all documents. A single
-            document is always reindexed.
-        force: Rebuild documents or visuals that are already current. Not
-            accepted for a single document unless visuals=True.
-        visuals: Embed only PDF page images and standalone images. Requires an
-            image-capable embedding profile; pages follow the visual_pages and
-            visual_max_pages settings.
-
-    Returns:
-        Indexing counts, errors and unavailable_sources, or error dict
+        document_id: Document ID or file path. Omit it for all documents.
+        force: Rebuild documents or visuals that are already current. Only for
+            all documents, or with visuals=True.
+        visuals: Embed only PDF page images and standalone images, which needs an
+            image-capable embedding profile
     """
-    return await ops.index_documents(document_id, force=force, visuals=visuals, deps=_deps())
+    return check_complete(await ops.index_documents(document_id, force=force, visuals=visuals))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
+@wrap_mcp_error_envelope
 async def get_status() -> dict:
     """
-    Report the embedding configuration, index generations and registry counts.
+    Report the embedding configuration, index generations and document counts.
 
-    Read-only: never contacts the embedding backend, migrates or writes.
-
-    Returns:
-        embedding (settings, generations, and matches_active: False when a
-        migration is needed, null if unknown), documents (total), queue (count
-        per extraction status) and visuals (counts), or error dict
+    matches_active is false if the index needs a migration to the configured
+    embedding model. queue counts documents by processing state.
     """
-    return await ops.get_status(deps=_deps())
+    return await ops.get_status()

@@ -16,7 +16,7 @@ from mcp_docs.indexing.visuals import select_pdf_pages
 from mcp_docs.models import DocumentType, ExtractedContent
 from mcp_docs.ops.documents import register_document
 from mcp_docs.scanning import DocumentScanner
-from mcp_docs.storage.database import DocumentStore
+from mcp_docs.storage.database import DocumentStore, DocumentVisual
 
 
 @pytest.fixture
@@ -70,19 +70,20 @@ def test_image_extraction(image_path):
 def test_visual_registry_crud_and_document_delete(store, image_path):
     document = store.register(image_path)
 
-    def put(page, digest):
-        store.upsert_visual(
-            document.id, page, media_sha256=digest, mime="image/png", width=12, height=8
-        )
+    def put(*visuals):
+        rows = [
+            DocumentVisual(str(document.id), page, digest, "image/png", 12, 8, "indexed", "now")
+            for page, digest in visuals
+        ]
+        store.replace_visuals(document.id, rows)
 
-    put(2, "a" * 64)
-    put(1, "b" * 64)
-    put(2, "c" * 64)
+    put((2, "a" * 64))
+    put((2, "c" * 64), (1, "b" * 64))
     assert [row.page_number for row in store.list_visuals(document.id)] == [1, 2]
     assert store.get_visual(document.id, 2).media_sha256 == "c" * 64
     assert store.delete_visuals(document.id) == 2
     assert store.get_visual(document.id, 1) is None
-    put(1, "d" * 64)
+    put((1, "d" * 64))
     store.delete(document.id)
     assert store.list_visuals(document.id) == []
 
@@ -226,10 +227,9 @@ async def test_visual_metadata_updates(store, image_path, monkeypatch):
     vocab.vectorize_document.return_value = SparseVector(indices=[3], values=[0.5])
     indexer = DocumentIndexer(store, storage, FakeEmbedder(), vocab, "visuals")
     monkeypatch.setattr(indexer, "_refresh_indexed_summary", AsyncMock())
-    updated = document.model_copy(update={"filename": "renamed.png", "tags": ["new"]})
-    await indexer.update_document_path_in_index(document.id, "/new/renamed.png")
-    await indexer.update_document_tags_in_index(updated)
-    await indexer.update_document_filename_in_index(updated)
+    updated = store.update(document.id, path="/new/renamed.png", filename="renamed.png")
+    await indexer.relocate_document(document.id, document.path, updated.path)
+    await indexer.update_document_tags_in_index(store.update_tags(document.id, ["new"]))
     assert point.payload["path"] == "/new/renamed.png"
     assert point.payload["filename"] == "renamed.png"
     assert point.payload["tags"] == ["new"]

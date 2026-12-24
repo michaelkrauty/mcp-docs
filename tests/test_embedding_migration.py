@@ -9,9 +9,10 @@ from uuid import uuid4
 
 import pytest
 
+from mcp_docs import singletons
 from mcp_docs.embedding import document_embedding_text
 from mcp_docs.indexing.indexer import DocumentIndexer
-from mcp_docs.models import ExtractionStatus
+from mcp_docs.models import ExtractedContent, ExtractionStatus, SourceChangedError
 from mcp_docs.search.engine import DocumentSearchEngine
 
 
@@ -43,8 +44,13 @@ def routing(monkeypatch):
 
 
 def components():
+    async def no_records(*args, **kwargs):
+        return
+        yield
+
     storage = AsyncMock()
     storage.scroll_points.return_value = []
+    storage.scroll_records = MagicMock(side_effect=no_records)
     embedder = AsyncMock()
     embedder.embed_batch.side_effect = lambda texts: [[0.1, 0.2] for _ in texts]
     embedder.split_text = MagicMock(
@@ -136,30 +142,37 @@ async def test_incremental_index_migrates_indexed_missing_source(
     embedder.embed_batch.assert_not_awaited()
 
 
-async def test_index_document_persists_input_and_uses_one_locked_generation(
+async def test_index_document_persists_input_and_is_only_locked_to_write(
     routing, document_store, sample_text, monkeypatch
 ):
+    """Embedding can take minutes, for which others would wait."""
     events, ensure = routing
     doc = document_store.register(sample_text)
     storage, embedder, vocab = components()
     indexer = DocumentIndexer(document_store, storage, embedder, vocab, "documents")
 
     written = []
+    vectors = embedder.embed_all.side_effect
+
+    async def embed(texts, **kwargs):
+        assert events == ["resolved"]
+        return vectors(texts, **kwargs)
 
     async def upsert(target_storage, collection, points):
-        assert events == ["locked", "resolved"]
+        assert events == ["resolved", "locked", "resolved"]
         assert target_storage is storage
         assert collection == "documents_generation_new"
         written.extend(p.payload[p.payload["embedding_text_field"]] for p in points)
 
+    embedder.embed_all.side_effect = embed
     monkeypatch.setattr("mcp_docs.indexing.indexer.upsert_fragment_group", upsert)
     storage.get_client.return_value.scroll.return_value = ([], None)
     assert await indexer.index_document(doc.id, "Previously extracted text") == 2
     assert written == ["Previously extracted text", doc.filename]
     storage.delete_by_filter.assert_not_awaited()
     assert storage.get_client.return_value.scroll.await_args.args[0] == "documents_generation_new"
-    ensure.assert_awaited_once()
-    assert events == ["locked", "resolved", "unlocked"]
+    assert ensure.await_count == 2
+    assert events == ["resolved", "locked", "resolved", "unlocked"]
     assert indexer.collection_name == "documents"
     assert [text for call in embedder.embed_all.await_args_list for text in call.args[0]] == [
         doc.filename,
@@ -167,19 +180,63 @@ async def test_index_document_persists_input_and_uses_one_locked_generation(
     ]
 
 
-@pytest.mark.parametrize(
-    "method", ["update_document_tags_in_index", "update_document_filename_in_index"]
-)
+@pytest.mark.parametrize("change", ["tags", "filename", "content", "deleted"])
+async def test_change_while_embedding(routing, document_store, sample_text, monkeypatch, change):
+    doc = document_store.register(sample_text)
+    storage, embedder, vocab = components()
+    indexer = DocumentIndexer(document_store, storage, embedder, vocab, "documents")
+    vectors = embedder.embed_all.side_effect
+    pending = [change]
+
+    async def embed(texts, **kwargs):
+        if pending:
+            pending.clear()
+            if change == "tags":
+                document_store.update_tags(doc.id, ["new"])
+            elif change == "filename":
+                document_store.update(doc.id, filename="renamed.txt")
+            elif change == "content":
+                document_store.update(doc.id, content_hash="changed")
+            else:
+                document_store.delete(doc.id)
+        return vectors(texts, **kwargs)
+
+    embedder.embed_all.side_effect = embed
+    upsert = AsyncMock()
+    monkeypatch.setattr("mcp_docs.indexing.indexer.upsert_fragment_group", upsert)
+    storage.get_client.return_value.scroll.return_value = ([], None)
+    if change in ("content", "deleted"):
+        with pytest.raises(SourceChangedError):
+            await indexer.index_document(doc.id, "text")
+        upsert.assert_not_awaited()
+        vocab.update_codebase_incremental.assert_not_called()
+        return
+    assert await indexer.index_document(doc.id, "text") == 2
+    current = document_store.read(doc.id)
+    for call in upsert.await_args_list:
+        for point in call.args[2]:
+            assert (point.payload["tags"], point.payload["filename"]) == (
+                current.tags,
+                current.filename,
+            )
+
+
+@pytest.mark.parametrize("change", ["tags", "name"])
 async def test_summary_refresh_binds_generation(
-    method, routing, document_store, sample_text, monkeypatch
+    change, routing, document_store, sample_text, monkeypatch
 ):
     doc = document_store.register(sample_text)
     doc = document_store.update(doc.id, extraction_status=ExtractionStatus.INDEXED)
     storage, embedder, vocab = components()
+    storage.scroll_points.return_value = [{"source_layout": 2}]
+    storage.get_client.return_value.scroll.return_value = ([], None)
     indexer = DocumentIndexer(document_store, storage, embedder, vocab, "documents")
     upsert = AsyncMock()
     monkeypatch.setattr("mcp_docs.indexing.indexer.upsert_fragment_group", upsert)
-    await getattr(indexer, method)(doc)
+    if change == "tags":
+        await indexer.update_document_tags_in_index(doc)
+    else:
+        await indexer.relocate_document(doc.id, "/former.txt", doc.path)
     assert storage.update_payload.await_args.args[0] == "documents_generation_new"
     target_storage, collection, points = upsert.await_args.args
     assert target_storage is storage
@@ -194,8 +251,10 @@ async def test_delete_and_chunk_reads_bind_generation(routing):
     await indexer.delete_document_index(uuid4())
     assert storage.delete_by_filter.await_args.args[0] == "documents_generation_new"
     engine = DocumentSearchEngine(storage, embedder, vocab, "documents")
-    assert await engine.get_document_chunks(uuid4()) == []
-    assert storage.scroll_points.await_args.args[0] == "documents_generation_new"
+    assert await engine.get_document_chunks(uuid4()) == ([], 0)
+    assert await engine.keyword_search("example") == []
+    collections = {call.args[0] for call in storage.scroll_records.call_args_list}
+    assert collections == {"documents_generation_new"}
 
 
 async def test_similarity_freezes_target_for_vector_read_and_query(routing):
@@ -405,7 +464,7 @@ async def test_real_migration_retains_unavailable_document_and_index_state(
             side_effect=lambda texts, **kwargs: [[0.0, 1.0, 0.0] for _ in texts]
         )
         engine = DocumentSearchEngine(storage, newer, vocab, "documents")
-        assert len(await engine.get_document_chunks(doc.id)) == 1
+        assert (await engine.get_document_chunks(doc.id))[1] == 1
         assert await active_embedding_collection(storage, "documents") != target
         with pytest.raises(EmbeddingMigrationError, match="superseded"):
             await indexer.delete_document_index(doc.id)
@@ -421,13 +480,13 @@ async def test_real_migration_retains_unavailable_document_and_index_state(
 async def test_source_metadata_unchanged_when_generation_unavailable(
     tool, document_store, sample_text, monkeypatch
 ):
-    from mcp_docs.tools import documents
+    from mcp_docs.ops import documents
 
     doc = document_store.register(sample_text)
     indexer = AsyncMock()
     indexer.collection_operation = MagicMock(side_effect=RuntimeError("generation unavailable"))
-    monkeypatch.setattr(documents, "get_document_store", lambda: document_store)
-    monkeypatch.setattr(documents, "get_document_indexer", AsyncMock(return_value=indexer))
+    monkeypatch.setattr(singletons, "get_document_store", lambda: document_store)
+    monkeypatch.setattr(singletons, "get_document_indexer", AsyncMock(return_value=indexer))
     args = {"document_id": str(doc.id)}
     if tool == "update_document_tags":
         args["tags"] = ["changed"]
@@ -441,11 +500,11 @@ async def test_source_metadata_unchanged_when_generation_unavailable(
 async def test_invalid_document_request_never_initializes_migration(
     tool, document_id, document_store, monkeypatch
 ):
-    from mcp_docs.tools import documents
+    from mcp_docs.ops import documents
 
     get_indexer = AsyncMock()
-    monkeypatch.setattr(documents, "get_document_store", lambda: document_store)
-    monkeypatch.setattr(documents, "get_document_indexer", get_indexer)
+    monkeypatch.setattr(singletons, "get_document_store", lambda: document_store)
+    monkeypatch.setattr(singletons, "get_document_indexer", get_indexer)
     args = {"document_id": document_id}
     if tool == "update_document_tags":
         args["tags"] = ["tag"]
@@ -457,7 +516,7 @@ async def test_invalid_document_request_never_initializes_migration(
 async def test_source_and_index_mutations_share_generation_lock(
     tool, document_store, sample_text, monkeypatch
 ):
-    from mcp_docs.tools import documents
+    from mcp_docs.ops import documents
 
     doc = document_store.register(sample_text)
     storage, embedder, vocab = components()
@@ -477,9 +536,9 @@ async def test_source_and_index_mutations_share_generation_lock(
         "mcp_docs.embedding.ensure_embedding_collection",
         AsyncMock(return_value=SimpleNamespace(physical_name="documents_generation_new")),
     )
-    monkeypatch.setattr(documents, "get_document_store", lambda: document_store)
-    monkeypatch.setattr(documents, "get_document_indexer", AsyncMock(return_value=indexer))
-    monkeypatch.setattr(documents, "get_integrity_manager", MagicMock())
+    monkeypatch.setattr(singletons, "get_document_store", lambda: document_store)
+    monkeypatch.setattr(singletons, "get_document_indexer", AsyncMock(return_value=indexer))
+    monkeypatch.setattr(singletons, "get_integrity_manager", MagicMock())
 
     async def write_index(*args, **kwargs):
         assert lock.locked()
@@ -510,15 +569,15 @@ async def test_source_and_index_mutations_share_generation_lock(
 async def test_duplicate_relocation_preflights_before_registry_change(
     document_store, sample_text, tmp_path, monkeypatch
 ):
-    from mcp_docs.tools import documents
+    from mcp_docs.ops import documents
 
     doc = document_store.register(sample_text)
     relocated = tmp_path / "relocated.txt"
     relocated.write_bytes(sample_text.read_bytes())
     indexer = AsyncMock()
     indexer.collection_operation = MagicMock(side_effect=RuntimeError("superseded"))
-    monkeypatch.setattr(documents, "get_document_store", lambda: document_store)
-    monkeypatch.setattr(documents, "get_document_indexer", AsyncMock(return_value=indexer))
+    monkeypatch.setattr(singletons, "get_document_store", lambda: document_store)
+    monkeypatch.setattr(singletons, "get_document_indexer", AsyncMock(return_value=indexer))
     with pytest.raises(RuntimeError, match="superseded"):
         await documents.register_document(str(relocated))
     assert document_store.read(doc.id) == doc
@@ -544,10 +603,11 @@ async def test_scan_locks_registry_changes_but_enqueues_after_unlock(
         finally:
             held = False
 
-    async def scan(*args, **kwargs):
+    async def scan(*args):
         assert held
-        await kwargs["enqueue_callback"](uuid4(), sample_text)
-        await kwargs["delete_callback"](uuid4())
+        enqueue, delete, _ = args[-3:]
+        await enqueue(uuid4(), sample_text)
+        await delete(uuid4())
         result = SimpleNamespace(to_dict=lambda: {"scanned": True})
         return [result] if all_roots else result
 
@@ -564,10 +624,10 @@ async def test_scan_locks_registry_changes_but_enqueues_after_unlock(
         "mcp_docs.embedding.ensure_embedding_collection",
         AsyncMock(return_value=SimpleNamespace(physical_name="documents_generation_new")),
     )
-    monkeypatch.setattr(roots, "get_document_store", lambda: document_store)
-    monkeypatch.setattr(roots, "get_document_indexer", AsyncMock(return_value=indexer))
-    monkeypatch.setattr(roots, "get_document_scanner", AsyncMock(return_value=scanner))
-    monkeypatch.setattr(roots, "get_document_processor", AsyncMock(return_value=processor))
+    monkeypatch.setattr(singletons, "get_document_store", lambda: document_store)
+    monkeypatch.setattr(singletons, "get_document_indexer", AsyncMock(return_value=indexer))
+    monkeypatch.setattr(singletons, "get_document_scanner", AsyncMock(return_value=scanner))
+    monkeypatch.setattr(singletons, "get_document_processor", AsyncMock(return_value=processor))
     if all_roots:
         await roots.manage_roots("scan")
     else:
@@ -578,7 +638,7 @@ async def test_scan_locks_registry_changes_but_enqueues_after_unlock(
 async def test_deleted_duplicate_is_enqueued_as_new_registration(
     document_store, sample_text, tmp_path, monkeypatch
 ):
-    from mcp_docs.tools import documents
+    from mcp_docs.ops import documents
 
     old = document_store.register(sample_text)
     relocated = tmp_path / "new.txt"
@@ -592,15 +652,15 @@ async def test_deleted_duplicate_is_enqueued_as_new_registration(
     indexer = AsyncMock()
     indexer.collection_operation = operation
     processor = AsyncMock()
-    monkeypatch.setattr(documents, "get_document_store", lambda: document_store)
-    monkeypatch.setattr(documents, "get_document_indexer", AsyncMock(return_value=indexer))
-    monkeypatch.setattr(documents, "get_document_processor", AsyncMock(return_value=processor))
+    monkeypatch.setattr(singletons, "get_document_store", lambda: document_store)
+    monkeypatch.setattr(singletons, "get_document_indexer", AsyncMock(return_value=indexer))
+    monkeypatch.setattr(singletons, "get_document_processor", AsyncMock(return_value=processor))
     result = await documents.register_document(str(relocated))
     new = document_store.get_by_path(str(relocated))
     assert new.id != old.id
     assert not result.get("already_registered")
-    processor.enqueue.assert_awaited_once_with(new.id, relocated)
-    indexer.update_document_path_in_index.assert_not_awaited()
+    processor.enqueue.assert_awaited_once_with(new.id)
+    indexer.relocate_document.assert_not_awaited()
 
 
 async def test_deferred_enqueue_continues_after_failure(tmp_path):
@@ -608,7 +668,7 @@ async def test_deferred_enqueue_continues_after_failure(tmp_path):
 
     processor = AsyncMock()
     processor.enqueue.side_effect = [RuntimeError("queue failure"), None]
-    pending = [(uuid4(), tmp_path / "first"), (uuid4(), tmp_path / "second")]
+    pending = {uuid4(): tmp_path / "first", uuid4(): tmp_path / "second"}
     result = SimpleNamespace(root_path=str(tmp_path), errors=[])
     await _enqueue_pending(processor, pending, [result])
     assert processor.enqueue.await_count == 2
@@ -622,7 +682,7 @@ async def test_deferred_queue_rejection_is_visible(tmp_path):
     processor.enqueue.side_effect = [False, True]
     result = SimpleNamespace(root_path=str(tmp_path), errors=[])
     await _enqueue_pending(
-        processor, [(uuid4(), tmp_path / "one"), (uuid4(), tmp_path / "two")], [result]
+        processor, {uuid4(): tmp_path / "one", uuid4(): tmp_path / "two"}, [result]
     )
     assert processor.enqueue.await_count == 2
     assert len(result.errors) == 1
@@ -636,7 +696,7 @@ async def test_deferred_enqueue_errors_respect_scanner_cap(tmp_path, caplog):
     processor = AsyncMock()
     processor.enqueue.return_value = False
     result = SimpleNamespace(root_path=str(tmp_path), errors=["prior"] * (MAX_ERRORS - 1))
-    pending = [(uuid4(), tmp_path / str(i)) for i in range(3)]
+    pending = {uuid4(): tmp_path / str(i) for i in range(3)}
     await _enqueue_pending(processor, pending, [result])
     assert processor.enqueue.await_count == 3
     assert len(result.errors) == MAX_ERRORS
@@ -645,41 +705,52 @@ async def test_deferred_enqueue_errors_respect_scanner_cap(tmp_path, caplog):
 
 def test_processing_attempt_survives_metadata_changes(document_store, sample_text):
     doc = document_store.register(sample_text)
-    token = document_store.start_processing_attempt(doc.id)
+    attempt = document_store.mark_queued(doc.id)
+    assert document_store.claim(doc.id, attempt)
     document_store.update(doc.id, title="Unrelated metadata change")
-    assert document_store.fail_processing_attempt(doc.id, token, "extraction failure")
-    assert document_store.read(doc.id).extraction_status == ExtractionStatus.FAILED
+    failed = ExtractionStatus.FAILED
+    assert document_store.end_processing_attempt(doc.id, attempt, failed, "extraction failure")
+    document = document_store.read(doc.id)
+    assert (document.extraction_status, document.extraction_error) == (failed, "extraction failure")
 
 
 def test_new_processing_attempt_rejects_old_failure(document_store, sample_text):
     doc = document_store.register(sample_text)
-    old = document_store.start_processing_attempt(doc.id)
-    new = document_store.start_processing_attempt(doc.id)
-    assert old != new
-    assert not document_store.fail_processing_attempt(doc.id, old, "stale failure")
+    old = document_store.mark_queued(doc.id)
+    assert document_store.claim(doc.id, old)
+    new = document_store.mark_queued(doc.id)
+    assert document_store.claim(doc.id, new) and old != new
+    assert not document_store.claim(doc.id, old)
+    failed = ExtractionStatus.FAILED
+    assert not document_store.end_processing_attempt(doc.id, old, failed, "stale failure")
     assert document_store.read(doc.id).extraction_status == ExtractionStatus.PROCESSING
-    assert document_store.fail_processing_attempt(doc.id, new, "current failure")
+    assert document_store.end_processing_attempt(doc.id, new, failed, "current failure")
 
 
-async def test_superseded_worker_does_not_report_extraction_completed(document_store, sample_text):
+async def test_unavailable_index_keeps_the_extraction(document_store, sample_text):
+    """Its error is not one of the document, which the next server start retries."""
     from mcp_docs.processing.queue import DocumentProcessor, ProcessingStatus, ProcessingTask
 
     doc = document_store.register(sample_text)
     indexer = AsyncMock()
-    indexer.collection_operation = MagicMock(side_effect=RuntimeError("superseded"))
+    indexer.index_document.side_effect = RuntimeError("superseded")
     extractor = MagicMock()
-    extractor.extract.return_value = SimpleNamespace(
+    extractor.extract.return_value = ExtractedContent(
         text="Extracted text", title="New title", page_count=1, word_count=2
     )
-    processor = DocumentProcessor(document_store, indexer=indexer, extractor=extractor)
+    processor = DocumentProcessor(
+        document_store, indexer=indexer, extractor=extractor, require_indexing=True
+    )
     try:
-        result = await processor._process(ProcessingTask(doc.id, sample_text))
-        assert result.status == ProcessingStatus.FAILED
+        task = ProcessingTask(doc.id, document_store.mark_queued(doc.id))
+        result = await processor._process(task)
+        assert (result.status, result.error) == (ProcessingStatus.FAILED, "superseded")
         current = document_store.read(doc.id)
-        assert current.title == doc.title
-        assert current.extraction_status == ExtractionStatus.FAILED
+        assert current.title == "New title"
+        assert current.extraction_status == ExtractionStatus.EXTRACTED
         assert current.extraction_error == "superseded"
-        indexer.index_document.assert_not_awaited()
+        await processor.recover()
+        assert processor.queue.qsize() == 1
     finally:
         processor._executor.shutdown(wait=True)
 
@@ -688,19 +759,17 @@ async def test_stale_worker_failure_preserves_newer_indexed_attempt(document_sto
     from mcp_docs.processing.queue import DocumentProcessor, ProcessingStatus, ProcessingTask
 
     doc = document_store.register(sample_text)
-    indexer = AsyncMock()
 
-    @asynccontextmanager
-    async def superseded(**kwargs):
+    async def superseded(*args, **kwargs):
         document_store.update(doc.id, extraction_status=ExtractionStatus.INDEXED)
         raise RuntimeError("superseded")
-        yield
 
-    indexer.collection_operation = superseded
-    extractor = MagicMock()
-    processor = DocumentProcessor(document_store, indexer=indexer, extractor=extractor)
+    indexer = AsyncMock()
+    indexer.index_document.side_effect = superseded
+    processor = DocumentProcessor(document_store, indexer=indexer, require_indexing=True)
     try:
-        result = await processor._process(ProcessingTask(doc.id, sample_text))
+        task = ProcessingTask(doc.id, document_store.mark_queued(doc.id))
+        result = await processor._process(task)
         assert result.status == ProcessingStatus.FAILED
         assert document_store.read(doc.id).extraction_status == ExtractionStatus.INDEXED
         assert document_store.read(doc.id).extraction_error is None

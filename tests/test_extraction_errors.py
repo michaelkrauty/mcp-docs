@@ -13,8 +13,8 @@ from zipfile import ZipFile
 
 import pytest
 
-from mcp_docs.extraction import ContentExtractor, extract_content
-from mcp_docs.models import DocumentType, ExtractionError
+from mcp_docs.extraction import ContentExtractor
+from mcp_docs.models import ExtractionError
 
 
 @pytest.fixture
@@ -90,7 +90,7 @@ class TestCorruptedDocx:
     def test_docx_empty_zip(self, temp_dir: Path) -> None:
         """Handles DOCX that is an empty ZIP."""
         empty_zip = temp_dir / "empty.docx"
-        with ZipFile(empty_zip, 'w') as zf:
+        with ZipFile(empty_zip, 'w'):
             pass  # Create empty ZIP
 
         extractor = ContentExtractor()
@@ -135,7 +135,7 @@ class TestCorruptedPptx:
     def test_pptx_empty_zip(self, temp_dir: Path) -> None:
         """Handles PPTX that is an empty ZIP."""
         empty_zip = temp_dir / "empty.pptx"
-        with ZipFile(empty_zip, 'w') as zf:
+        with ZipFile(empty_zip, 'w'):
             pass
 
         extractor = ContentExtractor()

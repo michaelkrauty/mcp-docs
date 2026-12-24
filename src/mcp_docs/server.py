@@ -1,17 +1,14 @@
 """MCP server for document management with vector search."""
 
-import atexit
 import logging
-from typing import Any
 
-from vector_core import AsyncSingleton, sync_cleanup_wrapper, verify_tools_registered
+from vector_core import verify_tools_registered
 
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
-logger = logging.getLogger(__name__)
 
 # Importing the tools package registers its tools with the shared mcp instance
 from mcp_docs import singletons, tools  # noqa: E402, F401
@@ -37,28 +34,6 @@ EXPECTED_TOOLS = [
     "keyword_search",
 ]
 
-# ============= Cleanup =============
-
-
-def _sync_cleanup() -> None:
-    """Close initialized services on exit."""
-    async_singletons: list[AsyncSingleton[Any]] = [
-        singletons._document_processor,
-        singletons._document_scanner,
-        singletons._document_indexer,
-        singletons._search_engine,
-    ]
-    if any(s.is_initialized for s in async_singletons):
-        sync_cleanup_wrapper(singletons.cleanup_async_resources, async_singletons)
-    singletons.cleanup_sync_resources()
-
-
-# Register cleanup handler
-atexit.register(_sync_cleanup)
-
-
-# ============= Main =============
-
 
 def main() -> None:
     """Run the MCP server."""
@@ -68,8 +43,11 @@ def main() -> None:
     # Verify all expected tools are registered (catches silent import failures)
     verify_tools_registered(mcp, EXPECTED_TOOLS, "mcp-docs")
 
-    # Run the server - cleanup is handled by atexit.register(_sync_cleanup)
-    mcp.run()
+    # The lifespan closes the async services on the serving event loop.
+    try:
+        mcp.run()
+    finally:
+        singletons.cleanup_sync_resources()
 
 
 if __name__ == "__main__":

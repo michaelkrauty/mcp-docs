@@ -8,8 +8,6 @@ These tests verify the core incremental indexing logic:
 
 from uuid import uuid4
 
-import pytest
-
 from mcp_docs.indexing.chunker import DocumentChunker
 from mcp_docs.indexing.indexer import DOCS_CODEBASE_ID
 from mcp_docs.models import DocumentType

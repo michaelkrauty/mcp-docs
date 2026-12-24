@@ -1,11 +1,14 @@
 """Tests for mcp-docs server module."""
 
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
+
+from mcp_docs.models import DocumentRoot, ExtractionStatus
 
 
 class TestServerImports:
@@ -160,7 +163,7 @@ class TestRegisterDocument:
     @pytest.mark.asyncio
     async def test_register_document_file_not_found(self) -> None:
         """Test registration fails for non-existent file."""
-        from mcp_docs.tools.documents import register_document
+        from mcp_docs.ops.documents import register_document
 
         result = await register_document(path="/nonexistent/file.pdf")
 
@@ -173,12 +176,15 @@ class TestRegisterDocument:
     @pytest.mark.asyncio
     async def test_register_document_unknown_type(self, temp_dir: Path) -> None:
         """Test registration handles unknown file type."""
+        from mcp_docs.ops.documents import register_document
         from mcp_docs.storage.database import DocumentStore
-        from mcp_docs.tools.documents import register_document
 
         # Use a temp DB to avoid polluting the production database
         temp_store = DocumentStore(db_path=temp_dir / "test_register.db")
-        with patch("mcp_docs.tools.documents.get_document_store", return_value=temp_store):
+        with (
+            patch("mcp_docs.singletons.get_document_store", return_value=temp_store),
+            patch("mcp_docs.singletons.get_document_processor", new=AsyncMock()) as processor,
+        ):
             # Create a file with unknown extension
             unknown_file = temp_dir / "test.xyz"
             unknown_file.write_text("test content")
@@ -188,6 +194,7 @@ class TestRegisterDocument:
             # Unknown types are registered with doc_type='unknown'
             assert "error_code" not in result
             assert result["doc_type"] == "unknown"
+            processor.return_value.enqueue.assert_awaited_once()
 
         temp_store.close()
 
@@ -197,7 +204,7 @@ class TestRegisterDocument:
         path, but the Qdrant payloads still carry the old path. The index must be
         synced, or search returns the dead old path while get_document returns
         the new one."""
-        import mcp_docs.tools.documents as documents_mod
+        import mcp_docs.ops.documents as documents_mod
         from mcp_docs.storage.database import DocumentStore, compute_file_hash
 
         store = DocumentStore(db_path=temp_dir / "t.db")
@@ -207,6 +214,7 @@ class TestRegisterDocument:
             b = temp_dir / "b.txt"
             b.write_text("same content")  # same bytes -> same content hash
             doc = store.register(path=a, content_hash=compute_file_hash(a))
+            store.update(doc.id, extraction_status=ExtractionStatus.INDEXED)
 
             indexer = AsyncMock()
             indexer.collection_operation = MagicMock(return_value=AsyncMock())
@@ -215,56 +223,14 @@ class TestRegisterDocument:
                 return indexer
 
             with (
-                patch.object(documents_mod, "get_document_store", return_value=store),
-                patch.object(documents_mod, "get_document_indexer", fake_get_indexer),
+                patch("mcp_docs.singletons.get_document_store", return_value=store),
+                patch("mcp_docs.singletons.get_document_indexer", fake_get_indexer),
             ):
                 result = await documents_mod.register_document(path=str(b))
 
             assert result.get("already_registered") is True
-            indexer.update_document_path_in_index.assert_awaited_once()
-            call = indexer.update_document_path_in_index.await_args
-            assert call.args[0] == doc.id
-            assert call.args[1] == str(b)
-            # Different basename (a.txt -> b.txt): the filename payload is synced
-            # too, and the registry filename tracks the new basename.
-            indexer.update_document_filename_in_index.assert_awaited_once()
+            indexer.relocate_document.assert_awaited_once_with(doc.id, str(a), str(b))
             assert store.read(doc.id).filename == "b.txt"
-        finally:
-            store.close()
-
-    @pytest.mark.asyncio
-    async def test_register_moved_same_basename_syncs_path_only(self, temp_dir: Path) -> None:
-        """A relocation that keeps the basename syncs the path payload but not
-        the filename payload."""
-        import mcp_docs.tools.documents as documents_mod
-        from mcp_docs.storage.database import DocumentStore, compute_file_hash
-
-        store = DocumentStore(db_path=temp_dir / "t.db")
-        try:
-            d1 = temp_dir / "d1"
-            d1.mkdir()
-            a = d1 / "a.txt"
-            a.write_text("content")
-            d2 = temp_dir / "d2"
-            d2.mkdir()
-            b = d2 / "a.txt"
-            b.write_text("content")  # same content, same basename, new dir
-            store.register(path=a, content_hash=compute_file_hash(a))
-
-            indexer = AsyncMock()
-            indexer.collection_operation = MagicMock(return_value=AsyncMock())
-
-            async def fake_get_indexer():
-                return indexer
-
-            with (
-                patch.object(documents_mod, "get_document_store", return_value=store),
-                patch.object(documents_mod, "get_document_indexer", fake_get_indexer),
-            ):
-                await documents_mod.register_document(path=str(b))
-
-            indexer.update_document_path_in_index.assert_awaited_once()
-            indexer.update_document_filename_in_index.assert_not_awaited()
         finally:
             store.close()
 
@@ -272,14 +238,15 @@ class TestRegisterDocument:
     async def test_register_same_path_does_not_sync_index(self, temp_dir: Path) -> None:
         """Re-registering the exact same path leaves the path unchanged, so the
         index is not touched."""
-        import mcp_docs.tools.documents as documents_mod
+        import mcp_docs.ops.documents as documents_mod
         from mcp_docs.storage.database import DocumentStore, compute_file_hash
 
         store = DocumentStore(db_path=temp_dir / "t.db")
         try:
             a = temp_dir / "a.txt"
             a.write_text("content")
-            store.register(path=a, content_hash=compute_file_hash(a))
+            doc = store.register(path=a, content_hash=compute_file_hash(a))
+            store.update(doc.id, extraction_status=ExtractionStatus.INDEXED)
 
             indexer = AsyncMock()
             indexer.collection_operation = MagicMock(return_value=AsyncMock())
@@ -288,13 +255,13 @@ class TestRegisterDocument:
                 return indexer
 
             with (
-                patch.object(documents_mod, "get_document_store", return_value=store),
-                patch.object(documents_mod, "get_document_indexer", fake_get_indexer),
+                patch("mcp_docs.singletons.get_document_store", return_value=store),
+                patch("mcp_docs.singletons.get_document_indexer", fake_get_indexer),
             ):
                 result = await documents_mod.register_document(path=str(a))
 
             assert result.get("already_registered") is True
-            indexer.update_document_path_in_index.assert_not_awaited()
+            indexer.relocate_document.assert_not_awaited()
         finally:
             store.close()
 
@@ -305,17 +272,17 @@ class TestGetDocument:
     @pytest.mark.asyncio
     async def test_get_document_invalid_uuid(self) -> None:
         """Test get_document with invalid UUID."""
-        from mcp_docs.tools.documents import get_document
+        from mcp_docs.ops.documents import get_document
 
         result = await get_document("not-a-valid-uuid")
 
         assert "error_code" in result
-        assert "invalid" in result["message"].lower()
+        assert "not found" in result["message"].lower()
 
     @pytest.mark.asyncio
     async def test_get_document_not_found(self) -> None:
         """Test get_document with non-existent document."""
-        from mcp_docs.tools.documents import get_document
+        from mcp_docs.ops.documents import get_document
 
         result = await get_document("12345678-1234-5678-1234-567812345678")
 
@@ -329,7 +296,7 @@ class TestGetDocumentByHash:
     @pytest.mark.asyncio
     async def test_get_document_by_hash_not_found(self) -> None:
         """Test get_document with non-existent hash."""
-        from mcp_docs.tools.documents import get_document
+        from mcp_docs.ops.documents import get_document
 
         result = await get_document(content_hash="nonexistent_hash_value")
 
@@ -343,17 +310,17 @@ class TestUpdateDocumentTags:
     @pytest.mark.asyncio
     async def test_update_tags_invalid_uuid(self) -> None:
         """Test update_document_tags with invalid UUID."""
-        from mcp_docs.tools.documents import update_document_tags
+        from mcp_docs.ops.documents import update_document_tags
 
         result = await update_document_tags("not-a-uuid", ["tag1", "tag2"])
 
         assert "error_code" in result
-        assert "invalid" in result["message"].lower()
+        assert "not found" in result["message"].lower()
 
     @pytest.mark.asyncio
     async def test_update_tags_not_found(self) -> None:
         """Test update_document_tags with non-existent document."""
-        from mcp_docs.tools.documents import update_document_tags
+        from mcp_docs.ops.documents import update_document_tags
 
         result = await update_document_tags(
             "12345678-1234-5678-1234-567812345678",
@@ -369,8 +336,8 @@ class TestUpdateDocumentTags:
         document's normalized (lowercased) tags."""
         from unittest.mock import AsyncMock, patch
 
+        from mcp_docs.ops import documents as docs_mod
         from mcp_docs.storage.database import DocumentStore
-        from mcp_docs.tools import documents as docs_mod
 
         sample = tmp_path / "doc.txt"
         sample.write_text("content")
@@ -378,8 +345,8 @@ class TestUpdateDocumentTags:
         try:
             doc = store.register(sample)
             with (
-                patch.object(docs_mod, "get_document_store", return_value=store),
-                patch.object(docs_mod, "get_document_indexer") as mock_get_indexer,
+                patch("mcp_docs.singletons.get_document_store", return_value=store),
+                patch("mcp_docs.singletons.get_document_indexer") as mock_get_indexer,
             ):
                 indexer = AsyncMock()
                 indexer.collection_operation = MagicMock(return_value=AsyncMock())
@@ -402,17 +369,17 @@ class TestDeleteDocument:
     @pytest.mark.asyncio
     async def test_delete_document_invalid_uuid(self) -> None:
         """Test delete_document with invalid UUID."""
-        from mcp_docs.tools.documents import delete_document
+        from mcp_docs.ops.documents import delete_document
 
         result = await delete_document("not-a-uuid")
 
         assert "error_code" in result
-        assert "invalid" in result["message"].lower()
+        assert "not found" in result["message"].lower()
 
     @pytest.mark.asyncio
     async def test_delete_document_not_found(self) -> None:
         """Test delete_document with non-existent document."""
-        from mcp_docs.tools.documents import delete_document
+        from mcp_docs.ops.documents import delete_document
 
         result = await delete_document("12345678-1234-5678-1234-567812345678")
 
@@ -459,14 +426,19 @@ class TestRemoveDocumentRootDeletion:
                 return indexer
 
             with (
-                patch.object(roots_mod, "get_document_store", return_value=store),
-                patch.object(roots_mod, "get_document_indexer", fake_get_indexer),
-                patch.object(roots_mod, "get_integrity_manager", return_value=integrity),
+                patch("mcp_docs.singletons.get_document_store", return_value=store),
+                patch("mcp_docs.singletons.get_document_indexer", fake_get_indexer),
+                patch("mcp_docs.singletons.get_integrity_manager", return_value=integrity),
             ):
-                result = await roots_mod.manage_roots(
+                preview = await roots_mod.manage_roots(
                     "remove", str(root_dir), delete_documents=True
                 )
+                indexer.delete_document_index.assert_not_awaited()
+                result = await roots_mod.manage_roots(
+                    "remove", str(root_dir), delete_documents=True, apply=True
+                )
 
+            assert preview["dry_run"] is True and preview["affected_count"] == 2
             assert result["success"] is True
             # The fix: vector-index points are purged for BOTH documents
             # (the bug left these orphaned in Qdrant).
@@ -508,8 +480,8 @@ class TestRemoveDocumentRootDeletion:
                 return indexer
 
             with (
-                patch.object(roots_mod, "get_document_store", return_value=store),
-                patch.object(roots_mod, "get_document_indexer", fake_get_indexer),
+                patch("mcp_docs.singletons.get_document_store", return_value=store),
+                patch("mcp_docs.singletons.get_document_indexer", fake_get_indexer),
             ):
                 result = await roots_mod.manage_roots(
                     "remove", str(root_dir), delete_documents=False
@@ -531,7 +503,7 @@ class TestDeleteDocumentCleanup:
 
     @pytest.mark.asyncio
     async def test_delete_document_purges_index_and_row(self, temp_dir: Path) -> None:
-        import mcp_docs.tools.documents as documents_mod
+        import mcp_docs.ops.documents as documents_mod
         from mcp_docs.storage.database import DocumentStore
 
         store = DocumentStore(db_path=temp_dir / "t.db")
@@ -555,9 +527,9 @@ class TestDeleteDocumentCleanup:
                 return indexer
 
             with (
-                patch.object(documents_mod, "get_document_store", return_value=store),
-                patch.object(documents_mod, "get_document_indexer", fake_get_indexer),
-                patch.object(documents_mod, "get_integrity_manager", return_value=integrity),
+                patch("mcp_docs.singletons.get_document_store", return_value=store),
+                patch("mcp_docs.singletons.get_document_indexer", fake_get_indexer),
+                patch("mcp_docs.singletons.get_integrity_manager", return_value=integrity),
             ):
                 result = await documents_mod.delete_document(str(doc.id))
 
@@ -576,8 +548,8 @@ class TestListDocuments:
     async def test_list_documents_empty(self) -> None:
         """Test list_documents returns empty list when no documents."""
         from mcp_docs import singletons
+        from mcp_docs.ops.documents import list_documents
         from mcp_docs.storage.database import DocumentStore
-        from mcp_docs.tools.documents import list_documents
 
         # Use a fresh temp database
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -589,10 +561,8 @@ class TestListDocuments:
                 temp_store = DocumentStore(db_path=db_path)
                 singletons._document_store.set_instance(temp_store)
 
-                result = await list_documents()
-                assert isinstance(result, list)
                 # Fresh DB should be empty
-                assert len(result) == 0
+                assert await list_documents() == {"results": [], "truncated": False, "notes": []}
             finally:
                 # Close temp store and restore original
                 temp_instance = singletons._document_store.get_if_initialized()
@@ -615,24 +585,23 @@ class TestDocumentRoots:
             name="Test Root",
         )
 
-        assert "error_code" in result
-        assert (
-            "does not exist" in result["message"].lower()
-            or "not found" in result["message"].lower()
-        )
+        assert result.is_error
+        assert result.structured_content["error"]["code"] == "file_not_found"
 
     @pytest.mark.asyncio
     async def test_list_document_roots(self) -> None:
         """Test listing document roots."""
         from mcp_docs.tools.roots import manage_roots
 
-        result = await manage_roots()
+        store = MagicMock()
+        store.list_roots.return_value = [
+            DocumentRoot(path="/a", added_at=datetime.now(), last_scanned=None, file_count=2)
+        ]
+        with patch("mcp_docs.singletons.get_document_store", return_value=store):
+            result = await manage_roots()
 
-        assert isinstance(result, list)
-        # Each root should have expected fields
-        for root in result:
-            assert "path" in root
-            assert "name" in root
+        (root,) = result["results"]
+        assert root["id"] == root["path"] == "/a" and root["file_count"] == 2
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("action", ["add", "remove"])
@@ -640,17 +609,17 @@ class TestDocumentRoots:
         """Adding or removing without a path never touches the registry."""
         from mcp_docs.tools import roots
 
-        with patch.object(roots, "get_document_store", side_effect=AssertionError):
+        with patch("mcp_docs.singletons.get_document_store", side_effect=AssertionError):
             for path in (None, ""):
                 result = await roots.manage_roots(action, path)
-                assert result["error_code"] == "invalid_input"
+                assert result.structured_content["error"]["code"] == "invalid_input"
 
     @pytest.mark.asyncio
     async def test_scan_unknown_root(self) -> None:
         from mcp_docs.tools.roots import manage_roots
 
         result = await manage_roots("scan", "/nonexistent/path")
-        assert result["error_code"] == "not_found"
+        assert result.structured_content["error"]["code"] == "not_found"
 
 
 class TestKeywordSearchValidation:
@@ -664,7 +633,7 @@ class TestKeywordSearchValidation:
     @pytest.mark.asyncio
     async def test_empty_keyword_returns_validation_error(self) -> None:
         """An empty keyword returns a validation error without touching services."""
-        from mcp_docs.tools.search import keyword_search
+        from mcp_docs.ops.search import keyword_search
 
         result = await keyword_search("")
 
@@ -675,9 +644,9 @@ class TestKeywordSearchValidation:
     async def test_no_search_field_returns_validation_error(self) -> None:
         """Disabling both filename and content search returns a validation error
         without initializing the search engine."""
-        from mcp_docs.tools.search import keyword_search
+        from mcp_docs.ops.search import keyword_search
 
-        with patch("mcp_docs.tools.search.get_search_engine", new=AsyncMock()) as mock_get_engine:
+        with patch("mcp_docs.singletons.get_search_engine", new=AsyncMock()) as mock_get_engine:
             result = await keyword_search("term", search_filename=False, search_content=False)
 
         assert result["error_code"] == "validation_failed"
