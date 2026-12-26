@@ -8,6 +8,7 @@ from pathlib import Path
 
 from vector_core.errors import ErrorCode, error_response
 
+from mcp_docs.errors import error_code, error_message
 from mcp_docs.models import Document, DocumentType, ExtractionStatus, SourceChangedError
 from mcp_docs.ops._common import DEFAULT_DEPS, Deps, is_error, resolve_document
 from mcp_docs.settings import settings
@@ -212,6 +213,37 @@ async def index_document_visuals(
     except Exception as e:
         logger.error(f"Failed to index visuals: {e}")
         return error_response(ErrorCode.INTERNAL_ERROR, f"Visual indexing failed: {e}")
+
+
+async def repair_vocabulary(*, apply: bool = False) -> dict:
+    """Preview the stored corpus or replace its contribution without migrating or embedding."""
+    from vector_core import GlobalVocabulary, QdrantStorage
+    from vector_core.storage.embedding_migration import (
+        active_embedding_collection,
+        embedding_collection_lock,
+    )
+
+    from mcp_docs.indexing.vocabulary import recount_vocabulary
+
+    logical_name = settings.collection_name
+    if not logical_name:
+        return error_response(ErrorCode.INVALID_INPUT, "Set --collection or VECTOR_COLLECTION_NAME")
+    try:
+        # Ordinary indexer binding can create or migrate a collection. Only discover it here.
+        async with QdrantStorage() as storage, embedding_collection_lock(storage, logical_name):
+            collection = await active_embedding_collection(storage, logical_name)
+            if collection is None:
+                return error_response(
+                    ErrorCode.COLLECTION_NOT_FOUND, f"No active collection for {logical_name!r}"
+                )
+            # Opening the vocabulary can initialize or upgrade SQLite, even without a write.
+            vocab = GlobalVocabulary.get_instance() if apply else None
+            return await recount_vocabulary(storage, collection, vocab)
+    except Exception as e:
+        return {
+            "error_code": error_code(e),
+            "message": f"Vocabulary repair failed: {error_message(e)}",
+        }
 
 
 async def get_embedding_status() -> dict:

@@ -228,6 +228,102 @@ async def test_document_that_vanishes_before_its_deletion(document_store, sample
     indexer.delete_document_index.assert_not_awaited()
 
 
+async def test_deletion_does_not_forget_a_newer_registration(document_store, sample_text):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from mcp_docs.models import ExtractionStatus
+    from mcp_docs.ops._common import Deps
+    from mcp_docs.ops.documents import delete_document
+    from mcp_docs.storage.database import DocumentStore, compute_file_hash
+
+    doc = document_store.register(sample_text)
+    indexer = AsyncMock()
+    indexer.collection_operation = MagicMock(return_value=AsyncMock())
+    integrity = MagicMock()
+    deps = Deps(
+        get_document_store=lambda: document_store,
+        get_document_indexer=AsyncMock(return_value=indexer),
+        get_integrity_manager=lambda: integrity,
+    )
+
+    async def change_during_deletion(document_id):
+        sample_text.write_text("revised")
+        other = DocumentStore(document_store.db_path)
+        try:
+            other.update(
+                document_id,
+                content_hash=compute_file_hash(sample_text),
+                extraction_status=ExtractionStatus.QUEUED,
+            )
+        finally:
+            other.close()
+
+    indexer.delete_document_index.side_effect = change_during_deletion
+    result = await delete_document(str(doc.id), deps=deps)
+    assert result["error_code"] == "conflict"
+    assert document_store.read(doc.id).content_hash == compute_file_hash(sample_text)
+    integrity.mark_document_deleted.assert_not_called()
+
+
+async def test_root_removal_keeps_newly_registered_documents(document_store, sample_text):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from mcp_docs.ops._common import Deps
+    from mcp_docs.ops.roots import remove_document_root
+
+    root = document_store.add_root(str(sample_text.parent))
+    document_store.register(sample_text, document_root=root.path)
+    indexer = AsyncMock()
+    indexer.collection_operation = MagicMock(return_value=AsyncMock())
+    deps = Deps(
+        get_document_store=lambda: document_store,
+        get_document_indexer=AsyncMock(return_value=indexer),
+        get_integrity_manager=lambda: MagicMock(mark_document_deleted=lambda _: 0),
+    )
+    new = sample_text.with_name("new.txt")
+
+    async def add_during_deletion(document_id):
+        new.write_text("new entry")
+        document_store.register(new, document_root=root.path)
+
+    indexer.delete_document_index.side_effect = add_during_deletion
+    result = await remove_document_root(root.path, delete_documents=True, apply=True, deps=deps)
+    assert result["error_code"] == "conflict"
+    assert result["details"]["documents_left"] == 1
+    assert document_store.get_root(root.path) == root
+    assert document_store.get_by_path(str(new)) is not None
+
+
+async def test_add_root_retries_an_interrupted_first_scan(document_store, tmp_path):
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock, MagicMock
+
+    from mcp_docs.ops._common import Deps
+    from mcp_docs.ops.roots import add_document_root
+    from mcp_docs.scanning import DocumentScanner
+
+    directory = tmp_path / "reports"
+    directory.mkdir()
+    (directory / "report.txt").write_text("report")
+    indexer = MagicMock()
+    indexer.collection_operation.side_effect = [OSError("interrupted"), nullcontext()]
+    processor = AsyncMock()
+    deps = Deps(
+        get_document_store=lambda: document_store,
+        get_document_indexer=AsyncMock(return_value=indexer),
+        get_document_processor=AsyncMock(return_value=processor),
+        get_document_scanner=AsyncMock(return_value=DocumentScanner(document_store)),
+    )
+    first = await add_document_root(str(directory), name="reports", deps=deps)
+    assert "interrupted" in first["scan_error"]
+    added = await add_document_root(str(directory), deps=deps)
+    assert added["already_registered"] and added["name"] == "reports"
+    assert added["scan_result"]["files_new"] == 1
+    again = await add_document_root(str(directory), deps=deps)
+    assert again["file_count"] == 1 and "scan_result" not in again
+    processor.enqueue.assert_awaited_once()
+
+
 async def test_scan_adopts_a_changed_file_registered_on_its_own(document_store, tmp_path):
     from mcp_docs.scanning import DocumentScanner
 

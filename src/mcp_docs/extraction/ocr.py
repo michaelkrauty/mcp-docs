@@ -9,11 +9,12 @@ import math
 import os
 import re
 import tempfile
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, Self
 
+from pydantic import BaseModel, ValidationError
 from vector_core import file_lock
 from vector_core.settings import settings as vector_settings
 
@@ -28,13 +29,42 @@ from mcp_docs.settings import settings
 logger = logging.getLogger(__name__)
 
 
+class _OCRSettings(BaseModel, frozen=True, strict=True, extra="forbid"):
+    """The requested model and effective rendering inputs, never the endpoint URL."""
+
+    vision_model: str
+    dpi: int
+    image_format: Literal["jpeg", "png"]
+    image_max_dimension: int
+    jpeg_quality: int | None
+
+    @classmethod
+    def current(cls) -> Self:
+        jpeg = settings.ocr_image_format.lower() == "jpeg"
+        return cls(
+            vision_model=settings.ocr_vision_model,
+            dpi=settings.ocr_dpi,
+            image_format="jpeg" if jpeg else "png",
+            image_max_dimension=settings.ocr_image_max_dimension,
+            jpeg_quality=settings.ocr_jpeg_quality if jpeg else None,
+        )
+
+    @classmethod
+    def from_saved(cls, value: Any) -> Self | None:
+        """Missing or incomplete settings are unknown, not the current settings."""
+        try:
+            return cls.model_validate(value)
+        except ValidationError:
+            return None
+
+
 class IncompleteOCRError(ExtractionError):
     """OCR left pages that a later attempt may still complete.
 
-    Completed pages are kept as progress, so the next attempt only sends the
-    pages listed in ``failed_pages`` to the vision endpoint. If the progress
-    could not be saved, ``progress_error`` holds the reason and the next
-    attempt starts from the last progress that was saved.
+    Completed pages are kept as progress, so only ``failed_pages`` need to be
+    retried unless a settings refresh is requested. If progress could not be
+    saved, ``progress_error`` holds the reason and the next attempt starts
+    from the last progress that was saved.
     """
 
     def __init__(
@@ -98,7 +128,22 @@ def _get_cache_path(cache_key: str) -> Path:
     return _get_cache_dir() / f"{cache_key}.json"
 
 
-def _load_from_cache(cache_key: str) -> ExtractedContent | None:
+@dataclass
+class _OCRResult:
+    content: ExtractedContent
+    # Cache bookkeeping, not per-page rendering settings or document metadata.
+    page_limit: int | None
+    page_starts: list[int] | None
+
+    def covers(self, limit: int) -> bool:
+        """A result shorter than its limit reached the end of the PDF."""
+        count = self.content.page_count or 0
+        return count == limit or (
+            count < limit and isinstance(self.page_limit, int) and count < self.page_limit
+        )
+
+
+def _load_from_cache(cache_key: str) -> _OCRResult | None:
     """Load OCR result from cache if available."""
     cache_path = _get_cache_path(cache_key)
     if not cache_path.exists():
@@ -108,29 +153,40 @@ def _load_from_cache(cache_key: str) -> ExtractedContent | None:
         with open(cache_path) as f:
             data = json.load(f)
 
+        metadata = data.get("metadata", {})
+        if "ocr_settings" not in metadata:
+            # Legacy summaries described the final pass, not necessarily the
+            # pages it reused. Keep the text without claiming its provenance.
+            metadata.pop("ocr_model", None)
+            metadata.pop("ocr_dpi", None)
+            metadata["ocr_settings"] = None
         logger.info(f"Loaded OCR result from cache: {cache_key[:12]}...")
-        return ExtractedContent(
+        content = ExtractedContent(
             text=data["text"],
             title=data.get("title"),
             page_count=data.get("page_count", 0),
             word_count=data.get("word_count", 0),
-            metadata=data.get("metadata", {}),
+            metadata=metadata,
         )
+        return _OCRResult(content, data.get("page_limit"), data.get("page_starts"))
     except Exception as e:
         logger.warning(f"Failed to load OCR cache {cache_key}: {e}")
         return None
 
 
-def _save_to_cache(cache_key: str, result: ExtractedContent) -> bool:
+def _save_to_cache(cache_key: str, entry: _OCRResult) -> bool:
     """Save OCR result to cache. Returns whether it was saved."""
     cache_path = _get_cache_path(cache_key)
     try:
+        result = entry.content
         data = {
             "text": result.text,
             "title": result.title,
             "page_count": result.page_count,
             "word_count": result.word_count,
             "metadata": result.metadata,
+            "page_limit": entry.page_limit,
+            "page_starts": entry.page_starts,
         }
         _write_json_atomic(cache_path, data)
         logger.debug(f"Saved OCR result to cache: {cache_key[:12]}...")
@@ -156,16 +212,59 @@ def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
 # Per-page progress
 # ---------------------------------------------------------------------------
 
-_PROGRESS_VERSION = 1
+_PROGRESS_VERSION = 2
+
+
+def _read_page_settings(data: dict[str, Any], page_count: int) -> dict[int, _OCRSettings | None]:
+    """Expand a result or progress record into per-page settings."""
+    pages = range(1, page_count + 1)
+    by_page = data.get("ocr_page_settings")
+    if isinstance(by_page, dict):
+        return {page: _OCRSettings.from_saved(by_page.get(str(page))) for page in pages}
+    return dict.fromkeys(pages, _OCRSettings.from_saved(data.get("ocr_settings")))
 
 
 @dataclass
 class _OCRProgress:
     """Per-page OCR state of a document whose OCR has not completed."""
 
-    page_count: int
+    page_count: int  # requested prefix; saved work can extend beyond a reduced limit
     pages: dict[int, str] = field(default_factory=dict)  # completed page text
     attempts: dict[int, int] = field(default_factory=dict)  # failures charged to a page
+    page_settings: dict[int, _OCRSettings | None] = field(default_factory=dict)
+
+    @property
+    def saved_page_count(self) -> int:
+        return max([self.page_count, *self.pages, *self.attempts])
+
+    def keep_matching(self, profile: _OCRSettings) -> None:
+        """Reuse only matching text and attempt budgets during a refresh."""
+        for page in self.pages.keys() | self.attempts.keys():
+            if page <= self.page_count and self.page_settings.get(page) != profile:
+                self.pages.pop(page, None)
+                self.attempts.pop(page, None)
+        # A shorter prefix can consist entirely of exhausted placeholders.
+        # Like an all-failed document, that must not become a permanent hit.
+        if self.saved_page_count > self.page_count and all(
+            self.attempts.get(page, 0) >= _max_page_attempts()
+            for page in range(1, self.page_count + 1)
+        ):
+            for page in range(1, self.page_count + 1):
+                self.attempts.pop(page, None)
+
+    def settings_metadata(self, page_count: int) -> dict[str, Any]:
+        """Store common settings once, or give each page its own provenance."""
+        profiles = [self.page_settings.get(page) for page in range(1, page_count + 1)]
+        common = self.page_settings.get(1)
+        if all(profile == common for profile in profiles):
+            return {"ocr_settings": common.model_dump() if common else None}
+        return {
+            "ocr_settings": None,
+            "ocr_page_settings": {
+                str(page): profile.model_dump() if profile else None
+                for page, profile in enumerate(profiles, 1)
+            },
+        }
 
     def pending(self, max_attempts: int) -> list[int]:
         """Pages that are neither complete nor out of attempts."""
@@ -175,30 +274,36 @@ class _OCRProgress:
             if page not in self.pages and self.attempts.get(page, 0) < max_attempts
         ]
 
-    def record(self, page: int, outcome: str | VisionOCRError) -> None:
+    def record(self, page: int, outcome: str | VisionOCRError, profile: _OCRSettings) -> None:
         if isinstance(outcome, str):
             self.pages[page] = outcome
             self.attempts.pop(page, None)
+            self.page_settings[page] = profile
         elif not isinstance(outcome, VisionOCRUnavailableError):
             # An outage says nothing about the page, so only other failures
-            # use up its attempts.
-            self.attempts[page] = self.attempts.get(page, 0) + 1
+            # use up its attempts. A shared budget has no single profile.
+            spent = self.attempts.get(page, 0)
+            self.page_settings[page] = (
+                profile if not spent or self.page_settings.get(page) == profile else None
+            )
+            self.attempts[page] = spent + 1
+        elif page not in self.attempts:
+            self.page_settings[page] = profile
 
-    def to_content(self, *, exhausted: bool) -> ExtractedContent:
+    def to_result(self, *, exhausted: bool, page_limit: int | None = None) -> _OCRResult:
         """Merge pages, with a placeholder for each page that has no text."""
         page_numbers = range(1, self.page_count + 1)
         failed_pages = [page for page in page_numbers if page not in self.pages]
-        full_text = _merge_pages(
+        full_text, page_starts = _merge_pages(
             [self.pages.get(page, _failed_placeholder(page)) for page in page_numbers]
         )
         word_count = len(full_text.split()) if full_text else 0
 
-        metadata: dict[str, Any] = {
-            "ocr_method": "vision_llm",
-            "ocr_dpi": settings.ocr_dpi,
-        }
-        if settings.ocr_vision_model:
-            metadata["ocr_model"] = settings.ocr_vision_model
+        metadata = {"ocr_method": "vision_llm", **self.settings_metadata(self.page_count)}
+        if common := metadata["ocr_settings"]:
+            metadata["ocr_dpi"] = common["dpi"]
+            if common["vision_model"]:
+                metadata["ocr_model"] = common["vision_model"]
         if failed_pages:
             metadata["ocr_failed_pages"] = failed_pages
             if exhausted:
@@ -211,13 +316,14 @@ class _OCRProgress:
             f"OCR complete: {word_count} words from {self.page_count} pages "
             f"({len(failed_pages)} failed)"
         )
-        return ExtractedContent(
+        content = ExtractedContent(
             text=full_text,
             title=None,
             page_count=self.page_count,
             word_count=word_count,
             metadata=metadata,
         )
+        return _OCRResult(content, page_limit, page_starts)
 
 
 def _get_progress_path(cache_key: str) -> Path:
@@ -225,13 +331,15 @@ def _get_progress_path(cache_key: str) -> Path:
 
 
 def _load_progress(cache_key: str, page_count: int) -> _OCRProgress | None:
-    """Load saved progress for this file, if it matches the current page count."""
+    """Reuse progress for the overlap between the saved and requested page ranges."""
     path = _get_progress_path(cache_key)
     if not path.exists():
         return None
     try:
         data = json.loads(path.read_text())
-        if data.get("version") != _PROGRESS_VERSION or data.get("page_count") != page_count:
+        version = data.get("version")
+        saved_count = data.get("page_count")
+        if version not in (1, _PROGRESS_VERSION) or not isinstance(saved_count, int):
             return None
         pages = {int(page): text for page, text in data["pages"].items()}
         attempts = {int(page): int(count) for page, count in data["attempts"].items()}
@@ -239,11 +347,12 @@ def _load_progress(cache_key: str, page_count: int) -> _OCRProgress | None:
         logger.warning(f"Ignoring unreadable OCR progress {cache_key[:12]}...: {e}")
         return None
     if not all(isinstance(text, str) for text in pages.values()) or not all(
-        1 <= page <= page_count for page in (*pages, *attempts)
+        1 <= page <= saved_count for page in (*pages, *attempts)
     ):
         logger.warning(f"Ignoring inconsistent OCR progress {cache_key[:12]}...")
         return None
-    return _OCRProgress(page_count, pages, attempts)
+    profiles = _read_page_settings(data, saved_count) if version == _PROGRESS_VERSION else {}
+    return _OCRProgress(page_count, pages, attempts, profiles)
 
 
 def _save_progress(cache_key: str, progress: _OCRProgress) -> None:
@@ -252,11 +361,13 @@ def _save_progress(cache_key: str, progress: _OCRProgress) -> None:
     Raises:
         OSError: If the progress file cannot be written
     """
+    saved_count = progress.saved_page_count
     _write_json_atomic(
         _get_progress_path(cache_key),
         {
             "version": _PROGRESS_VERSION,
-            "page_count": progress.page_count,
+            "page_count": saved_count,
+            **progress.settings_metadata(saved_count),
             "pages": {str(page): text for page, text in sorted(progress.pages.items())},
             "attempts": {str(page): n for page, n in sorted(progress.attempts.items())},
         },
@@ -273,38 +384,35 @@ def _remove_progress(cache_key: str) -> None:
 _PAGE_HEADER = re.compile(r"^--- Page (\d+) ---\n\n", re.MULTILINE)
 
 
-def _progress_from_cached(cached: ExtractedContent | None, page_count: int) -> _OCRProgress | None:
-    """Recover completed pages from a cached result that has failed pages.
-
-    Older versions cached partial results, and a result whose failed pages
-    were given up on under a lower attempt limit is resumed once the limit is
-    raised. The text is the ``_merge_pages`` output, so completed pages can be
-    split back out. Anything that does not parse exactly returns None, and
-    every page is OCR'd again.
-    """
-    if cached is None or cached.page_count != page_count:
-        return None
-    failed = cached.metadata.get("ocr_failed_pages")
-    if not isinstance(failed, list) or not all(isinstance(page, int) for page in failed):
-        return None
-    failed_pages = set(failed)
-    if not failed_pages or not failed_pages <= set(range(1, page_count + 1)):
-        return None
-    spent = cached.metadata.get("ocr_failed_page_attempts")
-    progress = _OCRProgress(page_count)
-    if isinstance(spent, int):
-        progress.attempts = dict.fromkeys(failed_pages, spent)
+def _cached_page_bodies(entry: _OCRResult) -> dict[int, str] | None:
+    """Invert _merge_pages, allowing for quoted page headers in the OCR text."""
+    text = entry.content.text
+    page_count = entry.content.page_count or 0
     if page_count == 1:
-        # A single page is stored without a header, and that page failed.
-        return progress
+        return {1: text}
+    if not text:
+        return {}
 
-    text = cached.text
-    headers = list(_PAGE_HEADER.finditer(text))
+    if entry.page_starts is None:
+        # Older caches have no offsets. Only accept recognizable merged text.
+        headers = list(_PAGE_HEADER.finditer(text))
+    else:
+        if not isinstance(entry.page_starts, list):
+            return None
+        headers = []
+        for start in entry.page_starts:
+            if not isinstance(start, int) or not 0 <= start < len(text):
+                return None
+            header = _PAGE_HEADER.match(text, start)
+            if header is None:
+                return None
+            headers.append(header)
     numbers = [int(header.group(1)) for header in headers]
     if (
         not headers
         or headers[0].start() != 0
         or numbers != sorted(set(numbers))
+        or numbers[0] < 1
         or numbers[-1] > page_count
     ):
         return None
@@ -319,14 +427,32 @@ def _progress_from_cached(cached: ExtractedContent | None, page_count: int) -> _
         else:
             body = text[header.end() :]
         bodies[numbers[index]] = body
+    return bodies
 
-    for page in range(1, page_count + 1):
-        if page in failed_pages:
-            if bodies.get(page) != _failed_placeholder(page):
-                return None
-        else:
-            # _merge_pages omits a page whose OCR text was empty.
-            progress.pages[page] = bodies.get(page, "")
+
+def _progress_from_cached(entry: _OCRResult | None, page_count: int) -> _OCRProgress | None:
+    """Recover the requested prefix of a complete or partially failed result."""
+    if entry is None or not entry.content.page_count:
+        return None
+    cached = entry.content
+    failed = cached.metadata.get("ocr_failed_pages", [])
+    if not isinstance(failed, list) or not all(isinstance(page, int) for page in failed):
+        return None
+    bodies = _cached_page_bodies(entry)
+    if bodies is None or any(bodies.get(page) != _failed_placeholder(page) for page in failed):
+        return None
+
+    saved_count = entry.content.page_count
+    failed_pages = set(failed)
+    profiles = _read_page_settings(cached.metadata, saved_count)
+    progress = _OCRProgress(page_count, page_settings=profiles)
+    spent = cached.metadata.get("ocr_failed_page_attempts")
+    if isinstance(spent, int):
+        progress.attempts = dict.fromkeys(failed_pages, spent)
+    # _merge_pages omits a page whose OCR text was empty.
+    progress.pages = {
+        page: bodies.get(page, "") for page in range(1, saved_count + 1) if page not in failed_pages
+    }
     return progress
 
 
@@ -334,10 +460,11 @@ def _progress_from_cached(cached: ExtractedContent | None, page_count: int) -> _
 # Image conversion
 # ---------------------------------------------------------------------------
 
-def _prepare_image(img: Any, max_dim: int, use_jpeg: bool, jpeg_quality: int) -> bytes:
+def _prepare_image(img: Any, profile: _OCRSettings) -> bytes:
     """Resize image if needed and convert to compressed bytes. Lazy-imports PIL."""
     from PIL import Image as PILImage
 
+    max_dim = profile.image_max_dimension
     width, height = img.size
     if width > max_dim or height > max_dim:
         if width > height:
@@ -350,10 +477,10 @@ def _prepare_image(img: Any, max_dim: int, use_jpeg: bool, jpeg_quality: int) ->
         img = img.resize((new_width, new_height), PILImage.Resampling.LANCZOS)
 
     buffer = io.BytesIO()
-    if use_jpeg:
+    if profile.image_format == "jpeg":
         if img.mode in ("RGBA", "LA", "P"):
             img = img.convert("RGB")
-        img.save(buffer, format="JPEG", quality=jpeg_quality)
+        img.save(buffer, format="JPEG", quality=profile.jpeg_quality)
     else:
         img.save(buffer, format="PNG", optimize=True)
 
@@ -406,7 +533,9 @@ def _page_runs(pages: Iterable[int], batch_size: int) -> Iterator[tuple[int, int
         yield run[0], run[-1]
 
 
-def _render_pages(path: Path, pages: Iterable[int], batch_size: int = 20) -> dict[int, bytes]:
+def _render_pages(
+    path: Path, pages: Iterable[int], batch_size: int = 20, *, profile: _OCRSettings | None = None
+) -> dict[int, bytes]:
     """
     Render the given 1-based pages to compressed image bytes.
 
@@ -416,9 +545,7 @@ def _render_pages(path: Path, pages: Iterable[int], batch_size: int = 20) -> dic
     out of the result, and the caller charges it as a failed attempt.
     """
     convert_from_path = _pdf2image().convert_from_path
-    use_jpeg = settings.ocr_image_format.lower() == "jpeg"
-    max_dim = settings.ocr_image_max_dimension
-    jpeg_quality = settings.ocr_jpeg_quality
+    profile = profile or _OCRSettings.current()
     images: dict[int, bytes] = {}
 
     def render(first: int, last: int) -> list[Any] | None:
@@ -429,7 +556,7 @@ def _render_pages(path: Path, pages: Iterable[int], batch_size: int = 20) -> dic
             return list(
                 convert_from_path(
                     str(path),
-                    dpi=settings.ocr_dpi,
+                    dpi=profile.dpi,
                     first_page=first,
                     last_page=last,
                     fmt="png",
@@ -441,7 +568,7 @@ def _render_pages(path: Path, pages: Iterable[int], batch_size: int = 20) -> dic
             return None
 
     def prepare(page: int, img: Any) -> None:
-        images[page] = _prepare_image(img, max_dim, use_jpeg, jpeg_quality)
+        images[page] = _prepare_image(img, profile)
         logger.debug(f"Prepared page {page}: {len(images[page]) / 1024:.1f}KB")
 
     for first, last in _page_runs(sorted(pages), batch_size):
@@ -469,20 +596,22 @@ def _render_pages(path: Path, pages: Iterable[int], batch_size: int = 20) -> dic
 # OCR extraction
 # ---------------------------------------------------------------------------
 
-async def _ocr_pages(images: dict[int, bytes]) -> dict[int, str | VisionOCRError]:
-    """OCR page images concurrently (up to ocr_concurrency at once).
+async def _ocr_pages(
+    path: Path, pages: Sequence[int], profile: _OCRSettings
+) -> dict[int, str | VisionOCRError]:
+    """Render and OCR pages using one snapshot of the model and image settings.
 
-    Returns each page's text, or the error its vision request raised.
+    Returns each page's text, or the error rendering or reading that page.
     """
-    client = VisionOCRClient()
+    images = _render_pages(path, pages, profile=profile)
+    client = VisionOCRClient(model=profile.vision_model)
     semaphore = asyncio.Semaphore(settings.ocr_concurrency)
-    image_format = "jpeg" if settings.ocr_image_format.lower() == "jpeg" else "png"
 
     async def ocr_page(page_num: int, image_bytes: bytes) -> tuple[int, str | VisionOCRError]:
         async with semaphore:
             try:
                 text = await client.ocr_image(
-                    image_bytes, page_num=page_num, image_format=image_format
+                    image_bytes, page_num=page_num, image_format=profile.image_format
                 )
                 return page_num, text
             except VisionOCRError as e:
@@ -493,7 +622,14 @@ async def _ocr_pages(images: dict[int, bytes]) -> dict[int, str | VisionOCRError
         results = await asyncio.gather(*(ocr_page(n, img) for n, img in images.items()))
     finally:
         await client.close()
-    return dict(results)
+    outcomes = dict(results)
+    for page in pages:
+        if page not in images:
+            # Charge the page so a render that keeps coming back short
+            # cannot keep the document retrying forever.
+            logger.warning(f"Page {page} of {path.name} was not rendered")
+            outcomes[page] = VisionOCRError(f"Page {page} was not rendered")
+    return outcomes
 
 
 async def extract_scanned_pdf(path: Path) -> ExtractedContent:
@@ -515,10 +651,11 @@ async def extract_scanned_pdf(path: Path) -> ExtractedContent:
     logger.info(f"Starting vision LLM OCR for: {path.name}")
     page_count = _count_pages(path)
     progress = _OCRProgress(page_count)
-    outcomes = await _ocr_pages(_render_pages(path, range(1, page_count + 1)))
+    profile = _OCRSettings.current()
+    outcomes = await _ocr_pages(path, range(1, page_count + 1), profile)
     for page, outcome in outcomes.items():
-        progress.record(page, outcome)
-    return progress.to_content(exhausted=False)
+        progress.record(page, outcome, profile)
+    return progress.to_result(exhausted=False).content
 
 
 def _all_pages_failed(result: ExtractedContent) -> bool:
@@ -561,6 +698,10 @@ async def _extract_with_cache(path: Path) -> ExtractedContent:
     A page is given up on, keeping its placeholder, after ocr_max_page_attempts
     failures charged to it; endpoint outages are not charged.
 
+    By default, keep prior work across model and rendering changes. With
+    ocr_refresh_on_settings_change, apply the current page limit and reuse
+    only matching pages of results or progress. Legacy settings are unknown.
+
     Blocks while another extraction of the same file, in this process or
     another, is running; callers run this on its own loop in a worker thread.
 
@@ -584,31 +725,43 @@ async def _extract_with_cache(path: Path) -> ExtractedContent:
 
 async def _resume_ocr(path: Path, cache_key: str) -> ExtractedContent:
     """Body of _extract_with_cache, run while holding the file's cache lock."""
+    profile = _OCRSettings.current()
+    refresh = settings.ocr_refresh_on_settings_change
+    page_limit = settings.ocr_max_pages
     cached = _load_from_cache(cache_key)
-    if cached is not None and _is_final(cached):
-        return cached
+    if cached is not None and _is_final(cached.content):
+        if not refresh:
+            return cached.content
+        if cached.covers(page_limit):
+            if _OCRSettings.from_saved(cached.content.metadata.get("ocr_settings")) == profile:
+                return cached.content
+        elif (cached.content.page_count or 0) > page_limit:
+            # Serve a matching shorter prefix without discarding the rest.
+            prefix = _progress_from_cached(cached, page_limit)
+            if prefix is not None:
+                prefix.keep_matching(profile)
+                if not prefix.pending(_max_page_attempts()):
+                    return prefix.to_result(exhausted=True).content
 
     logger.info(f"Starting vision LLM OCR for: {path.name}")
     page_count = _count_pages(path)
-    progress = (
-        _load_progress(cache_key, page_count)
-        or _progress_from_cached(cached, page_count)
-        or _OCRProgress(page_count)
-    )
+    saved = _load_progress(cache_key, page_count)
+    progress = saved or _progress_from_cached(cached, page_count) or _OCRProgress(page_count)
+    if refresh:
+        progress.keep_matching(profile)
+        # An interrupted refresh for a different model can coexist with a
+        # still-useful result. Prefer newer matching progress when both exist.
+        if saved is not None and (previous := _progress_from_cached(cached, page_count)):
+            for page, text in previous.pages.items():
+                if page not in progress.pages and previous.page_settings.get(page) == profile:
+                    progress.record(page, text, profile)
 
     max_attempts = _max_page_attempts()
     pending = progress.pending(max_attempts)
     if pending:
-        images = _render_pages(path, pending)
-        outcomes = await _ocr_pages(images)
-        for page in pending:
-            if page not in images:
-                # Charge the page so a render that keeps coming back short
-                # cannot keep the document retrying forever.
-                logger.warning(f"Page {page} of {path.name} was not rendered")
-                outcomes[page] = VisionOCRError(f"Page {page} was not rendered")
+        outcomes = await _ocr_pages(path, pending, profile)
         for page, outcome in outcomes.items():
-            progress.record(page, outcome)
+            progress.record(page, outcome, profile)
 
     remaining = progress.pending(max_attempts)
     if remaining:
@@ -619,17 +772,24 @@ async def _resume_ocr(path: Path, cache_key: str) -> ExtractedContent:
             raise IncompleteOCRError(path.name, remaining, page_count, e) from e
         raise IncompleteOCRError(path.name, remaining, page_count)
 
-    result = progress.to_content(exhausted=True)
+    entry = progress.to_result(exhausted=True, page_limit=page_limit)
+    result = entry.content
     # Do not cache a result in which every page failed: it is never accepted
     # as document content, and serving it from the cache would stop OCR from
     # being retried until the file's mtime changes.
+    has_later_pages = progress.saved_page_count > page_count
     if _all_pages_failed(result):
+        if not has_later_pages:
+            _remove_progress(cache_key)
+        return result
+    if (
+        _save_to_cache(cache_key, entry)
+        and "ocr_failed_pages" not in result.metadata
+        and not has_later_pages
+    ):
         _remove_progress(cache_key)
         return result
-    if _save_to_cache(cache_key, result) and "ocr_failed_pages" not in result.metadata:
-        _remove_progress(cache_key)
-        return result
-    # Keep the finished progress. If the result was not cached, the next
+    # Preserve work outside the requested prefix. If the result was not cached, the next
     # attempt caches it without sending any page again, and if pages were
     # given up on, a raised attempt limit resumes them from here instead of
     # parsing page text back out of the merged result.
@@ -662,18 +822,22 @@ def extract_scanned_pdf_sync(path: Path) -> ExtractedContent:
         return pool.submit(asyncio.run, _extract_with_cache(path)).result()
 
 
-def _merge_pages(page_texts: list[str]) -> str:
-    """Merge OCR results from multiple pages."""
+def _merge_pages(page_texts: Sequence[str | None]) -> tuple[str, list[int]]:
+    """Merge pages and retain real header offsets without duplicating the text."""
     if not page_texts:
-        return ""
+        return "", []
 
     if len(page_texts) == 1:
-        return (page_texts[0] or "").strip()
+        return (page_texts[0] or "").strip(), []
 
     parts = []
+    starts = []
+    offset = 0
     for i, text in enumerate(page_texts, 1):
         stripped = (text or "").strip()
         if stripped:
+            starts.append(offset)
             parts.append(f"--- Page {i} ---\n\n{stripped}")
+            offset += len(parts[-1]) + 2  # separator before the next nonempty page
 
-    return "\n\n".join(parts)
+    return "\n\n".join(parts), starts

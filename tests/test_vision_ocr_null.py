@@ -17,9 +17,10 @@ from mcp_docs.extraction.vision_client import VisionOCRClient
 
 def test_merge_pages_tolerates_none_page():
     """A page whose OCR content was None must not crash the merge."""
-    assert _merge_pages([None]) == ""
-    merged = _merge_pages([None, "real text", None])
-    assert "real text" in merged
+    assert _merge_pages([None]) == ("", [])
+    merged, offsets = _merge_pages([None, "real text", None, "more text"])
+    assert merged == "--- Page 2 ---\n\nreal text\n\n--- Page 4 ---\n\nmore text"
+    assert offsets == [0, merged.index("--- Page 4 ---")]
 
 
 class _Resp:

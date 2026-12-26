@@ -418,6 +418,18 @@ def test_wrong_configuration_is_a_usage_error(tmp_path):
         assert expected in error["message"] and "9999" not in error["message"]
 
 
+def test_keyword_fallback_notice(monkeypatch, capsys):
+    result = make_list_envelope([{"path": "report"}], notes=["Searched by keyword only."])
+    monkeypatch.setattr(search, "search_documents", AsyncMock(return_value=result))
+    assert run(capsys, "search", "report", "--files") == (
+        0,
+        "report\n",
+        "docs: Searched by keyword only.\n",
+    )
+    assert run(capsys, "search", "report", "--files", "-q") == (0, "report\n", "")
+    assert run_json(capsys, "search", "report") == (0, result, "")
+
+
 def test_empty_and_truncated_lists_say_so(monkeypatch, capsys, isolated, tmp_path):
     assert run(capsys, "ls") == (0, "", "docs: no results\n")
     assert run(capsys, "ls", "-q") == (0, "", "")
@@ -933,6 +945,7 @@ def test_scan_processes_the_rest_of_a_root(monkeypatch, isolated, indexer, tmp_p
     code, out, _ = run_json(capsys, "root", "scan", str(root))
     assert code == 1 and out["error"]["code"] == "incomplete"
     details = out["error"]["details"]
+    assert details["complete"] is False
     assert details["files_new"] == 2 and len(details["errors"]) == 1
     (broken,) = details["processing_errors"]
     assert str(root / "broken.docx") in broken and str(root / "secret.txt") in details["errors"][0]

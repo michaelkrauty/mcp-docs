@@ -30,8 +30,10 @@ from mcp_docs.extraction.vision_client import (
 )
 from mcp_docs.models import ExtractedContent, ExtractionError
 from mcp_docs.processing.queue import _is_permanent_failure
+from mcp_docs.settings import DocsSettings
 
 PDF = Path("scanned.pdf")
+ORIGINAL_COUNT_PAGES = ocr_mod._count_pages
 ORIGINAL_RENDER_PAGES = ocr_mod._render_pages
 
 
@@ -69,12 +71,13 @@ class FakeVision:
 def vision(tmp_path, monkeypatch):
     fake = FakeVision(page_count=3)
     monkeypatch.setattr(ocr_mod.settings, "ocr_cache_enabled", True)
+    monkeypatch.setattr(ocr_mod.settings, "ocr_refresh_on_settings_change", False)
     monkeypatch.setattr(ocr_mod.settings, "ocr_max_page_attempts", 3)
     monkeypatch.setattr(ocr_mod, "_get_cache_dir", lambda: tmp_path)
     monkeypatch.setattr(ocr_mod, "_get_cache_key", lambda path: "key")
     monkeypatch.setattr(ocr_mod, "_count_pages", lambda path: fake.page_count)
 
-    def render(path, pages):
+    def render(path, pages, *, profile):
         fake.rendered.append(list(pages))
         return {page: f"image {page}".encode() for page in pages}
 
@@ -108,6 +111,307 @@ def full_cache(tmp_path: Path) -> Path:
 
 def progress_file(tmp_path: Path) -> Path:
     return tmp_path / "key.progress.json"
+
+
+@pytest.fixture
+def profile(monkeypatch):
+    inputs = {
+        "vision_model": "first",
+        "dpi": 180,
+        "image_format": "jpeg",
+        "image_max_dimension": 1200,
+        "jpeg_quality": 80,
+    }
+    for name, value in inputs.items():
+        monkeypatch.setattr(ocr_mod.settings, f"ocr_{name}", value)
+    return inputs
+
+
+def test_refresh_is_opt_in(monkeypatch):
+    monkeypatch.delenv("DOCS_OCR_REFRESH_ON_SETTINGS_CHANGE", raising=False)
+    assert not DocsSettings().ocr_refresh_on_settings_change
+    monkeypatch.setenv("DOCS_OCR_REFRESH_ON_SETTINGS_CHANGE", "true")
+    assert DocsSettings().ocr_refresh_on_settings_change
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("vision_model", "second"),
+        ("dpi", 240),
+        ("image_format", "png"),
+        ("image_max_dimension", 1600),
+        ("jpeg_quality", 95),
+    ],
+)
+def test_cache_reuses_original_settings_unless_refresh_requested(
+    vision, profile, monkeypatch, name, value
+):
+    original = extract()
+    assert original.metadata["ocr_settings"] == profile
+    assert original.metadata["ocr_dpi"] == 180
+    assert original.metadata["ocr_model"] == "first"
+    assert "ocr_page_settings" not in original.metadata
+
+    monkeypatch.setattr(ocr_mod.settings, f"ocr_{name}", value)
+    vision.sent.clear()
+    assert extract() == original
+    assert vision.sent == []
+
+    monkeypatch.setattr(ocr_mod.settings, "ocr_refresh_on_settings_change", True)
+    updated = extract()
+    expected = {**profile, name: value}
+    if name == "image_format":
+        expected["jpeg_quality"] = None
+    assert updated.metadata["ocr_settings"] == expected
+    assert vision.sent == [1, 2, 3]
+    vision.sent.clear()
+    assert extract() == updated
+    assert vision.sent == []
+
+
+def test_refresh_compares_effective_inputs_not_operational_settings(vision, monkeypatch):
+    monkeypatch.setattr(ocr_mod.settings, "ocr_refresh_on_settings_change", True)
+    monkeypatch.setattr(ocr_mod.settings, "ocr_image_format", "PNG")
+    monkeypatch.setattr(ocr_mod.settings, "ocr_vision_model", "")
+    original = extract()
+    assert original.metadata["ocr_settings"]["image_format"] == "png"
+    assert original.metadata["ocr_settings"]["jpeg_quality"] is None
+    assert "ocr_model" not in original.metadata
+    monkeypatch.setattr(ocr_mod.settings, "ocr_image_format", "png")
+    monkeypatch.setattr(ocr_mod.settings, "ocr_jpeg_quality", 10)
+    monkeypatch.setattr(ocr_mod.settings, "ocr_timeout", 450)
+    monkeypatch.setattr(ocr_mod.settings, "ocr_concurrency", 2)
+    vision.sent.clear()
+    assert extract() == original
+    assert vision.sent == []
+
+
+def test_resume_records_per_page_settings_without_endpoint_details(
+    vision, profile, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        ocr_mod.settings, "ocr_vision_url", "https://user:example@vision.invalid/?key=example"
+    )
+    vision.fail(2, timeout(2))
+    vision.fail(3, outage(), outage())
+    with pytest.raises(IncompleteOCRError):
+        extract()
+    saved = progress_file(tmp_path).read_text()
+    assert json.loads(saved)["ocr_settings"] == profile
+    assert "example" not in saved and "vision.invalid" not in saved
+
+    monkeypatch.setattr(ocr_mod.settings, "ocr_vision_model", "second")
+    monkeypatch.setattr(ocr_mod.settings, "ocr_dpi", 240)
+    second = {**profile, "vision_model": "second", "dpi": 240}
+    with pytest.raises(IncompleteOCRError):
+        extract()
+    saved = json.loads(progress_file(tmp_path).read_text())
+    assert saved["ocr_page_settings"]["1"] == profile
+    assert saved["ocr_page_settings"]["2"] == second
+    result = extract()
+    assert vision.rendered == [[1, 2, 3], [2, 3], [3]]
+    assert result.metadata["ocr_settings"] is None
+    assert result.metadata["ocr_page_settings"] == {"1": profile, "2": second, "3": second}
+    assert "ocr_dpi" not in result.metadata and "ocr_model" not in result.metadata
+    cached = full_cache(tmp_path).read_text()
+    assert "example" not in cached and "vision.invalid" not in cached
+    assert extract() == result
+    assert len(vision.rendered) == 3
+
+    # Mixed results written before selection and boundary data were added.
+    old = json.loads(cached)
+    del old["page_limit"], old["page_starts"]
+    full_cache(tmp_path).write_text(json.dumps(old))
+    monkeypatch.setattr(ocr_mod.settings, "ocr_refresh_on_settings_change", True)
+    assert extract().metadata["ocr_settings"] == second
+    assert vision.rendered[-1] == [1]
+
+
+@pytest.mark.parametrize("text", ["saved text", "", "a quote\n\n--- Page 1 ---\n\nmore text"])
+def test_refresh_retries_only_stale_pages_of_a_completed_mixed_cache(
+    vision, profile, tmp_path, monkeypatch, text
+):
+    vision.page_count = 2
+    vision.fail(2, timeout(2))
+    with pytest.raises(IncompleteOCRError):
+        extract()
+    monkeypatch.setattr(ocr_mod.settings, "ocr_vision_model", "second")
+    vision.texts[2] = text
+    mixed = extract()
+    assert not progress_file(tmp_path).exists()
+
+    monkeypatch.setattr(ocr_mod.settings, "ocr_refresh_on_settings_change", True)
+    vision.fail(1, timeout(1))
+    vision.texts[2] = "unexpected replacement"
+    with pytest.raises(IncompleteOCRError):
+        extract()
+    assert vision.rendered[-1] == [1]
+    assert json.loads(full_cache(tmp_path).read_text())["text"] == mixed.text
+
+    vision.texts[1] = "updated"
+    result = extract()
+    assert vision.rendered == [[1, 2], [2], [1], [1]]
+    assert result.text == mixed.text.replace("text of page 1", "updated")
+    assert result.metadata["ocr_settings"] == {**profile, "vision_model": "second"}
+    assert not progress_file(tmp_path).exists()
+
+
+@pytest.fixture
+def pdfinfo(vision, monkeypatch):
+    calls = []
+
+    class FakePdf2image:
+        @staticmethod
+        def pdfinfo_from_path(path, timeout):
+            calls.append(path)
+            return {"Pages": vision.page_count}
+
+    monkeypatch.setattr(ocr_mod, "_count_pages", ORIGINAL_COUNT_PAGES)
+    monkeypatch.setattr(ocr_mod, "_pdf2image", lambda: FakePdf2image)
+    return calls
+
+
+def test_refresh_changes_page_selection_without_repeating_ocr(
+    vision, profile, pdfinfo, monkeypatch
+):
+    monkeypatch.setattr(ocr_mod.settings, "ocr_refresh_on_settings_change", True)
+    monkeypatch.setattr(ocr_mod.settings, "ocr_max_pages", 1)
+    first = extract()
+    assert first.text == "text of page 1"
+    assert extract() == first
+    assert len(pdfinfo) == 1
+
+    monkeypatch.setattr(ocr_mod.settings, "ocr_max_pages", 3)
+    full = extract()
+    assert full.page_count == 3
+    assert full.metadata["ocr_settings"] == first.metadata["ocr_settings"] == profile
+    assert full.text.count("text of page") == 3
+    assert vision.rendered == [[1], [2, 3]]
+    counted = len(pdfinfo)
+    assert extract() == full
+    assert len(pdfinfo) == counted
+
+    monkeypatch.setattr(ocr_mod.settings, "ocr_max_pages", 1)
+    assert extract().text == first.text
+    monkeypatch.setattr(ocr_mod.settings, "ocr_max_pages", 3)
+    assert extract() == full
+    assert vision.rendered == [[1], [2, 3]]
+
+
+def test_page_limit_refresh_is_opt_in_and_resumes_failed_expansion(vision, pdfinfo, monkeypatch):
+    monkeypatch.setattr(ocr_mod.settings, "ocr_max_pages", 1)
+    original = extract()
+    monkeypatch.setattr(ocr_mod.settings, "ocr_max_pages", 3)
+    assert extract() == original
+    assert len(pdfinfo) == 1
+
+    monkeypatch.setattr(ocr_mod.settings, "ocr_refresh_on_settings_change", True)
+    vision.fail(2, timeout(2))
+    with pytest.raises(IncompleteOCRError):
+        extract()
+    assert extract().page_count == 3
+    assert vision.rendered == [[1], [2, 3], [2]]
+
+
+def test_raising_page_limit_keeps_matching_progress(vision, pdfinfo, monkeypatch):
+    monkeypatch.setattr(ocr_mod.settings, "ocr_refresh_on_settings_change", True)
+    monkeypatch.setattr(ocr_mod.settings, "ocr_max_pages", 2)
+    vision.fail(2, timeout(2))
+    with pytest.raises(IncompleteOCRError):
+        extract()
+    monkeypatch.setattr(ocr_mod.settings, "ocr_max_pages", 3)
+    assert extract().page_count == 3
+    assert vision.rendered == [[1, 2], [2, 3]]
+
+
+def test_temporary_page_limit_does_not_discard_later_progress(vision, pdfinfo, monkeypatch):
+    monkeypatch.setattr(ocr_mod.settings, "ocr_refresh_on_settings_change", True)
+    monkeypatch.setattr(ocr_mod.settings, "ocr_max_pages", 3)
+    vision.fail(2, timeout(2))
+    with pytest.raises(IncompleteOCRError):
+        extract()
+    monkeypatch.setattr(ocr_mod.settings, "ocr_max_pages", 1)
+    assert extract().text == "text of page 1"
+    monkeypatch.setattr(ocr_mod.settings, "ocr_max_pages", 3)
+    assert extract().page_count == 3
+    assert vision.rendered == [[1, 2, 3], [2]]
+
+
+def test_smaller_selection_cannot_permanently_cache_only_failures(vision, pdfinfo, monkeypatch):
+    monkeypatch.setattr(ocr_mod.settings, "ocr_refresh_on_settings_change", True)
+    monkeypatch.setattr(ocr_mod.settings, "ocr_max_page_attempts", 1)
+    vision.fail(1, timeout(1))
+    assert extract().metadata["ocr_failed_pages"] == [1]
+    monkeypatch.setattr(ocr_mod.settings, "ocr_max_pages", 1)
+    assert extract().text == "text of page 1"
+    assert vision.rendered == [[1, 2, 3], [1]]
+
+
+def test_stale_refresh_progress_does_not_hide_matching_cached_pages(
+    vision, profile, pdfinfo, monkeypatch
+):
+    monkeypatch.setattr(ocr_mod.settings, "ocr_max_pages", 2)
+    extract()
+    monkeypatch.setattr(ocr_mod.settings, "ocr_refresh_on_settings_change", True)
+    monkeypatch.setattr(ocr_mod.settings, "ocr_vision_model", "second")
+    vision.fail(2, timeout(2))
+    with pytest.raises(IncompleteOCRError):
+        extract()
+    monkeypatch.setattr(ocr_mod.settings, "ocr_vision_model", profile["vision_model"])
+    monkeypatch.setattr(ocr_mod.settings, "ocr_max_pages", 3)
+    assert extract().page_count == 3
+    assert vision.rendered == [[1, 2], [1, 2], [3]]
+
+
+def test_refresh_resumes_matching_progress_despite_an_older_complete_cache(
+    vision, profile, tmp_path, monkeypatch
+):
+    extract()
+    monkeypatch.setattr(ocr_mod.settings, "ocr_refresh_on_settings_change", True)
+    monkeypatch.setattr(ocr_mod.settings, "ocr_dpi", 240)
+    vision.fail(2, timeout(2))
+    with pytest.raises(IncompleteOCRError):
+        extract()
+    assert json.loads(full_cache(tmp_path).read_text())["metadata"]["ocr_settings"] == profile
+    assert extract().metadata["ocr_settings"] == {**profile, "dpi": 240}
+    assert vision.rendered == [[1, 2, 3], [1, 2, 3], [2]]
+
+
+def test_refresh_keeps_matching_pages_and_resets_stale_attempts(vision, profile, monkeypatch):
+    vision.fail(2, timeout(2))
+    vision.fail(3, timeout(3), timeout(3), timeout(3))
+    with pytest.raises(IncompleteOCRError):
+        extract()
+    monkeypatch.setattr(ocr_mod.settings, "ocr_dpi", 240)
+    with pytest.raises(IncompleteOCRError):
+        extract()
+    monkeypatch.setattr(ocr_mod.settings, "ocr_refresh_on_settings_change", True)
+    with pytest.raises(IncompleteOCRError):
+        extract()
+    assert extract().metadata["ocr_settings"] == {**profile, "dpi": 240}
+    assert vision.rendered == [[1, 2, 3], [2, 3], [1, 3], [3]]
+
+
+@pytest.mark.parametrize("cache_enabled", [True, False])
+def test_one_pass_uses_the_same_settings_for_render_request_and_result(
+    vision, profile, monkeypatch, cache_enabled
+):
+    monkeypatch.setattr(ocr_mod.settings, "ocr_cache_enabled", cache_enabled)
+
+    def render(path, pages, *, profile):
+        monkeypatch.setattr(ocr_mod.settings, "ocr_vision_model", "second")
+        monkeypatch.setattr(ocr_mod.settings, "ocr_image_format", "png")
+        monkeypatch.setattr(ocr_mod.settings, "ocr_dpi", 240)
+        return {page: str(profile.dpi).encode() for page in pages}
+
+    async def read(self, image_bytes, page_num, image_format):
+        assert (image_bytes, self.model, image_format) == (b"180", "first", "jpeg")
+        return "page text"
+
+    monkeypatch.setattr(ocr_mod, "_render_pages", render)
+    monkeypatch.setattr(VisionOCRClient, "ocr_image", read)
+    assert extract().metadata["ocr_settings"] == profile
 
 
 def test_partial_failure_raises_retryable_error_and_is_not_cached(vision, tmp_path):
@@ -252,7 +556,7 @@ def test_concurrent_extractions_of_the_same_file_take_turns(vision, tmp_path, mo
 
 
 def test_a_page_the_renderer_skips_is_charged(vision, tmp_path, monkeypatch):
-    def render_without_page_2(path, pages):
+    def render_without_page_2(path, pages, *, profile):
         vision.rendered.append(list(pages))
         return {page: f"image {page}".encode() for page in pages if page != 2}
 
@@ -269,7 +573,7 @@ def test_a_page_the_renderer_skips_is_charged(vision, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("progress_kept", [True, False])
 def test_raising_the_attempt_limit_resumes_pages_that_were_given_up_on(
-    vision, tmp_path, monkeypatch, progress_kept
+    vision, tmp_path, monkeypatch, progress_kept, profile
 ):
     vision.fail(2, *[timeout(2)] * 4)
     for _ in range(2):
@@ -287,12 +591,18 @@ def test_raising_the_attempt_limit_resumes_pages_that_were_given_up_on(
 
     # Page 2 has used 3 attempts, so a limit of 5 leaves it two more.
     monkeypatch.setattr(ocr_mod.settings, "ocr_max_page_attempts", 5)
+    monkeypatch.setattr(ocr_mod.settings, "ocr_dpi", 240)
     with pytest.raises(IncompleteOCRError):
         extract()
     result = extract()
 
     assert vision.sent == [2, 2]
     assert "ocr_failed_pages" not in result.metadata
+    assert result.metadata["ocr_page_settings"] == {
+        "1": profile,
+        "2": {**profile, "dpi": 240},
+        "3": profile,
+    }
     assert "text of page 1" in result.text and "text of page 2" in result.text
     assert not progress_file(tmp_path).exists()
 
@@ -344,7 +654,7 @@ def legacy_entry(tmp_path: Path, text: str, failed: list[int], page_count: int =
     )
 
 
-def test_legacy_partial_cache_entry_keeps_its_completed_pages(vision, tmp_path):
+def test_legacy_partial_cache_entry_keeps_its_completed_pages(vision, tmp_path, profile):
     legacy_entry(
         tmp_path,
         "--- Page 1 ---\n\nold page one\n\n"
@@ -362,6 +672,8 @@ def test_legacy_partial_cache_entry_keeps_its_completed_pages(vision, tmp_path):
         "--- Page 3 ---\n\nold page three"
     )
     assert "ocr_failed_pages" not in json.loads(full_cache(tmp_path).read_text())["metadata"]
+    assert result.metadata["ocr_page_settings"] == {"1": None, "2": profile, "3": None}
+    assert "ocr_dpi" not in result.metadata and "ocr_model" not in result.metadata
 
 
 def test_legacy_entry_keeps_pages_whose_ocr_text_was_empty(vision, tmp_path):
@@ -410,11 +722,43 @@ def test_legacy_all_failed_entry_is_ocred_again(vision, tmp_path):
     assert json.loads(full_cache(tmp_path).read_text())["text"] == result.text
 
 
-def test_complete_legacy_entry_is_still_a_cache_hit(vision, tmp_path):
+def test_complete_legacy_entry_is_reused_as_unknown_until_refresh(
+    vision, tmp_path, profile, monkeypatch
+):
     legacy_entry(tmp_path, "--- Page 1 ---\n\ndone", failed=[])
+    data = json.loads(full_cache(tmp_path).read_text())
+    data["metadata"].update(ocr_model="first", ocr_dpi=180)
+    full_cache(tmp_path).write_text(json.dumps(data))
 
-    assert extract().text == "--- Page 1 ---\n\ndone"
+    result = extract()
+    assert result.text == "--- Page 1 ---\n\ndone"
+    assert result.metadata["ocr_settings"] is None
+    assert "ocr_dpi" not in result.metadata and "ocr_model" not in result.metadata
     assert vision.sent == []
+    monkeypatch.setattr(ocr_mod.settings, "ocr_refresh_on_settings_change", True)
+    assert extract().metadata["ocr_settings"] == profile
+    assert vision.sent == [1, 2, 3]
+
+
+@pytest.mark.parametrize("refresh", [False, True])
+def test_legacy_progress_has_unknown_settings(vision, tmp_path, profile, monkeypatch, refresh):
+    legacy = {
+        "version": 1,
+        "page_count": 3,
+        "pages": {"1": "old", "3": ""},
+        "attempts": {"2": 1},
+    }
+    progress_file(tmp_path).write_text(json.dumps(legacy))
+    monkeypatch.setattr(ocr_mod.settings, "ocr_refresh_on_settings_change", refresh)
+    result = extract()
+    if refresh:
+        assert vision.sent == [1, 2, 3]
+        assert result.metadata["ocr_settings"] == profile
+    else:
+        assert vision.sent == [2]
+        assert "old" in result.text
+        assert result.metadata["ocr_page_settings"] == {"1": None, "2": profile, "3": None}
+        assert "ocr_dpi" not in result.metadata and "ocr_model" not in result.metadata
 
 
 def test_without_a_cache_one_pass_keeps_failed_page_placeholders(vision, monkeypatch):

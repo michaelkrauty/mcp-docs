@@ -3,7 +3,6 @@
 import asyncio
 import hashlib
 import logging
-from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime
 from functools import partial
@@ -37,7 +36,6 @@ from vector_core.embeddings.media import (
 from vector_core.embeddings.sparse import SparseVector
 from vector_core.errors import CircuitBreakerOpenError
 from vector_core.indexing.points import sparse_to_qdrant
-from vector_core.storage import sparse_indices
 from vector_core.storage.embedding_fragments import (
     FRAGMENT_KEY,
     fragment_marker,
@@ -52,6 +50,12 @@ from mcp_docs.errors import error_message
 from mcp_docs.extraction.extractor import extract_content
 from mcp_docs.indexing.chunker import chunk_document
 from mcp_docs.indexing.visuals import media_store, render_visuals, visual_pages
+from mcp_docs.indexing.vocabulary import (
+    DOCS_CODEBASE_ID,
+    TEXT_POINT_TYPES,
+    recount_vocabulary,
+    stored_tokens,
+)
 from mcp_docs.models import (
     Document,
     DocumentChunk,
@@ -68,15 +72,12 @@ from mcp_docs.storage.database import DocumentStore, DocumentVisual
 
 logger = logging.getLogger(__name__)
 
-# Codebase ID for GlobalVocabulary registration
-DOCS_CODEBASE_ID = "docs"
 SOURCE_LAYOUT_VERSION = 2
 # Someone may be waiting for a single document, or for the collection lock while
 # its summary is refreshed, so writing one gives up on an unavailable embedding
 # service after this many seconds. index_all() keeps the longer default, to
 # outlast a backend restart.
 SINGLE_WRITE_RETRY_TIMEOUT = 30.0
-TEXT_POINT_TYPES = ["document", "doc_chunk"]
 NO_SPARSE = SparseVector(indices=[], values=[])
 VISUAL_FILTER = FieldCondition(key="modality", match=MatchValue(value="visual"))
 
@@ -203,21 +204,10 @@ class DocumentIndexer(EmbeddingCollection):
         assert self.storage is not None  # set by _ensure_components
         assert self.global_vocab is not None
         stored: dict[str, set[str]] = {}
-        async for record in self.storage.scroll_records(
-            self.collection_name,
-            [
-                FieldCondition(key="document_id", match=MatchValue(value=str(document_id))),
-                FieldCondition(key="type", match=MatchAny(any=TEXT_POINT_TYPES)),
-            ],
-            payload_fields=["type", "content", FRAGMENT_KEY],
-            with_vectors=["sparse"],
+        async for _, point_type, tokens in stored_tokens(
+            self.storage, self.collection_name, self.global_vocab, [str(document_id)]
         ):
-            payload = record.payload or {}
-            tokens = stored.setdefault(payload["type"], set())
-            if not is_derived_fragment(payload):
-                tokens |= self.global_vocab.registered_tokens(
-                    payload.get("content") or "", sparse_indices(record)
-                )
+            stored.setdefault(point_type, set()).update(tokens)
         return stored
 
     async def _indexed_token_set(self, document_id: UUID) -> tuple[bool, set[str]]:
@@ -239,8 +229,7 @@ class DocumentIndexer(EmbeddingCollection):
 
         Indexing must not fail because the shared vocabulary database was busy:
         a missed delta degrades ranking, while a raised error would lose the
-        document. ``index_all(force=True)`` rebuilds the contribution from
-        scratch and repairs any drift.
+        document. ``docs repair-vocabulary --apply`` repairs any drift.
         """
         if not added_tokens and not removed_tokens and not net_doc_change:
             return True
@@ -305,7 +294,7 @@ class DocumentIndexer(EmbeddingCollection):
         except Exception as e:
             logger.warning(
                 f"Could not read back document {document_id} to repair its vocabulary "
-                f"contribution, which index_all(force=True) rebuilds: {e}"
+                f"contribution, which 'docs repair-vocabulary --apply' rebuilds: {e}"
             )
             return
         self._update_vocabulary(
@@ -319,15 +308,8 @@ class DocumentIndexer(EmbeddingCollection):
 
         Unlike a missed delta, a failure is raised, as this is what repairs those.
         """
-        assert self.global_vocab is not None
-        frequencies: Counter[str] = Counter()
-        indexed = 0
-        for document in self.document_store.iter_all():
-            is_indexed, tokens = await self._indexed_token_set(document.id)
-            if is_indexed:
-                frequencies.update(tokens)
-                indexed += 1
-        self.global_vocab.register_codebase_frequencies(DOCS_CODEBASE_ID, frequencies, indexed)
+        assert self.storage is not None and self.global_vocab is not None
+        await recount_vocabulary(self.storage, self.collection_name, self.global_vocab)
 
     async def index_document(
         self,
@@ -838,13 +820,21 @@ class DocumentIndexer(EmbeddingCollection):
             )
         except Exception as e:
             try:
-                still_indexed, _ = await self._indexed_token_set(document_id)
+                # A fragment or visual can outlive its canonical text points.
+                # It is searchable even though it contributes no vocabulary.
+                survivor = await self.storage.scroll_points(
+                    self.collection_name,
+                    [FieldCondition(key="document_id", match=MatchValue(value=str(document_id)))],
+                    payload_fields=["document_id"],
+                    limit=1,
+                    max_results=1,
+                )
             except Exception as read_error:
                 logger.warning(
                     f"Could not confirm whether document {document_id} was deleted: {read_error}"
                 )
-                still_indexed = True
-            if still_indexed:
+                raise IndexDeletionError(error_message(e)) from e
+            if survivor:
                 raise IndexDeletionError(error_message(e)) from e
 
     async def _refresh_indexed_summary(self, document: Document) -> None:

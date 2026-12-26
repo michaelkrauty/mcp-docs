@@ -8,7 +8,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
-from mcp_docs.models import Document, DocumentRoot, DocumentStatus, ExtractionStatus
+from mcp_docs.models import (
+    Document,
+    DocumentRoot,
+    DocumentStatus,
+    ExtractionStatus,
+    SourceChangedError,
+)
 from mcp_docs.settings import settings
 from mcp_docs.storage.database import DocumentStore, compute_file_hash
 
@@ -148,7 +154,7 @@ class DocumentScanner:
 
     async def _retire(
         self, document: Document, result: ScanResult, delete_callback: DeleteCallback | None
-    ) -> None:
+    ) -> bool:
         """Give up a document whose file is gone, or has a content with another document.
 
         If it cannot be removed from the index, it stays as it is, for the next scan. So
@@ -156,8 +162,10 @@ class DocumentScanner:
         """
         if delete_callback:
             await delete_callback(document.id)
-        if self.document_store.mark_deleted(document):
-            result.files_deleted += 1
+        if not self.document_store.mark_deleted(document):
+            return False
+        result.files_deleted += 1
+        return True
 
     def is_supported(self, path: Path) -> bool:
         """Check if file extension is supported."""
@@ -219,6 +227,7 @@ class DocumentScanner:
         *,
         tags: list[str] | None = None,
         take_over_copies: bool = False,
+        allow_index_changes: bool = True,
     ) -> list[UUID]:
         """
         Make the registry agree with a file.
@@ -241,6 +250,7 @@ class DocumentScanner:
             relocate_callback: As for scan_root
             tags: Tags for a new document
             take_over_copies: Let the document of a copied file move here, too
+            allow_index_changes: False for registration without the collection lock
 
         Returns:
             IDs of the documents that now have to be processed
@@ -253,6 +263,8 @@ class DocumentScanner:
         while files:
             place, (content_hash, document_root) = next(reversed(files.items()))
             owner = store.get_by_hash(content_hash)
+            if not allow_index_changes and owner is not None and owner.path != place:
+                raise SourceChangedError("Another document now has this content")
             is_copy = False
             if (
                 owner is not None
@@ -261,7 +273,7 @@ class DocumentScanner:
             ):
                 try:
                     present = compute_file_hash(Path(owner.path))
-                except OSError:
+                except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
                     present = None
                 if present is not None and present != content_hash:
                     files[owner.path] = present, owner.document_root
@@ -271,13 +283,17 @@ class DocumentScanner:
 
             document = owner or store.get_by_path(place)
             if document is None:
-                document = store.register(Path(place), content_hash, document_root, tags)
+                document = store.register(
+                    Path(place), content_hash, document_root, tags, allow_move=False
+                )
                 result.files_new += 1
                 pending.append(document.id)
                 continue
 
             for other_id in store.list_present(place):
                 if other_id != document.id and (other := store.read(other_id)):
+                    if not allow_index_changes:
+                        raise SourceChangedError("Another document now has this path")
                     await self._retire(other, result, delete_callback)
             if is_copy:
                 logger.info(f"{place} is a copy of {document.path}")
@@ -296,6 +312,8 @@ class DocumentScanner:
                     document_root=document_root,
                     status=DocumentStatus.MODIFIED,
                     extraction_status=ExtractionStatus.QUEUED,
+                    extraction_error=None,
+                    expected=document,
                 )
                 result.files_modified += 1
                 pending.append(document.id)
@@ -318,25 +336,33 @@ class DocumentScanner:
             # The former name must not stay in the index if this is cut short.
             is_indexed = document.extraction_status == ExtractionStatus.INDEXED
             attempt = store.start_indexing(document) if relocate and is_indexed else None
-            store.update(
-                document.id,
-                path=place,
-                filename=Path(place).name,
-                document_root=document_root,
-                status=DocumentStatus.ACTIVE,
-                extraction_status=ExtractionStatus.QUEUED if restored else None,
-            )
-            if relocate is None:
-                continue
             try:
-                await relocate(document.id, document.path, place)
-                if attempt is not None:
-                    store.complete_indexing(document, attempt)
-            except Exception as e:
-                logger.warning(f"Could not rename {place} in the index, which queues it again: {e}")
-                store.update(document.id, extraction_status=ExtractionStatus.QUEUED)
-                if document.id not in pending:
-                    pending.append(document.id)
+                updated = store.update(
+                    document.id,
+                    path=place,
+                    filename=Path(place).name,
+                    document_root=document_root,
+                    status=DocumentStatus.ACTIVE,
+                    extraction_status=ExtractionStatus.QUEUED if restored else None,
+                    expected=document,
+                )
+                if relocate is None:
+                    continue
+                try:
+                    await relocate(document.id, document.path, place)
+                    if attempt is not None:
+                        store.complete_indexing(updated, attempt)
+                except Exception as e:
+                    error = f"Could not rename {place} in the index: {e}"
+                    logger.warning(error)
+                    # Unfinished documents already have a submission or an active
+                    # worker. Retry an indexed one only if we still own the move.
+                    if attempt is not None and store.end_processing_attempt(
+                        document.id, attempt, ExtractionStatus.QUEUED
+                    ):
+                        pending.append(document.id)
+                    elif len(result.errors) < MAX_ERRORS:
+                        result.errors.append(error)
             finally:
                 if attempt is not None:
                     store.release_attempt(document.id, attempt)
@@ -429,17 +455,9 @@ class DocumentScanner:
 
         # Scan directory
         try:
+            root_stat = root_path.stat()
             files_processed = 0
             for file_path in _iter_files():
-                # Enforce file limit to prevent DoS
-                if files_processed >= MAX_FILES_PER_ROOT:
-                    result.complete = False
-                    if len(result.errors) < MAX_ERRORS:
-                        result.errors.append(
-                            f"File limit reached ({MAX_FILES_PER_ROOT}), stopping scan"
-                        )
-                    break
-
                 # Skip directories
                 if not file_path.is_file():
                     continue
@@ -469,12 +487,21 @@ class DocumentScanner:
 
                 # Security: validate path is within root (prevents path traversal)
                 if not self._is_safe_path(file_path, root_path):
+                    result.complete = False
                     result.files_skipped += 1
                     if len(result.errors) < MAX_ERRORS:
                         result.errors.append(
                             f"Skipped unsafe path: {file_path}"
                         )
                     continue
+
+                if files_processed >= MAX_FILES_PER_ROOT:
+                    result.complete = False
+                    if len(result.errors) < MAX_ERRORS:
+                        result.errors.append(
+                            f"File limit reached ({MAX_FILES_PER_ROOT}), stopping scan"
+                        )
+                    break
 
                 files_processed += 1
                 result.files_found += 1
@@ -496,8 +523,14 @@ class DocumentScanner:
                             await enqueue_callback(document_id, file_path)
 
                 except Exception as e:
+                    # An unreadable file could be the new name of any missing
+                    # document. Keep the baseline until a scan can identify it.
+                    result.complete = False
                     if len(result.errors) < MAX_ERRORS:
                         result.errors.append(f"Error processing {file_path}: {e}")
+
+            if not os.path.samestat(root_stat, root_path.stat()):
+                raise OSError(f"Root changed during scan: {root_path}")
 
         except Exception as e:
             result.complete = False
@@ -517,7 +550,11 @@ class DocumentScanner:
                 if path_str in seen_paths:
                     continue
                 document = self.document_store.read(summary.id)
-                if document is None or document.path != path_str:
+                if (
+                    document is None
+                    or document.path != path_str
+                    or document.document_root != root.path
+                ):
                     continue  # This scan has found it under a new name.
                 path = Path(path_str)
                 # A file that needs a document after all, and the hash of its content
@@ -537,8 +574,8 @@ class DocumentScanner:
                         found = copy, document.content_hash
                     else:
                         was_missing = not path.is_file()
-                        await self._retire(document, result, delete_callback)
-                        if was_missing and path.is_file():  # It has returned meanwhile.
+                        retired = await self._retire(document, result, delete_callback)
+                        if retired and was_missing and path.is_file():  # It has returned meanwhile.
                             found = path, compute_file_hash(path)
                     if found:
                         pending = await self.reconcile(
@@ -555,14 +592,13 @@ class DocumentScanner:
                 except Exception as e:
                     if len(result.errors) < MAX_ERRORS:
                         result.errors.append(f"Failed to delete index for {path_str}: {e}")
-        elif len(result.errors) < MAX_ERRORS:
-            result.errors.append(
-                "Scan incomplete; skipped deletion reconciliation to avoid "
-                "removing documents that were not visited this scan"
-            )
+        elif existing_docs and result.errors:
+            # The skipped deletion pass is a consequence, not another failure.
+            result.errors[0] += ". Scan incomplete; skipped deletion reconciliation"
 
-        # Update last scan time
-        self.document_store.update_root_scan(root.path, result.files_found)
+        # A partial file count must not replace the last complete scan.
+        if result.complete and not result.errors:
+            self.document_store.update_root_scan(root.path, result.files_found)
 
         return result
 

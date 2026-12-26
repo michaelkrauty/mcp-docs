@@ -9,6 +9,8 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from qdrant_client.models import Filter, MatchPhrase, MatchValue
+from vector_core.embeddings.sparse import SparseVector
+from vector_core.errors import EmbeddingUnavailableError
 
 from mcp_docs.ops._common import Deps
 from mcp_docs.ops.documents import get_document
@@ -181,6 +183,55 @@ class TestSearchDocuments:
         assert (await search(limit=2))["truncated"] is False
         result = await search(limit=1)
         assert len(result["results"]) == 1 and result["truncated"] is True
+
+    @pytest.mark.parametrize("during_binding", [False, True])
+    async def test_outage_preserves_filters_grouping_and_limit(self, monkeypatch, during_binding):
+        engine, deps = engine_for()
+        outage = EmbeddingUnavailableError("https://example.invalid", 1)
+        engine.embedder.embed_single_cached.side_effect = outage
+        if during_binding:
+            monkeypatch.setattr(
+                "mcp_docs.embedding.ensure_embedding_collection", AsyncMock(side_effect=outage)
+            )
+        active = AsyncMock(return_value="published")
+        monkeypatch.setattr("mcp_docs.search.engine.active_embedding_collection", active)
+        engine.global_vocab.vectorize_query.return_value = SparseVector(indices=[12], values=[0.2])
+        engine._searcher = AsyncMock(sparse_weight=0.8)
+        engine._searcher.search.return_value = [
+            SimpleNamespace(score=0.9, payload=document(name, "report" + FILLER * 20)[1])
+            for name in ("a.txt", "b.txt")
+        ]
+        found = await search_documents(
+            "report", limit=1, doc_type="txt", tags=[" Work "], include_chunks=False, deps=deps
+        )
+        active.assert_awaited_once_with(engine.storage, "docs")
+        request = engine._searcher.search.await_args.kwargs
+        assert request["collection"] == "published" and request["limit"] == 2
+        assert request["dense_weight"] == 0 and request["sparse_query"].indices == [12]
+        assert request["group_by"] == "document_id"
+        assert [(f.key, f.match.value) for f in request["filter_conditions"][-2:]] == [
+            ("doc_type", "txt"), ("tags", "work")
+        ]
+        assert found["truncated"] and "keyword only" in found["notes"][0]
+        assert len(found["results"]) == 1 and found["results"][0]["truncated"]
+
+    @pytest.mark.parametrize("reason", ["visual", "no terms", "no collection", "disabled"])
+    async def test_outage_without_a_keyword_fallback_remains_an_error(self, monkeypatch, reason):
+        engine, deps = engine_for()
+        engine.embedder.supports_modality = MagicMock(return_value=True)
+        engine.embedder.embed_single_cached.side_effect = EmbeddingUnavailableError("unused", 1)
+        terms = [] if reason == "no terms" else [1]
+        engine.global_vocab.vectorize_query.return_value.indices = terms
+        engine._searcher = AsyncMock(sparse_weight=0 if reason == "disabled" else 1)
+        monkeypatch.setattr(
+            "mcp_docs.search.engine.active_embedding_collection",
+            AsyncMock(return_value=None if reason == "no collection" else "published"),
+        )
+        with pytest.raises(EmbeddingUnavailableError):
+            await search_documents(
+                "report", modality="visual" if reason == "visual" else "text", deps=deps
+            )
+        engine._searcher.search.assert_not_awaited()
 
 
 class TestKeywordSearch:

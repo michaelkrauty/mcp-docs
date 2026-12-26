@@ -18,7 +18,7 @@ Supports stateless MCP `2026-07-28` requests and legacy MCP clients from the sam
 Requires [vector-core](https://github.com/michaelkrauty/vector-core).
 
 ```bash
-pip install git+https://github.com/michaelkrauty/vector-core.git@v2.0.0
+pip install git+https://github.com/michaelkrauty/vector-core.git@v2.0.1
 pip install git+https://github.com/michaelkrauty/mcp-docs.git
 ```
 
@@ -59,6 +59,7 @@ docs status --json
 | `docs rm TARGET...` | Unregister documents, keeping their files |
 | `docs root [ls\|add\|rm\|scan]` | Manage scanned directories |
 | `docs index TARGET` or `--all` | Reindex documents, or only their images with `--visuals` |
+| `docs repair-vocabulary` | Count indexed documents and text points. Add `--apply` to rebuild their keyword statistics. |
 | `docs status` | Show embedding, queue and visual status |
 | `docs mcp`, `docs skill` | Start the MCP server, print the bundled guide |
 
@@ -66,7 +67,13 @@ A `TARGET` is a document ID or the path of a registered file. `ls` also answers 
 
 Search and `grep` results show an excerpt of up to 800 characters around the match, with the length of the whole passage in `content_chars`. `--full` prints whole passages, which can hold 80,000 characters each. `docs show TARGET --chunks` prints the beginnings of the first 10 chunks; page through the rest with `--chunk-offset` and `--chunk-limit`, and add `--full` for their complete text.
 
+If the embedding service is unavailable, text queries can still rank passages by their indexed keywords. The CLI reports the fallback on stderr. JSON and MCP results describe it in `notes`. This requires a published index, matching vocabulary terms and a nonzero sparse weight. Image queries and `--modality visual` still require the embedding service.
+
+If keyword statistics have drifted after an interrupted update, preview `docs repair-vocabulary` on the collection used for indexing. `docs repair-vocabulary --apply` replaces the documents' contribution to the shared vocabulary from stored text points, including documents still searchable while queued for a refresh. Neither command opens the source files, runs OCR, embeds text or changes the vector index. They hold the collection's writer lock while scanning it. Use this to repair counts, not to recreate missing vectors or a lost token mapping.
+
 `add`, `root add` and `root scan` wait for the documents they submit, with progress on stderr. Running `docs add` again retries a file whose extraction or indexing failed, and updates the document of a file that has changed. If a command is interrupted, scanning the root again continues where it stopped. `--no-wait` leaves the documents queued in SQLite, and an MCP server processes them in the background when it next starts. `docs status` counts documents in each processing state and `docs ls --extraction-status queued` lists the waiting ones. CLI commands never recover unrelated work from earlier runs.
+
+An incomplete scan still processes readable files. It leaves unseen documents registered and preserves the last complete scan time. Correct the reported errors and scan again before treating a missing file as deleted. If the initial scan failed, repeating `docs root add DIR` retries it with the saved options.
 
 `docs root rm DIR` keeps the directory's documents. With `--delete-documents` it lists the documents that would be unregistered, and does so only with `--apply`. This and `docs rm` fail for a document that cannot be removed from the index. It then stays registered, so that you can try again.
 
@@ -245,6 +252,7 @@ max_workers = 2
 | `DOCS_OCR_IMAGE_FORMAT` | `jpeg` | Image format: `jpeg` (smaller) or `png` (lossless) |
 | `DOCS_OCR_JPEG_QUALITY` | `90` | JPEG quality (1-100) if using jpeg format |
 | `DOCS_OCR_CACHE_ENABLED` | `true` | Cache OCR results and per-page progress by file metadata |
+| `DOCS_OCR_REFRESH_ON_SETTINGS_CHANGE` | `false` | On the next extraction, redo OCR for pages with different or unknown settings |
 | `DOCS_OCR_MAX_PAGE_ATTEMPTS` | `3` | Failed OCR attempts per page before keeping a `[OCR failed for page N]` placeholder (endpoint outages are not counted; raising it retries pages already given up on) |
 | `DOCS_OCR_CONCURRENCY` | `4` | Max concurrent OCR page requests |
 | `DOCS_VISUAL_PAGES` | `auto` | PDF page selection: `off`, `auto` for scanned, text-thin or image-bearing PDFs, or `all` |
@@ -256,6 +264,8 @@ max_workers = 2
 | `DOCS_MAX_WORKERS` | `2` | Background processing workers, and the most `index_documents` extractions run at once |
 | `DOCS_MAX_TAGS_PER_DOCUMENT` | `20` | Tag limit; more tags are rejected |
 | `DOCS_MAX_TAG_LENGTH` | `50` | Maximum length of a single tag |
+
+OCR reuses earlier work by default. To refresh a scanned file after changing the requested model, resolution, image format, maximum dimension, JPEG quality or page limit, run `DOCS_OCR_REFRESH_ON_SETTINGS_CHANGE=true docs index TARGET`. Cached results and progress record the settings used, per page when they differ. Pages already processed with matching settings can be reused. Older caches have unknown settings. The endpoint URL is not recorded, so changing the model behind an unchanged name is not detected.
 
 Plus inherited vector-core settings (`VECTOR_QDRANT_URL`, `VECTOR_EMBEDDING_URL`, etc.). While the embedding service is unavailable, `docs index --all` retries for `VECTOR_EMBEDDING_DOCUMENT_RETRY_TIMEOUT_SECONDS` (10 minutes) before it stops, whereas writing a single document gives up after 30 seconds.
 
@@ -315,6 +325,10 @@ Install the optional `tokenizer` extra for model-token-aware input budgeting (`u
 ## Integration with mcp-notes
 
 Both servers share `facts.db`, so documents can be sources for facts. A fact records the document's content hash; `get_document(content_hash=...)` finds the document. Unregistering a document, or removing a root with its documents, marks the facts citing it as having a deleted source. Fact verification and the shared glossary are managed in mcp-notes.
+
+## Tests
+
+`uv run pytest` uses temporary storage and ignores normal service settings. Set `MCP_DOCS_TEST_QDRANT_URL` to a disposable Qdrant instance to include database integration tests. For tests that need embeddings, set `MCP_DOCS_TEST_EMBEDDING_URL` and, if required by the endpoint, `MCP_DOCS_TEST_EMBEDDING_MODEL`. The tests create and delete their own collections.
 
 ## Dependencies
 

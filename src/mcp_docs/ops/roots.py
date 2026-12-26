@@ -9,7 +9,7 @@ from vector_core.cli_utils import make_list_envelope
 from vector_core.errors import ErrorCode, error_response
 
 from mcp_docs.errors import error_code, error_message
-from mcp_docs.models import DocumentRoot
+from mcp_docs.models import DocumentRoot, SourceChangedError
 from mcp_docs.ops._common import DEFAULT_DEPS, Deps
 from mcp_docs.ops.documents import delete_document_artifacts
 from mcp_docs.scanning.scanner import MAX_ERRORS, ScanResult
@@ -77,25 +77,20 @@ async def add_document_root(
 
     store = deps.store()
 
-    # Check if already registered
     existing = store.get_root(str(root_path))
-    if existing:
-        return {
-            **existing.to_dict(),
-            "already_registered": True,
-        }
-
-    # Add the root
-    root = store.add_root(
+    root = existing or store.add_root(
         path=str(root_path),
         name=name,
         recursive=recursive,
     )
 
     result = root.to_dict()
+    if existing:
+        result["already_registered"] = True
 
-    # Optionally scan immediately
-    if auto_scan:
+    # A previous add may have stopped after creating the root, before it
+    # could complete its first scan.
+    if auto_scan and root.last_scanned is None:
         try:
             result["scan_result"] = (await _scan(deps, root))[0]
         except Exception as e:
@@ -143,29 +138,38 @@ async def remove_document_root(
     # searchable points in Qdrant. After a failure the root is still there with
     # the documents that are left, for another try.
     deleted = sources_marked = 0
+
+    def failed(code: str, message: str) -> dict:
+        left = store.count(document_root=root.path)
+        return {
+            "error_code": code,
+            "message": f"{message}. The root and {left} of its documents stay registered, "
+            "so try again later",
+            "details": {
+                "documents_deleted": deleted,
+                "documents_left": left,
+                "sources_marked_deleted": sources_marked,
+            },
+        }
+
     for document in documents:
         try:
             marked = await delete_document_artifacts(
                 store, document.id, document_root=root.path, deps=deps
             )
         except Exception as e:
-            left = sum(1 for _ in store.iter_summaries(document_root=root.path))
-            return {
-                "error_code": error_code(e),
-                "message": f"{document.path}: {error_message(e)}. The root and {left} of its "
-                "documents stay registered, so try again later",
-                "details": {
-                    "documents_deleted": deleted,
-                    "documents_left": left,
-                    "sources_marked_deleted": sources_marked,
-                },
-            }
+            code = ErrorCode.CONFLICT.value if isinstance(e, SourceChangedError) else error_code(e)
+            return failed(code, f"{document.path}: {error_message(e)}")
         if marked is not None:
             deleted += 1
             sources_marked += marked
 
-    # Remove the root
-    store.remove_root(root.path)
+    # Authors can add files while the index is being cleaned up. Do not
+    # unregister those documents or leave them without their root.
+    if not store.remove_root(root.path, if_empty=delete_documents):
+        if store.get_root(root.path) is None:
+            return error_response(ErrorCode.NOT_FOUND, f"Root not found: {root.path}")
+        return failed(ErrorCode.CONFLICT.value, "The root still contains documents")
 
     return {
         "success": True,

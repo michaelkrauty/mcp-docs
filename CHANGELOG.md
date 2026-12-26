@@ -1,5 +1,21 @@
 # Changelog
 
+## [3.1.0] - 2026-12-26
+
+This release uses vector-core 2.0.1. Existing indexes, registrations and OCR caches keep working. No reindex is required.
+
+### Added
+
+- `docs repair-vocabulary` previews the number of documents and text points in the active index. `--apply` rebuilds their keyword statistics from stored points under the writer lock. Neither mode opens source files, runs OCR, embeds text or writes to the vector index.
+- If embeddings are unavailable, text searches can still use the indexed keywords. The CLI warns on stderr. JSON and MCP results describe the fallback in `notes`. Image and visual searches still require embeddings.
+- Cached OCR results and resumable progress record the settings used for each page. Set `DOCS_OCR_REFRESH_ON_SETTINGS_CHANGE=true` to refresh pages with different or unknown settings on the next extraction. By default, cached text is still reused.
+
+### Fixed
+
+- A scan that cannot read part of a directory keeps unseen documents and the previous complete scan time. Readable files are still processed. Repeating `docs root add` after a failed first scan retries it with the original options.
+- Concurrent processors can no longer claim the same queued work. Interrupted submissions can be recovered, and startup recovery continues when more documents are waiting than fit in the queue.
+- Registration rolls back on failure. A stale deletion cannot silently discard a newer registration, and a root with documents left behind is not removed by `--delete-documents`.
+
 ## [3.0.0] - 2026-12-23
 
 Results are excerpts instead of whole passages, the CLI and the MCP tools report lists and errors in the same shape, and commands that only read the registry start about ten times faster. Existing databases and indexes keep working. Run `docs index --all --force` once to give existing documents the better keyword vectors of vector-core 2.0.

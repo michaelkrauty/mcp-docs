@@ -3,39 +3,39 @@ from __future__ import annotations
 import tomllib
 from pathlib import Path
 
+import mcp_docs
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_vector_core_dependency_is_pinned_to_v2_0_0() -> None:
+def test_vector_core_dependency_is_pinned() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     dependencies = pyproject["project"]["dependencies"]
 
     vector_specs = [dep for dep in dependencies if dep.startswith("vector-core @ git+")]
 
     assert vector_specs == [
-        "vector-core @ git+https://github.com/michaelkrauty/vector-core.git@v2.0.0"
+        "vector-core @ git+https://github.com/michaelkrauty/vector-core.git@v2.0.1"
     ]
 
     uv_sources = pyproject.get("tool", {}).get("uv", {}).get("sources", {})
-    assert uv_sources.get("vector-core", {}).get("tag") == "v2.0.0"
+    assert uv_sources.get("vector-core", {}).get("tag") == "v2.0.1"
 
 
 def test_readme_install_example_uses_current_vector_core_pin() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
-    assert "vector-core.git@v2.0.0" in readme
+    assert "vector-core.git@v2.0.1" in readme
     assert "mcp-docs.git@v1.0.0" not in readme
 
 
-def test_project_version_is_v3_0_0() -> None:
-    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+def test_changelog_starts_with_the_project_version() -> None:
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
 
-    assert pyproject["project"]["version"] == "3.0.0"
+    assert changelog.partition("## [")[2].startswith(f"{mcp_docs.__version__}] - ")
 
 
 def test_runtime_version_matches_project_metadata() -> None:
-    import mcp_docs
-
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
     assert mcp_docs.__version__ == pyproject["project"]["version"]

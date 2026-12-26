@@ -18,6 +18,7 @@ from mcp_docs.models import (
     DocumentType,
     ExtractionStatus,
     IndexDeletionError,
+    SourceChangedError,
 )
 from mcp_docs.ops._common import DEFAULT_DEPS, Deps, check_complete, resolve_document
 from mcp_docs.ops._validation import validate_doc_type
@@ -72,27 +73,27 @@ async def register_document(
     content_hash = compute_file_hash(file_path)
     owner = store.get_by_hash(content_hash)
     involved = {*store.list_present(str(file_path)), *([owner.id] if owner else [])}
-    if len(involved) <= 1 and (owner is None or owner.path == str(file_path)):
-        pending = await reconcile(content_hash=content_hash)
-    else:
-        # The content comes from another file, so documents move or leave the index.
-        indexer = await deps.indexer()
-        async with indexer.collection_operation(write=True):
-            try:
+    try:
+        if len(involved) <= 1 and (owner is None or owner.path == str(file_path)):
+            pending = await reconcile(content_hash=content_hash, allow_index_changes=False)
+        else:
+            # The content comes from another file, so documents move or leave the index.
+            indexer = await deps.indexer()
+            async with indexer.collection_operation(write=True):
                 pending = await reconcile(
                     content_hash=compute_file_hash(file_path),  # The lock may have taken long.
                     delete_callback=indexer.delete_document_index,
                     relocate_callback=indexer.relocate_document,
                 )
-            except IndexDeletionError as e:
-                return error_response(
-                    ErrorCode.QDRANT_ERROR,
-                    f"The former content of {file_path} can still be found. {e}. "
-                    "Register the file again later",
-                )
+    except SourceChangedError as e:
+        return error_response(ErrorCode.CONFLICT, f"{e}. Register {file_path} again")
+    except IndexDeletionError as e:
+        return error_response(
+            ErrorCode.QDRANT_ERROR,
+            f"The former content of {file_path} can still be found. {e}. "
+            "Register the file again later",
+        )
 
-    for error in result.errors:
-        logger.warning(error)
     document = store.get_by_path(str(file_path))
     if document is None:
         raise DocumentNotFoundError(f"Document was deleted during registration: {file_path}")
@@ -112,7 +113,9 @@ async def register_document(
     if not result.files_new:
         registered["already_registered"] = True
     full = "Registered, but not processed, as too many documents wait for it. Try again later"
-    return check_complete(registered, [full] if rejected else [])
+    if rejected:
+        result.errors.append(full)
+    return check_complete(registered, result.errors)
 
 
 async def get_document(
@@ -216,6 +219,9 @@ async def delete_document_artifacts(
         # A cancelled request must not leave a part of the document behind.
         with anyio.CancelScope(shield=True):
             await indexer.delete_document_index(document_id)
+            # Registration of a changed file need not take the index lock. Do
+            # not forget a newer registration or mark its sources as deleted.
+            store.delete(document_id, expected=document)
             sources_marked = 0
             try:
                 integrity = deps.integrity_manager()
@@ -227,7 +233,6 @@ async def delete_document_artifacts(
                     )
             except Exception as e:
                 logger.warning(f"Failed to mark fact sources as deleted: {e}")
-            store.delete(document_id)
     return sources_marked
 
 
@@ -300,6 +305,8 @@ async def delete_document(document_id: str, *, deps: Deps = DEFAULT_DEPS) -> dic
 
     try:
         sources_marked = await delete_document_artifacts(store, document.id, deps=deps)
+    except SourceChangedError as e:
+        return error_response(ErrorCode.CONFLICT, str(e))
     except IndexDeletionError as e:
         return error_response(
             ErrorCode.QDRANT_ERROR, f"{e}. It stays registered, so try again later"
