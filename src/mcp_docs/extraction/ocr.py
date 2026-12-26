@@ -10,7 +10,7 @@ import os
 import re
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Self
 
@@ -297,6 +297,12 @@ class _OCRProgress:
             self.attempts[page] = spent + 1
         elif page not in self.attempts:
             self.page_settings[page] = profile
+
+    def filled_from(self, previous: Self) -> Self:
+        """Use the previous text of pages without any, along with its settings."""
+        pages = {**previous.pages, **self.pages}
+        reused = {page: previous.page_settings.get(page) for page in pages.keys() - self.pages}
+        return replace(self, pages=pages, page_settings={**self.page_settings, **reused})
 
     def to_result(self, *, exhausted: bool, page_limit: int | None = None) -> _OCRResult:
         """Merge pages, with a placeholder for each page that has no text."""
@@ -769,13 +775,14 @@ async def _resume_ocr(path: Path, cache_key: str) -> ExtractedContent:
 
     logger.info(f"Starting vision LLM OCR for: {path.name}")
     page_count = _count_pages(path)
+    previous = _progress_from_cached(cached, page_count)
     saved = _load_progress(cache_key, page_count)
     progress = saved or _progress_from_cached(cached, page_count) or _OCRProgress(page_count)
     if refresh:
         progress.keep_matching(profile)
         # An interrupted refresh for a different model can coexist with a
         # still-useful result. Prefer newer matching progress when both exist.
-        if saved is not None and (previous := _progress_from_cached(cached, page_count)):
+        if saved is not None and previous is not None:
             for page, text in previous.pages.items():
                 if page not in progress.pages and previous.page_settings.get(page) == profile:
                     progress.record(page, text, profile)
@@ -801,21 +808,21 @@ async def _resume_ocr(path: Path, cache_key: str) -> ExtractedContent:
             raise IncompleteOCRError(path.name, remaining, page_count, e) from e
         raise IncompleteOCRError(path.name, remaining, page_count)
 
-    entry = progress.to_result(exhausted=True, page_limit=page_limit)
+    # Pages that a refresh could not read keep the text they had. The progress
+    # does not include it, and so remembers that they are out of attempts.
+    published = progress.filled_from(previous) if previous else progress
+    entry = published.to_result(exhausted=True, page_limit=page_limit)
     result = entry.content
     # Do not cache a result in which every page failed: it is never accepted
     # as document content, and serving it from the cache would stop OCR from
     # being retried until the file's mtime changes.
     has_later_pages = progress.saved_page_count > page_count
-    if _all_pages_failed(result):
+    unread = [page for page in range(1, page_count + 1) if page not in progress.pages]
+    if len(unread) == page_count:
         if not has_later_pages:
             _remove_progress(cache_key)
         return result
-    if (
-        _save_to_cache(cache_key, entry)
-        and "ocr_failed_pages" not in result.metadata
-        and not has_later_pages
-    ):
+    if _save_to_cache(cache_key, entry) and not unread and not has_later_pages:
         _remove_progress(cache_key)
         return result
     # Preserve work outside the requested prefix. If the result was not cached, the next

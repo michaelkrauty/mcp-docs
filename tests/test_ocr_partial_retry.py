@@ -378,6 +378,58 @@ def test_refresh_resumes_matching_progress_despite_an_older_complete_cache(
     assert vision.rendered == [[1, 2, 3], [1, 2, 3], [2]]
 
 
+def test_refresh_keeps_the_former_text_of_a_page_that_keeps_failing(
+    vision, profile, tmp_path, monkeypatch
+):
+    extract()
+    monkeypatch.setattr(ocr_mod.settings, "ocr_refresh_on_settings_change", True)
+    monkeypatch.setattr(ocr_mod.settings, "ocr_vision_model", "second")
+    second = {**profile, "vision_model": "second"}
+    vision.texts = {page: f"new text of page {page}" for page in (1, 2, 3)}
+    vision.fail(2, *[timeout(2)] * 3)
+    for _ in range(2):
+        with pytest.raises(IncompleteOCRError):
+            extract()
+    result = extract()
+    assert result.text == (
+        "--- Page 1 ---\n\nnew text of page 1\n\n"
+        "--- Page 2 ---\n\ntext of page 2\n\n"
+        "--- Page 3 ---\n\nnew text of page 3"
+    )
+    assert "ocr_failed_pages" not in result.metadata
+    assert result.metadata["ocr_page_settings"] == {"1": second, "2": profile, "3": second}
+
+    # The page is out of attempts, with the refresh and without it.
+    vision.sent.clear()
+    assert extract() == result
+    monkeypatch.setattr(ocr_mod.settings, "ocr_refresh_on_settings_change", False)
+    assert extract() == result
+    assert vision.sent == []
+
+    # As for a page without any text, a raised limit gives it another try.
+    monkeypatch.setattr(ocr_mod.settings, "ocr_refresh_on_settings_change", True)
+    monkeypatch.setattr(ocr_mod.settings, "ocr_max_page_attempts", 4)
+    updated = extract()
+    assert vision.sent == [2]
+    assert "new text of page 2" in updated.text
+    assert updated.metadata["ocr_settings"] == second
+    assert not progress_file(tmp_path).exists()
+
+
+def test_refresh_that_fails_for_every_page_keeps_the_former_text(vision, profile, monkeypatch):
+    original = extract()
+    monkeypatch.setattr(ocr_mod.settings, "ocr_refresh_on_settings_change", True)
+    monkeypatch.setattr(ocr_mod.settings, "ocr_max_page_attempts", 1)
+    monkeypatch.setattr(ocr_mod.settings, "ocr_vision_model", "second")
+    for page in (1, 2, 3):
+        vision.fail(page, timeout(page))
+    assert extract() == original
+    # The pages are hardly to blame if none can be read, so they are not given up on.
+    vision.sent.clear()
+    assert extract().metadata["ocr_model"] == "second"
+    assert vision.sent == [1, 2, 3]
+
+
 def test_refresh_keeps_matching_pages_and_resets_stale_attempts(vision, profile, monkeypatch):
     vision.fail(2, timeout(2))
     vision.fail(3, timeout(3), timeout(3), timeout(3))
