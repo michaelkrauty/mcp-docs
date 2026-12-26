@@ -9,7 +9,7 @@ import math
 import os
 import re
 import tempfile
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Self
@@ -541,8 +541,16 @@ def _page_runs(pages: Iterable[int], batch_size: int) -> Iterator[tuple[int, int
         yield run[0], run[-1]
 
 
+# Pages that are rendered at a time, before any of them is read
+_PAGE_BATCH = 20
+
+
 def _render_pages(
-    path: Path, pages: Iterable[int], batch_size: int = 20, *, profile: _OCRSettings | None = None
+    path: Path,
+    pages: Iterable[int],
+    batch_size: int = _PAGE_BATCH,
+    *,
+    profile: _OCRSettings | None = None,
 ) -> dict[int, bytes]:
     """
     Render the given 1-based pages to compressed image bytes.
@@ -605,39 +613,49 @@ def _render_pages(
 # ---------------------------------------------------------------------------
 
 async def _ocr_pages(
-    path: Path, pages: Sequence[int], profile: _OCRSettings
-) -> dict[int, str | VisionOCRError]:
+    path: Path,
+    pages: Sequence[int],
+    profile: _OCRSettings,
+    progress: _OCRProgress,
+    save: Callable[[], None] = lambda: None,
+) -> None:
     """Render and OCR pages using one snapshot of the model and image settings.
 
-    Returns each page's text, or the error rendering or reading that page.
+    Records each page's text, or the error rendering or reading that page, and
+    then calls ``save``, so that an interruption loses only pages in flight.
     """
-    images = _render_pages(path, pages, profile=profile)
     client = VisionOCRClient(model=profile.vision_model)
     semaphore = asyncio.Semaphore(settings.ocr_concurrency)
 
-    async def ocr_page(page_num: int, image_bytes: bytes) -> tuple[int, str | VisionOCRError]:
+    def record(page: int, outcome: str | VisionOCRError) -> None:
+        progress.record(page, outcome, profile)
+        save()
+
+    async def ocr_page(page_num: int, image_bytes: bytes) -> None:
         async with semaphore:
             try:
                 text = await client.ocr_image(
                     image_bytes, page_num=page_num, image_format=profile.image_format
                 )
-                return page_num, text
             except VisionOCRError as e:
                 logger.error(f"OCR failed for page {page_num}: {e}")
-                return page_num, e
+                record(page_num, e)
+            else:
+                record(page_num, text)
 
     try:
-        results = await asyncio.gather(*(ocr_page(n, img) for n, img in images.items()))
+        for start in range(0, len(pages), _PAGE_BATCH):
+            batch = pages[start : start + _PAGE_BATCH]
+            images = _render_pages(path, batch, profile=profile)
+            await asyncio.gather(*(ocr_page(n, img) for n, img in images.items()))
+            for page in batch:
+                if page not in images:
+                    # Charge the page so a render that keeps coming back short
+                    # cannot keep the document retrying forever.
+                    logger.warning(f"Page {page} of {path.name} was not rendered")
+                    record(page, VisionOCRError(f"Page {page} was not rendered"))
     finally:
         await client.close()
-    outcomes = dict(results)
-    for page in pages:
-        if page not in images:
-            # Charge the page so a render that keeps coming back short
-            # cannot keep the document retrying forever.
-            logger.warning(f"Page {page} of {path.name} was not rendered")
-            outcomes[page] = VisionOCRError(f"Page {page} was not rendered")
-    return outcomes
 
 
 async def extract_scanned_pdf(path: Path) -> ExtractedContent:
@@ -660,9 +678,7 @@ async def extract_scanned_pdf(path: Path) -> ExtractedContent:
     page_count = _count_pages(path)
     progress = _OCRProgress(page_count)
     profile = _OCRSettings.current()
-    outcomes = await _ocr_pages(path, range(1, page_count + 1), profile)
-    for page, outcome in outcomes.items():
-        progress.record(page, outcome, profile)
+    await _ocr_pages(path, range(1, page_count + 1), profile, progress)
     return progress.to_result(exhausted=False).content
 
 
@@ -767,9 +783,14 @@ async def _resume_ocr(path: Path, cache_key: str) -> ExtractedContent:
     max_attempts = _max_page_attempts()
     pending = progress.pending(max_attempts)
     if pending:
-        outcomes = await _ocr_pages(path, pending, profile)
-        for page, outcome in outcomes.items():
-            progress.record(page, outcome, profile)
+
+        def save() -> None:
+            try:
+                _save_progress(cache_key, progress)
+            except OSError as e:  # Reported below if it lasts.
+                logger.warning(f"Failed to save OCR progress {cache_key[:12]}...: {e}")
+
+        await _ocr_pages(path, pending, profile, progress, save)
 
     remaining = progress.pending(max_attempts)
     if remaining:

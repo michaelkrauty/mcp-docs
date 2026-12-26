@@ -453,6 +453,28 @@ def test_retry_only_sends_failed_pages_and_caches_the_complete_result(vision, tm
     assert vision.sent == []
 
 
+@pytest.mark.parametrize("concurrency", [1, 4])
+def test_interrupted_ocr_keeps_every_finished_page(vision, tmp_path, monkeypatch, concurrency):
+    """Also in the first batch, as a slow scan may not get further before a timeout."""
+    monkeypatch.setattr(ocr_mod.settings, "ocr_concurrency", concurrency)
+    vision.page_count = 45
+    vision.fail(3, timeout(3))
+    vision.fail(30, RuntimeError("interrupted"))
+    with pytest.raises(RuntimeError, match="interrupted"):
+        extract()
+    # Pages are rendered as they are needed, so rendering does not hold up the first ones.
+    assert vision.rendered == [list(range(1, 21)), list(range(21, 41))]
+    progress = json.loads(progress_file(tmp_path).read_text())
+    kept = {int(page) for page in progress["pages"]}
+    assert kept == set(vision.sent) - {3, 30} and kept >= {1, 2, 20, 26}
+    assert progress["attempts"] == {"3": 1}
+
+    vision.sent.clear()
+    assert extract().text.count("text of page") == 45
+    assert sorted(vision.sent) == sorted(set(range(1, 46)) - kept)
+    assert not progress_file(tmp_path).exists()
+
+
 def test_endpoint_outages_do_not_use_up_page_attempts(vision, tmp_path):
     for _ in range(5):
         vision.fail(2, outage())
