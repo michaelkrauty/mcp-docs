@@ -678,6 +678,7 @@ async def extract_scanned_pdf(path: Path) -> ExtractedContent:
         ExtractedContent with OCR'd text
 
     Raises:
+        IncompleteOCRError: If the endpoint was unavailable for some pages
         ExtractionError: If the PDF cannot be rendered
     """
     logger.info(f"Starting vision LLM OCR for: {path.name}")
@@ -685,6 +686,10 @@ async def extract_scanned_pdf(path: Path) -> ExtractedContent:
     progress = _OCRProgress(page_count)
     profile = _OCRSettings.current()
     await _ocr_pages(path, range(1, page_count + 1), profile, progress)
+    # An outage is not charged to a page, and says nothing about its text.
+    if unavailable := progress.pending(1):
+        no_cache = OSError("the OCR cache is not in use")
+        raise IncompleteOCRError(path.name, unavailable, page_count, no_cache)
     return progress.to_result(exhausted=False).content
 
 

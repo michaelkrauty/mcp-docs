@@ -845,6 +845,19 @@ def test_without_a_cache_one_pass_keeps_failed_page_placeholders(vision, monkeyp
     assert "[OCR failed for page 2]" in result.text
 
 
+@pytest.mark.parametrize("failed", [[2], [1, 2, 3]])
+def test_without_a_cache_an_outage_is_no_result(vision, monkeypatch, failed):
+    """It would replace the text that an earlier pass has read."""
+    monkeypatch.setattr(ocr_mod.settings, "ocr_cache_enabled", False)
+    for page in failed:
+        vision.fail(page, outage())
+    with pytest.raises(IncompleteOCRError) as raised:
+        extract()
+    assert raised.value.failed_pages == failed
+    assert "Completed pages are kept" not in str(raised.value)
+    assert extract().text.count("text of page") == 3
+
+
 def test_extractor_does_not_settle_for_thin_text_while_pages_can_be_retried(monkeypatch):
     thin = ExtractedContent(text="a little text", title=None, page_count=3, word_count=3)
     monkeypatch.setattr(extractor_mod, "extract_pdf", lambda path: thin)
