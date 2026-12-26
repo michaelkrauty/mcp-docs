@@ -142,6 +142,45 @@ class TestProcessing:
         assert (rejected.extraction_status, rejected.extraction_error) == ("queued", None)
         assert store.is_being_processed(first.id) and not store.is_being_processed(second.id)
 
+    async def test_timeout_leaves_a_newer_claim_alone(self, store, register):
+        processor = DocumentProcessor(store, max_queue_size=1)
+        first, second = register("first.txt"), register("second.txt")
+        await processor.enqueue(first.id)
+        waiting = asyncio.create_task(processor.enqueue(second.id, timeout=0.02))
+        await asyncio.sleep(0)
+        attempt = store.mark_queued(second.id)
+        assert store.claim(second.id, attempt)
+        assert not await waiting
+        assert store.read_owned(second.id, attempt) is not None
+
+    async def test_stop_releases_waiting_documents(self, store, register):
+        processor = DocumentProcessor(store, max_workers=1)
+        document = register()
+        await processor.start()
+        await processor.enqueue(document.id)
+        await processor.stop()
+        assert not store.is_being_processed(document.id)
+        await asyncio.wait_for(processor.queue.join(), timeout=1)
+        other = DocumentProcessor(store)
+        await other.recover()
+        assert other.queue.get_nowait().document_id == document.id
+
+    async def test_delayed_submission_does_not_interrupt_another_worker(self, store, register):
+        processor = DocumentProcessor(store, max_workers=1, max_queue_size=1)
+        first, second = register("first.txt"), register("second.txt")
+        await processor.enqueue(first.id)
+        waiting = asyncio.create_task(processor.enqueue(second.id))
+        await asyncio.sleep(0)
+        attempt = store.mark_queued(second.id)
+        assert store.claim(second.id, attempt)
+        await processor.start()
+        try:
+            assert await asyncio.wait_for(waiting, timeout=10)
+            await asyncio.wait_for(processor.queue.join(), timeout=10)
+        finally:
+            await processor.stop()
+        assert store.read_owned(second.id, attempt) is not None
+
     async def test_submission_waits_for_room(self, store, register, start):
         processor, results = await start(max_workers=1, max_queue_size=1)
         await drain(processor, *(register(f"{number}.txt") for number in range(5)))
@@ -174,6 +213,45 @@ class TestProcessing:
 
 
 class TestSharedRegistry:
+    async def test_stale_queue_entry_does_not_take_a_newer_submission(self, store, register):
+        document = register()
+        processor = DocumentProcessor(store)
+        await processor.enqueue(document.id)
+        newer = store.mark_queued(document.id)
+        await processor.start()
+        try:
+            await asyncio.wait_for(processor.queue.join(), timeout=10)
+        finally:
+            await processor.stop()
+        assert store.claim(document.id, newer)
+
+    async def test_late_handover_leaves_newer_registration_alone(
+        self, store, register, start, monkeypatch
+    ):
+        owner, document = register("owner.txt"), register("old.txt")
+        path = Path(document.path)
+        path.write_text(Path(owner.path).read_text())
+        processor, results = await start()
+        hash_file = processor._hash_file
+        calls = 0
+
+        async def changing_hash(path):
+            nonlocal calls
+            calls += 1
+            observed = await hash_file(path)
+            if calls == 2:  # A newer submission arrives during the handover check.
+                path.write_text("new registration")
+                store.update(document.id, content_hash=compute_file_hash(path))
+                store.mark_queued(document.id)
+            return observed
+
+        monkeypatch.setattr(processor, "_hash_file", changing_hash)
+        await drain(processor, document)
+        assert [result.status for result in results] == [ProcessingStatus.SKIPPED]
+        current = store.read(document.id)
+        assert (current.status, current.extraction_status) == ("active", "queued")
+        assert current.content_hash == compute_file_hash(path)
+
     async def test_document_is_processed_by_one_process(self, store, register, start):
         document = register()
         extractor = MagicMock()
@@ -372,6 +450,22 @@ class TestRecovery:
             await asyncio.sleep(0)
         assert processor.queue.qsize() == 20 and turns >= 20
 
+    async def test_recovery_refills_a_bounded_queue_without_retrying_its_own_failures(
+        self, store, register, start
+    ):
+        docs = [register(f"{i}.txt") for i in range(5)]
+        indexer = fake_indexer(store)
+        indexer.index_document.side_effect = RuntimeError("index offline")
+        processor, results = await start(max_workers=1, max_queue_size=1, indexer=indexer)
+        try:
+            async with asyncio.timeout(10):
+                await processor.recover()
+                await processor.queue.join()
+        finally:
+            await processor.stop()
+        assert sorted(r.document_id for r in results) == sorted(doc.id for doc in docs)
+        assert store.queue_counts() == {"extracted": len(docs)}
+
     async def test_retries_failures_once_a_day(self, store, register):
         def fail(name, error, age):
             document = register(
@@ -392,6 +486,36 @@ class TestRecovery:
         await processor.recover()
         assert self._queued(processor) == {old.id}
         assert store.read(old.id).extraction_error is None
+
+    @pytest.mark.parametrize("error", ["transient", "DRM-protected"])
+    async def test_recovery_leaves_a_new_failure_while_waiting_for_room(
+        self, store, register, start, monkeypatch, error
+    ):
+        doc = register(extraction_status=ExtractionStatus.FAILED, extraction_error="transient")
+        conn = store._get_conn()
+        with conn:
+            conn.execute(
+                "UPDATE documents SET indexed_at = ? WHERE id = ?",
+                ((datetime.now(UTC) - timedelta(days=2)).isoformat(), str(doc.id)),
+            )
+        processor, results = await start()
+
+        async def retry_before_room_opens():
+            attempt = store.mark_queued(doc.id)
+            assert store.claim(doc.id, attempt)
+            assert store.end_processing_attempt(doc.id, attempt, ExtractionStatus.FAILED, error)
+            store.release_attempt(doc.id, attempt)
+            return True
+
+        monkeypatch.setattr(processor, "_is_full", lambda: True)
+        monkeypatch.setattr(processor, "_wait_for_room", retry_before_room_opens)
+        try:
+            await processor.recover()
+            assert processor.queue.empty() and not results
+            latest = store.read(doc.id)
+            assert (latest.extraction_status, latest.extraction_error) == ("failed", error)
+        finally:
+            await processor.stop()
 
     async def test_migrates_legacy_cancellation(self, store, register):
         """Old versions stored a cancellation as a failure with this error."""

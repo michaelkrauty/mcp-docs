@@ -78,6 +78,8 @@ class Printer:
         if self.json_output:
             emit_json(payload)
             return
+        for message in payload.get("notes", []):
+            self.note(message)
         rows = payload["results"] if "results" in payload else [payload]
         failed = [row for row in rows if "error" in row]
         done = [row for row in rows if "error" not in row]

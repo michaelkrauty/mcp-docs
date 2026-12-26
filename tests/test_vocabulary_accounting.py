@@ -27,7 +27,7 @@ from qdrant_client.models import FieldCondition, Filter, PointStruct, Record
 from vector_core import GlobalVocabulary
 from vector_core.embeddings.tokenization import DEFAULT_STOP_TOKENS, former_tokens
 from vector_core.errors import EmbeddingUnavailableError
-from vector_core.storage.embedding_fragments import is_derived_fragment
+from vector_core.storage.embedding_fragments import FRAGMENT_KEY, is_derived_fragment
 
 from mcp_docs.indexing.indexer import (
     DOCS_CODEBASE_ID,
@@ -524,8 +524,9 @@ class TestDeleteDocumentVocabulary:
         assert vocab.get_codebase_doc_count(DOCS_CODEBASE_ID) == 0
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("survivor", ["canonical", "fragment", "visual"])
     async def test_a_partial_deletion_keeps_the_contribution(
-        self, tmp_path, store, vocab, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path, store, vocab, monkeypatch: pytest.MonkeyPatch, survivor: str
     ) -> None:
         """Some points gone is not all points gone.
 
@@ -542,11 +543,25 @@ class TestDeleteDocumentVocabulary:
         await indexer.index_document(doc.id, body)
         assert len(storage.points) > 1, "fixture must produce more than one point"
 
-        async def drop_one_then_fail(*_args, **_kwargs):
-            storage.points.pop(next(iter(storage.points)))
+        remaining = next(p for p in storage.points.values() if p.payload["type"] == "doc_chunk")
+        if survivor == "fragment":
+            remaining.payload[FRAGMENT_KEY] = {
+                "schema": 1,
+                "parent_id": str(uuid4()),
+                "index": 1,
+                "count": 2,
+                "source_hash": "a" * 64,
+                "start": 1,
+                "end": 2,
+            }
+        elif survivor == "visual":
+            remaining.payload.update(type="doc_page", modality="visual")
+
+        async def partial_delete(*_args, **_kwargs):
+            storage.points = {remaining.id: remaining}
             raise RuntimeError("connection reset")
 
-        storage.delete_by_filter = drop_one_then_fail
+        storage.delete_by_filter = partial_delete
 
         with pytest.raises(IndexDeletionError, match="connection reset"):
             await indexer.delete_document_index(doc.id)

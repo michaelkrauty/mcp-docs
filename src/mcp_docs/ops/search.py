@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from vector_core import validate_limit
 from vector_core.cli_utils import make_list_envelope
-from vector_core.errors import ErrorCode, error_response
+from vector_core.errors import CircuitBreakerOpenError, ErrorCode, error_response
 
 from mcp_docs.models import DocumentNotFoundError
 from mcp_docs.ops._common import DEFAULT_DEPS, Deps, resolve_document
@@ -111,6 +111,22 @@ async def search_documents(
             image=image,
             include_full_content=include_full_content,
         )
+    except CircuitBreakerOpenError:
+        if image is not None or modality == "visual":
+            raise
+        fallback = await engine.search_sparse(
+            query,
+            limit=limit + 1,
+            doc_type=doc_type_value,
+            tags=tags,
+            include_chunks=include_chunks,
+            include_full_content=include_full_content,
+        )
+        if fallback is None:
+            raise
+        result = _envelope(fallback, limit)
+        result["notes"].append("Embedding service unavailable. Searched text by keyword only.")
+        return result
     except ValueError as e:
         return error_response(ErrorCode.VALIDATION_FAILED, str(e))
 

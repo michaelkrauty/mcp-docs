@@ -536,6 +536,66 @@ class TestIncompleteScanDeletionSafety:
         assert result2.complete is True
         assert result2.files_deleted == 1
 
+    @pytest.mark.parametrize("unreadable", ["renamed", "owner"])
+    async def test_hash_failure_does_not_lose_an_indexed_file(
+        self, store: DocumentStore, document_root: Path, monkeypatch, unreadable
+    ) -> None:
+        scanner = DocumentScanner(store)
+        root = store.add_root(str(document_root))
+        await scanner.scan_root(root)
+        original = document_root / "file1.txt"
+        doc = store.get_by_path(str(original))
+        store.update(doc.id, extraction_status=ExtractionStatus.INDEXED)
+        before = store.get_root(root.path)
+        new = original.with_name("new.txt")
+        if unreadable == "renamed":
+            original.rename(new)
+        else:
+            new.write_bytes(original.read_bytes())
+        (document_root / "readable.txt").write_text("readable")
+
+        def read(path):
+            if path == (new if unreadable == "renamed" else original):
+                raise PermissionError("cannot read file")
+            return compute_file_hash(path)
+
+        deleted = []
+
+        async def delete(doc_id):
+            deleted.append(doc_id)
+
+        with monkeypatch.context() as patch:
+            patch.setattr("mcp_docs.scanning.scanner.compute_file_hash", read)
+            result = await scanner.scan_root(root, delete_callback=delete)
+        assert not result.complete and any("cannot read" in error for error in result.errors)
+        assert not deleted and result.files_new == 1
+        assert store.get_root(root.path) == before
+        current = store.read(doc.id)
+        assert (current.path, current.status, current.extraction_status) == (
+            str(original),
+            "active",
+            "indexed",
+        )
+        assert (await scanner.scan_root(root)).complete
+        assert store.read(doc.id).path == str(new if unreadable == "renamed" else original)
+
+    async def test_root_replaced_during_walk_is_not_an_empty_scan(
+        self, store: DocumentStore, document_root: Path, monkeypatch
+    ) -> None:
+        root = store.add_root(str(document_root))
+        scanner = DocumentScanner(store)
+        await scanner.scan_root(root)
+
+        def replace_root(*args, **kwargs):
+            document_root.rename(document_root.with_name("previous"))
+            document_root.mkdir()
+            return []
+
+        monkeypatch.setattr(os, "walk", replace_root)
+        result = await scanner.scan_root(root)
+        assert not result.complete and result.errors
+        assert result.files_deleted == 0 and not store.query(status=DocumentStatus.DELETED)
+
     @pytest.mark.asyncio
     async def test_file_limit_truncation_skips_deletion(
         self,
@@ -770,6 +830,48 @@ class TestUnfinishedDocuments:
         assert await scan() == [document.filename]
         self._finish(store)
         assert await scan() == []
+
+    async def test_failed_relocation_cannot_requeue_a_newer_attempt(
+        self, store: DocumentStore, document_root: Path, scan
+    ) -> None:
+        await scan()
+        self._finish(store)
+        path = document_root / "file1.txt"
+        doc = store.get_by_path(str(path))
+        path.rename(path.with_name("new.txt"))
+        submitted = []
+
+        async def relocate(document_id, old_path, new_path):
+            attempt = store.mark_queued(document_id)
+            assert store.claim(document_id, attempt)
+            raise OSError("old relocation failed")
+
+        async def enqueue(document_id, path):
+            submitted.append(document_id)
+
+        root = store.get_root(str(document_root))
+        await DocumentScanner(store).scan_root(root, enqueue, relocate_callback=relocate)
+        assert store.read(doc.id).extraction_status == "processing"
+        assert store.is_being_processed(doc.id) and submitted == []
+
+    async def test_relocation_write_failure_releases_the_attempt(
+        self, store: DocumentStore, document_root: Path, scan, monkeypatch
+    ) -> None:
+        await scan()
+        self._finish(store)
+        path = document_root / "file1.txt"
+        doc = store.get_by_path(str(path))
+        path.rename(path.with_name("new.txt"))
+
+        def fail(*args, **kwargs):
+            raise OSError("registry unavailable")
+
+        root = store.get_root(str(document_root))
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "update", fail)
+            result = await DocumentScanner(store).scan_root(root, relocate_callback=fail)
+        assert not result.complete and not store.is_being_processed(doc.id)
+        assert await scan() == ["new.txt"]
 
     @pytest.mark.parametrize(
         ("status", "error", "resumed"),

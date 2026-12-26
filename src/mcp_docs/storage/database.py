@@ -62,10 +62,12 @@ def _is_alive(attempt: str) -> bool:
     process, named, _ = attempt.partition(":")
     if not named:
         return False  # Issued before 3.0.
-    pid = int(process.partition("-")[0])
     try:
+        pid = int(process.partition("-")[0])
+        if pid <= 0:
+            return False
         os.kill(pid, 0)
-    except ProcessLookupError:
+    except (ValueError, OverflowError, ProcessLookupError):
         return False
     except PermissionError:
         pass  # It belongs to another user.
@@ -203,11 +205,19 @@ class DocumentStore(ThreadSafeSQLiteStore):
             )
         """)
 
-        columns = {row[1] for row in conn.execute("PRAGMA table_info(document_visuals)")}
-        if "content_hash" not in columns:
-            conn.execute(
-                "ALTER TABLE document_visuals ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''"
-            )
+        def needs_migration() -> bool:
+            columns = conn.execute("PRAGMA table_info(document_visuals)")
+            return not any(row[1] == "content_hash" for row in columns)
+
+        # Concurrent openers of an older registry must not both migrate it.
+        if needs_migration():
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if needs_migration():
+                    conn.execute(
+                        "ALTER TABLE document_visuals ADD COLUMN content_hash "
+                        "TEXT NOT NULL DEFAULT ''"
+                    )
 
         # Indexes
         conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(content_hash)")
@@ -229,6 +239,8 @@ class DocumentStore(ThreadSafeSQLiteStore):
         content_hash: str | None = None,
         document_root: str | None = None,
         tags: list[str] | None = None,
+        *,
+        allow_move: bool = True,
     ) -> Document:
         """
         Register a document from file path.
@@ -240,6 +252,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
             content_hash: Pre-computed SHA-256 hash (computed if not provided)
             document_root: Root directory that the path belongs to, if any
             tags: Initial tags, ignored for an existing document
+            allow_move: Adopt a duplicate at another path rather than reporting a conflict
 
         Returns:
             Document (existing if duplicate, new otherwise)
@@ -247,6 +260,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
         Raises:
             FileNotFoundError: If file doesn't exist
             ValueError: If the tags exceed the configured limits
+            SourceChangedError: If another path owns the content and moves are disabled
         """
         tags = normalize_tags(tags or [])
         if not path.exists():
@@ -256,52 +270,50 @@ class DocumentStore(ThreadSafeSQLiteStore):
         if content_hash is None:
             content_hash = compute_file_hash(path)
 
-        # Use INSERT OR IGNORE to handle concurrent registration atomically
-        # (content_hash has UNIQUE constraint)
         conn = self._get_conn()
-        now = datetime.now(UTC)
+        now = datetime.now(UTC).isoformat()
         doc_id = uuid4()
         doc_type = DocumentType.from_extension(path.suffix)
         size_bytes = path.stat().st_size
 
-        cursor = conn.execute(
-            """
-            INSERT OR IGNORE INTO documents
-            (id, content_hash, path, filename, doc_type, size_bytes,
-             document_root, status, extraction_status, indexed_at, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                str(doc_id),
-                content_hash,
-                str(path),
-                path.name,
-                doc_type.value,
-                size_bytes,
-                document_root,
-                DocumentStatus.ACTIVE.value,
-                ExtractionStatus.QUEUED.value,
-                now.isoformat(),
-                now.isoformat(),
-            ),
-        )
-
-        # Check if insert succeeded or was ignored due to duplicate
-        if cursor.rowcount == 0:
-            # Duplicate - return existing document (update its place if moved)
-            conn.commit()  # Release any locks
+        # Keep the winning row, its initial tags and the duplicate lookup in
+        # one transaction. A failed tag write must not leave a pending insert.
+        with conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO documents
+                (id, content_hash, path, filename, doc_type, size_bytes,
+                 document_root, status, extraction_status, indexed_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 'queued', ?, ?)
+                ON CONFLICT(content_hash) DO NOTHING
+                """,
+                (
+                    str(doc_id),
+                    content_hash,
+                    str(path),
+                    path.name,
+                    doc_type.value,
+                    size_bytes,
+                    document_root,
+                    now,
+                    now,
+                ),
+            )
+            if cursor.rowcount:
+                self._insert_tags(conn, doc_id, tags)
+                return self._require_document(doc_id)
+            if allow_move:
+                conn.execute(
+                    "UPDATE documents SET path = ?, filename = ?, document_root = ?, "
+                    "indexed_at = ? WHERE content_hash = ? AND path != ?",
+                    (str(path), path.name, document_root, now, content_hash, str(path)),
+                )
             existing = self.get_by_hash(content_hash)
             if existing is None:
                 raise DocumentNotFoundError("Duplicate document disappeared during registration")
             if existing.path != str(path):
-                existing = self.update(
-                    existing.id, path=str(path), filename=path.name, document_root=document_root
-                )
+                raise SourceChangedError("Another document now has this content")
             return existing
-
-        self._insert_tags(conn, doc_id, tags)
-        conn.commit()
-        return self._require_document(doc_id)
 
     @staticmethod
     def _insert_tags(conn: sqlite3.Connection, document_id: UUID, tags: list[str]) -> None:
@@ -326,16 +338,20 @@ class DocumentStore(ThreadSafeSQLiteStore):
         Returns:
             Document if found, None otherwise
         """
+        return self._read_document("id = ?", (str(document_id),))
+
+    def _read_document(self, condition: str, params: tuple[str, ...]) -> Document | None:
+        """Read the row that matches the lookup or ownership condition, in one query."""
         conn = self._get_conn()
         cursor = conn.execute(
-            """
+            f"""
             SELECT id, content_hash, path, filename, doc_type, title,
                    size_bytes, page_count, word_count, document_root,
                    status, extraction_status, extraction_error,
                    indexed_at, last_verified, created_at
-            FROM documents WHERE id = ?
+            FROM documents WHERE {condition}
             """,
-            (str(document_id),),
+            params,
         )
         row = cursor.fetchone()
 
@@ -354,15 +370,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
         Returns:
             Document if found, None otherwise
         """
-        conn = self._get_conn()
-        cursor = conn.execute(
-            "SELECT id FROM documents WHERE content_hash = ?",
-            (content_hash,),
-        )
-        row = cursor.fetchone()
-        if row:
-            return self.read(UUID(row[0]))
-        return None
+        return self._read_document("content_hash = ?", (content_hash,))
 
     def update(
         self,
@@ -378,6 +386,8 @@ class DocumentStore(ThreadSafeSQLiteStore):
         content_hash: str | None = None,
         document_root: str | None | UnsetType = UNSET,
         size_bytes: int | None = None,
+        *,
+        expected: Document | None = None,
     ) -> Document:
         """
         Update document metadata.
@@ -398,6 +408,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
             document_root: New document root (pass None for a file outside of
                 every root; leave UNSET to keep the current value)
             size_bytes: New file size (when file modified)
+            expected: Registration observed before reconciling a file
 
         Returns:
             Updated Document
@@ -405,10 +416,6 @@ class DocumentStore(ThreadSafeSQLiteStore):
         Raises:
             DocumentNotFoundError: If not found
         """
-        # Verify exists
-        if self.read(document_id) is None:
-            raise DocumentNotFoundError(f"Document not found: {document_id}")
-
         conn = self._get_conn()
         updates = []
         params: list[Any] = []
@@ -446,21 +453,8 @@ class DocumentStore(ThreadSafeSQLiteStore):
             params.append(filename)
 
         if content_hash is not None:
-            # Check for hash collision before updating — another document
-            # may already have this hash (e.g., duplicate file content).
-            existing_with_hash = self.get_by_hash(content_hash)
-            if existing_with_hash and existing_with_hash.id != document_id:
-                # Another document already has this content hash.
-                # This means the file was modified to match an existing document.
-                # Skip the hash update to avoid UNIQUE constraint violation.
-                logger.debug(
-                    f"Skipping content_hash update for {document_id}: "
-                    f"hash {content_hash[:16]}... already belongs to "
-                    f"{existing_with_hash.id}"
-                )
-            else:
-                updates.append("content_hash = ?")
-                params.append(content_hash)
+            updates.append("content_hash = ?")
+            params.append(content_hash)
 
         if is_set(document_root):
             updates.append("document_root = ?")
@@ -470,18 +464,36 @@ class DocumentStore(ThreadSafeSQLiteStore):
             updates.append("size_bytes = ?")
             params.append(size_bytes)
 
-        if updates:
-            updates.append("indexed_at = ?")
-            params.append(datetime.now(UTC).isoformat())
-            params.append(str(document_id))
+        if not updates:
+            return self._require_document(document_id)
 
-            conn.execute(
-                f"UPDATE documents SET {', '.join(updates)} WHERE id = ?",
-                params,
+        updates.append("indexed_at = ?")
+        params.extend((datetime.now(UTC).isoformat(), str(document_id)))
+        where = "id = ?"
+        if expected is not None:
+            where += " AND path = ? AND content_hash = ? AND document_root IS ? AND status = ?"
+            params.extend(
+                (expected.path, expected.content_hash, expected.document_root, expected.status)
             )
-            conn.commit()
 
-        return self._require_document(document_id)
+        with conn:
+            try:
+                cursor = conn.execute(
+                    f"UPDATE documents SET {', '.join(updates)} WHERE {where}", params
+                )
+            except sqlite3.IntegrityError as e:
+                if e.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+                    raise
+                # Never change the size or queue state but silently keep the old hash.
+                raise SourceChangedError("Another document now has this content") from e
+            if not cursor.rowcount and expected is not None:
+                raise SourceChangedError("Document changed during reconciliation")
+            if content_hash is not None and extraction_status == ExtractionStatus.QUEUED:
+                # Invalidate the old submission even if we stop before enqueue().
+                conn.execute(
+                    "DELETE FROM processing_attempts WHERE document_id = ?", (str(document_id),)
+                )
+            return self._require_document(document_id)
 
     # Processing attempts
     #
@@ -512,22 +524,40 @@ class DocumentStore(ThreadSafeSQLiteStore):
         return attempt
 
     def mark_queued(
-        self, document_id: UUID, *, previous: ExtractionStatus | None = None
+        self,
+        document_id: UUID,
+        *,
+        previous: ExtractionStatus | Document | None = None,
+        pending: bool = False,
     ) -> str | None:
         """Mark a document as waiting for this process, clearing an earlier error.
 
         Returns the attempt to claim it with, or None if it does not exist or, with
-        ``previous``, no longer has that status.
+        ``previous``, no longer matches that status or snapshot, or a live process has taken it.
+        A deferred submission (``pending``) also leaves a finished document alone.
         """
         conn = self._get_conn()
         with conn:
+            if previous is not None or pending:
+                # Recovery can race with another recovery of the same queued row.
+                # Its status alone cannot tell us that the owner has changed.
+                conn.execute("BEGIN IMMEDIATE")
+                if self.is_being_processed(document_id):
+                    return None
+                if isinstance(previous, Document):
+                    # A retry can finish with a different failure while recovery waits for room.
+                    if self.read(document_id) != previous:
+                        return None
+                    previous = None  # The whole row was checked under the write lock.
             cursor = conn.execute(
                 "UPDATE documents SET extraction_status = 'queued', extraction_error = NULL, "
-                "indexed_at = ? WHERE id = ? "
+                "indexed_at = ? WHERE id = ? AND status != 'deleted' "
+                "AND (? OR extraction_status != 'indexed') "
                 "AND extraction_status = COALESCE(?, extraction_status)",
                 (
                     datetime.now(UTC).isoformat(),
                     str(document_id),
+                    not pending,
                     previous.value if previous else None,
                 ),
             )
@@ -544,16 +574,18 @@ class DocumentStore(ThreadSafeSQLiteStore):
         )
         return row is not None and _is_alive(row[0])
 
-    def claim(self, document_id: UUID, attempt: str) -> bool:
-        """Start processing a queued document, unless it is gone, deleted or already claimed."""
+    def claim(self, document_id: UUID, attempt: str, *, require_current: bool = False) -> bool:
+        """Take queued work, optionally only for the submission still named in the registry."""
         conn = self._get_conn()
         with conn:
             cursor = conn.execute(
                 "UPDATE documents SET extraction_status = 'processing', indexed_at = ? "
-                "WHERE id = ? AND extraction_status = 'queued' AND status != 'deleted'",
-                (datetime.now(UTC).isoformat(), str(document_id)),
+                "WHERE id = ? AND extraction_status = 'queued' AND status != 'deleted' "
+                "AND (? OR EXISTS (SELECT 1 FROM processing_attempts "
+                "WHERE document_id = documents.id AND token = ?))",
+                (datetime.now(UTC).isoformat(), str(document_id), not require_current, attempt),
             )
-            if cursor.rowcount == 1:
+            if cursor.rowcount == 1 and not require_current:
                 self._record_attempt(conn, document_id, attempt)
         return cursor.rowcount == 1
 
@@ -568,12 +600,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
 
     def read_owned(self, document_id: UUID, attempt: str) -> Document | None:
         """Read a document that an attempt has claimed, unless it no longer owns it."""
-        row = (
-            self._get_conn()
-            .execute(f"SELECT 1 FROM documents WHERE {self._OWNED}", (str(document_id), attempt))
-            .fetchone()
-        )
-        return self.read(document_id) if row else None
+        return self._read_document(self._OWNED, (str(document_id), attempt))
 
     def _update_owned(
         self,
@@ -592,7 +619,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
         with conn:
             cursor = conn.execute(
                 f"UPDATE OR IGNORE documents SET {', '.join(f'{name} = ?' for name in changes)} "
-                f"WHERE {self._OWNED} {' '.join(f'AND {name} = ?' for name in known)}",
+                f"WHERE {self._OWNED} {' '.join(f'AND {name} IS ?' for name in known)}",
                 (
                     *changes.values(),
                     str(document.id),
@@ -632,9 +659,17 @@ class DocumentStore(ThreadSafeSQLiteStore):
         )
 
     def complete_indexing(self, document: Document, attempt: str) -> Document:
-        """Record that all of a document is indexed."""
+        """Finish only for the registration whose points were published.
+
+        A move or retirement can fail after publication but before this write.
+        The worker must retry at the new location if it still owns the attempt.
+        """
         return self._update_owned(
-            document, attempt, extraction_status="indexed", extraction_error=None
+            document,
+            attempt,
+            ("content_hash", "path", "document_root"),
+            extraction_status="indexed",
+            extraction_error=None,
         )
 
     def end_processing_attempt(
@@ -671,7 +706,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
                 "UPDATE documents SET extraction_status = 'indexed', extraction_error = NULL, "
                 "title = COALESCE(?, title), page_count = COALESCE(?, page_count), "
                 "word_count = COALESCE(?, word_count), indexed_at = ? "
-                "WHERE id = ? AND content_hash = ? "
+                "WHERE id = ? AND content_hash = ? AND status != 'deleted' "
                 "AND extraction_status IN ('extracted', 'indexed')",
                 (
                     document.title,
@@ -694,7 +729,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
             cursor = conn.execute(
                 "UPDATE documents SET extraction_status = 'extracted', extraction_error = NULL, "
                 "indexed_at = ?, word_count = ?, page_count = ? WHERE id = ? AND content_hash = ? "
-                "AND extraction_status IN ('extracted', 'indexed')",
+                "AND status != 'deleted' AND extraction_status IN ('extracted', 'indexed')",
                 (
                     datetime.now(UTC).isoformat(),
                     document.word_count,
@@ -707,20 +742,38 @@ class DocumentStore(ThreadSafeSQLiteStore):
                 raise SourceChangedError("Document changed before it was indexed")
             return self._record_attempt(conn, document.id)
 
+    @staticmethod
+    def _queue_missing_index(conn: sqlite3.Connection, document_id: UUID) -> None:
+        """A registration that survived removal of its points needs repair unless already busy."""
+        conn.execute(
+            "UPDATE documents SET extraction_status = 'queued' WHERE id = ? "
+            "AND status != 'deleted' AND extraction_status = 'indexed'",
+            (str(document_id),),
+        )
+
     def mark_deleted(self, document: Document) -> bool:
         """Mark a document as deleted, unless its file or content is another one meanwhile."""
         conn = self._get_conn()
         with conn:
             cursor = conn.execute(
                 "UPDATE documents SET status = 'deleted', indexed_at = ? "
-                "WHERE id = ? AND path = ? AND content_hash = ?",
+                "WHERE id = ? AND path = ? AND content_hash = ? "
+                "AND document_root IS ? AND status = ?",
                 (
                     datetime.now(UTC).isoformat(),
                     str(document.id),
                     document.path,
                     document.content_hash,
+                    document.document_root,
+                    document.status,
                 ),
             )
+            if cursor.rowcount:
+                conn.execute(
+                    "DELETE FROM processing_attempts WHERE document_id = ?", (str(document.id),)
+                )
+            else:
+                self._queue_missing_index(conn, document.id)
         return cursor.rowcount == 1
 
     def update_tags(
@@ -751,23 +804,40 @@ class DocumentStore(ThreadSafeSQLiteStore):
             self._insert_tags(conn, document_id, tags)
         return self._require_document(document_id)
 
-    def delete(self, document_id: UUID) -> None:
+    def delete(self, document_id: UUID, *, expected: Document | None = None) -> None:
         """
         Delete a document.
 
         Args:
             document_id: Document UUID
+            expected: Registration whose index was just removed, if applicable
 
         Raises:
             DocumentNotFoundError: If not found
+            SourceChangedError: If another writer changed the registration
         """
-        # Verify exists
-        if self.read(document_id) is None:
-            raise DocumentNotFoundError(f"Document not found: {document_id}")
-
         conn = self._get_conn()
-        conn.execute("DELETE FROM documents WHERE id = ?", (str(document_id),))
-        conn.commit()
+        with conn:
+            if expected is None:
+                cursor = conn.execute("DELETE FROM documents WHERE id = ?", (str(document_id),))
+                if not cursor.rowcount:
+                    raise DocumentNotFoundError(f"Document not found: {document_id}")
+                return
+            cursor = conn.execute(
+                "DELETE FROM documents WHERE id = ? AND path = ? AND content_hash = ? "
+                "AND document_root IS ? AND status = ?",
+                (
+                    str(document_id),
+                    expected.path,
+                    expected.content_hash,
+                    expected.document_root,
+                    expected.status,
+                ),
+            )
+            if cursor.rowcount:
+                return
+            self._queue_missing_index(conn, document_id)
+        raise SourceChangedError(f"Document changed during removal: {document_id}. Try again")
 
     def replace_visuals(self, document_id: UUID, rows: list[DocumentVisual]) -> None:
         """Replace all visuals atomically, rejecting rows for another document."""
@@ -1127,26 +1197,15 @@ class DocumentStore(ThreadSafeSQLiteStore):
             DocumentRoot
         """
         conn = self._get_conn()
-        now = datetime.now(UTC)
-
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO document_roots (path, name, recursive, enabled, added_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (path, name, 1 if recursive else 0, 1 if enabled else 0, now.isoformat()),
-        )
-        conn.commit()
-
-        return DocumentRoot(
-            path=path,
-            added_at=now,
-            last_scanned=None,
-            file_count=0,
-            name=name,
-            recursive=recursive,
-            enabled=enabled,
-        )
+        with conn:
+            conn.execute(
+                "INSERT INTO document_roots (path, name, recursive, enabled, added_at) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(path) DO NOTHING",
+                (path, name, recursive, enabled, datetime.now(UTC).isoformat()),
+            )
+            root = self.get_root(path)
+            assert root is not None
+            return root
 
     def get_root(self, path: str) -> DocumentRoot | None:
         """
@@ -1214,21 +1273,32 @@ class DocumentStore(ThreadSafeSQLiteStore):
         )
         conn.commit()
 
-    def remove_root(self, path: str) -> None:
+    def remove_root(self, path: str, *, if_empty: bool = False) -> bool:
         """
         Remove a document root.
 
         Args:
             path: Directory path
+            if_empty: Keep the root if it still owns any documents
         """
         conn = self._get_conn()
-        conn.execute("DELETE FROM document_roots WHERE path = ?", (path,))
-        conn.commit()
+        with conn:
+            cursor = conn.execute(
+                "DELETE FROM document_roots WHERE path = ? AND "
+                "(? OR NOT EXISTS (SELECT 1 FROM documents WHERE document_root = ?))",
+                (path, not if_empty, path),
+            )
+            return cursor.rowcount == 1
 
-    def count(self) -> int:
-        """Get total document count."""
+    def count(self, *, document_root: str | None = None) -> int:
+        """Count registrations, including rows that cannot be decoded."""
         conn = self._get_conn()
-        cursor = conn.execute("SELECT COUNT(*) FROM documents")
+        if document_root is not None:
+            cursor = conn.execute(
+                "SELECT COUNT(*) FROM documents WHERE document_root = ?", (document_root,)
+            )
+        else:
+            cursor = conn.execute("SELECT COUNT(*) FROM documents")
         return int(cursor.fetchone()[0])
 
     def queue_counts(self) -> dict[str, int]:
@@ -1325,13 +1395,10 @@ class DocumentStore(ThreadSafeSQLiteStore):
             Document if found, None otherwise. Of several, for contents that the
             file had one after the other, the latest that is not deleted.
         """
-        cursor = self._get_conn().execute(
-            "SELECT id FROM documents WHERE path = ? "
-            "ORDER BY status = 'deleted', created_at DESC LIMIT 1",
+        return self._read_document(
+            "path = ? ORDER BY status = 'deleted', created_at DESC LIMIT 1",
             (path,),
         )
-        row = cursor.fetchone()
-        return self.read(UUID(row[0])) if row else None
 
     def list_present(self, path: str) -> list[UUID]:
         """IDs of the documents of a file path that are not deleted, normally one at most."""

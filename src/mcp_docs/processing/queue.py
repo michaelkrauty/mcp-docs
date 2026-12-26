@@ -188,7 +188,8 @@ class DocumentProcessor:
         been fixed since. Those of deleted files are left out, and CANCELLED
         ones, which a user cancelled.
         """
-        taken = 0
+        taken: set[UUID] = set()
+        running = self._running
         for status in (
             ExtractionStatus.QUEUED,
             ExtractionStatus.PROCESSING,
@@ -197,7 +198,15 @@ class DocumentProcessor:
         ):
             for doc in self.document_store.iter_all(extraction_status=status):
                 await asyncio.sleep(0)  # Requests are answered in between.
-                if doc.status == DocumentStatus.DELETED:
+                # Workers can finish during this pass. Do not immediately retry
+                # our own failed indexing when we reach the extracted rows.
+                if running and not self._running:
+                    return
+                if (
+                    doc.id in taken
+                    or doc.status == DocumentStatus.DELETED
+                    or doc.extraction_status != status
+                ):
                     continue
                 if status == ExtractionStatus.FAILED:
                     error = doc.extraction_error or ""
@@ -215,16 +224,15 @@ class DocumentProcessor:
                         continue
                 if self.document_store.is_being_processed(doc.id):
                     continue
-                if self._is_full():
-                    logger.warning(f"Queue full, leaving {doc.id} and others for later")
+                if self._is_full() and (not self._running or not await self._wait_for_room()):
                     return
                 # Another server that starts now may have been faster.
-                if attempt := self.document_store.mark_queued(doc.id, previous=status):
+                if attempt := self.document_store.mark_queued(doc.id, previous=doc):
                     priority = 2 if status == ExtractionStatus.FAILED else 1
                     self.queue.put_nowait(ProcessingTask(doc.id, attempt, priority))
-                    taken += 1
+                    taken.add(doc.id)
         if taken:
-            logger.info(f"Queued {taken} documents left by an earlier process")
+            logger.info(f"Queued {len(taken)} documents left by an earlier process")
 
     async def stop(self, timeout: float = 10.0) -> None:
         """
@@ -233,15 +241,22 @@ class DocumentProcessor:
         Args:
             timeout: Seconds that busy workers get to finish their document
         """
-        if not self._workers:
-            return
         self._running = False
+        self._room.set()
         if self._busy:
             await asyncio.wait(set(self._busy), timeout=timeout)
         for worker in self._workers:
             worker.cancel()
         await asyncio.gather(*self._workers, return_exceptions=True)
         self._workers.clear()
+        # The process can outlive this processor. A replacement must be able to
+        # recover submissions which never made it to a worker's finally block.
+        while not self.queue.empty():
+            task = self.queue.get_nowait()
+            try:
+                self.document_store.release_attempt(task.document_id, task.attempt)
+            finally:
+                self.queue.task_done()
         if self._executor is not None:
             self._executor.shutdown(wait=False)
             self._executor = None
@@ -257,23 +272,29 @@ class DocumentProcessor:
             timeout: Max time to wait if queue is full (seconds)
 
         Returns:
-            True if enqueued, False if the queue is still full after the timeout. The
-            document then stays queued in the registry, for the next recovery.
+            True if submitted or already taken, False on timeout or shutdown.
+            A rejected submission does not change the persisted processing state.
 
         Raises:
             DocumentNotFoundError: If the document is not registered
         """
         try:
             async with asyncio.timeout(timeout):
-                while self._is_full():
-                    self._room.clear()
-                    await self._room.wait()
+                if not await self._wait_for_room():
+                    return False
         except TimeoutError:
-            queued = ExtractionStatus.QUEUED
-            self.document_store.update(document_id, extraction_status=queued, extraction_error=None)
             logger.warning(f"Queue full ({self.queue.qsize()}), not taking {document_id}")
             return False
-        self._submit(document_id, priority)
+        with suppress(SourceChangedError):  # Already taken or finished while waiting.
+            self._submit(document_id, priority)
+        return True
+
+    async def _wait_for_room(self) -> bool:
+        while self._is_full():
+            self._room.clear()
+            await self._room.wait()
+            if not self._running:
+                return False
         return True
 
     def _is_full(self) -> bool:
@@ -281,9 +302,11 @@ class DocumentProcessor:
 
     def _submit(self, document_id: UUID, priority: int = 0) -> None:
         """Queue a document at once, however many there are."""
-        attempt = self.document_store.mark_queued(document_id)
+        attempt = self.document_store.mark_queued(document_id, pending=True)
         if attempt is None:
-            raise DocumentNotFoundError(f"Document not found: {document_id}")
+            if self.document_store.read(document_id) is None:
+                raise DocumentNotFoundError(f"Document not found: {document_id}")
+            raise SourceChangedError(f"Document no longer pending: {document_id}")
         self.queue.put_nowait(ProcessingTask(document_id, attempt, priority))
         logger.debug(f"Enqueued document {document_id} for processing")
 
@@ -309,7 +332,7 @@ class DocumentProcessor:
         """Extract and index one document, unless another process has claimed it."""
         store, document_id, attempt = self.document_store, task.document_id, task.attempt
         try:
-            if not store.claim(document_id, attempt):
+            if not store.claim(document_id, attempt, require_current=True):
                 return ProcessingResult(document_id, ProcessingStatus.SKIPPED)
             started = datetime.now(UTC)
             try:
@@ -380,11 +403,12 @@ class DocumentProcessor:
         store, indexer = self.document_store, self.indexer
         result = ScanResult(root_path=document.document_root or "", scanned_at=datetime.now(UTC))
         async with indexer.collection_operation(write=True) if indexer else nullcontext():
+            # Both the lock and hashing can take long. Check ownership last,
+            # before reconciliation can retire this document or move another.
+            if await self._hash_file(Path(document.path)) != content_hash:
+                return
             current = store.read_owned(document.id, attempt)
             if current is None or current.path != document.path:
-                return
-            # The lock may have been taken for long.
-            if await self._hash_file(Path(current.path)) != content_hash:
                 return
             pending = await DocumentScanner(store).reconcile(
                 Path(current.path),
@@ -397,7 +421,7 @@ class DocumentProcessor:
         for error in result.errors:
             logger.warning(error)
         for document_id in pending:
-            with suppress(DocumentNotFoundError):  # Someone may have deleted it by now.
+            with suppress(DocumentNotFoundError, SourceChangedError):
                 self._submit(document_id)
 
     async def _extract(self, document: Document) -> ExtractedContent:

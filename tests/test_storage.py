@@ -5,6 +5,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -335,6 +337,50 @@ class TestConcurrentRegistration:
         assert doc1.id == doc2.id
         assert doc1.content_hash == doc2.content_hash
 
+    def test_failed_tag_write_rolls_back_registration(
+        self, store: DocumentStore, sample_file: Path
+    ) -> None:
+        conn = store._get_conn()
+        conn.execute("""
+            CREATE TEMP TRIGGER fail_tag BEFORE INSERT ON document_tags WHEN NEW.tag = 'bad'
+            BEGIN SELECT RAISE(ABORT, 'tag write failed'); END
+        """)
+        with pytest.raises(sqlite3.IntegrityError, match="tag write failed"):
+            store.register(sample_file, tags=["first", "bad"])
+        assert not conn.in_transaction and store.count() == 0
+        other = DocumentStore(store.db_path)
+        try:
+            assert other.register(sample_file, tags=["second"]).tags == ["second"]
+        finally:
+            other.close()
+
+    @pytest.mark.parametrize("concurrent", ["newer", "duplicate"])
+    def test_late_modification_never_mixes_two_versions(
+        self, store: DocumentStore, sample_file: Path, concurrent: str
+    ) -> None:
+        observed = store.register(sample_file)
+        other = DocumentStore(store.db_path)
+        try:
+            if concurrent == "newer":
+                other.update(observed.id, content_hash="newer")
+            else:
+                copy = sample_file.with_name("copy.txt")
+                copy.write_text("same content")
+                other.register(copy, content_hash="collision")
+            current = other.read(observed.id)
+            with pytest.raises(SourceChangedError):
+                store.update(
+                    observed.id,
+                    expected=observed,
+                    content_hash="collision",
+                    size_bytes=1,
+                    extraction_status=ExtractionStatus.QUEUED,
+                )
+            assert not store._get_conn().in_transaction
+            assert other.read(observed.id) == current
+        finally:
+            other.close()
+
     def test_concurrent_registration_no_duplicates(
         self, temp_dir: Path
     ) -> None:
@@ -465,6 +511,26 @@ class TestProcessingAttempts:
             assert store.is_being_processed(doc.id)
         finally:
             other.close()
+
+    def test_only_one_recovery_takes_a_waiting_document(
+        self, store: DocumentStore, doc: Document
+    ) -> None:
+        ready = threading.Barrier(2)
+
+        def recover() -> str | None:
+            other = DocumentStore(store.db_path)
+            try:
+                assert not other.is_being_processed(doc.id)
+                ready.wait(timeout=10)
+                return other.mark_queued(doc.id, previous=ExtractionStatus.QUEUED)
+            finally:
+                other.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(recover) for _ in range(2)]
+            attempts = [f.result() for f in futures]
+        assert attempts.count(None) == 1
+        assert store.is_being_processed(doc.id)
 
     def test_liveness_of_the_owner(self, store: DocumentStore, doc: Document) -> None:
         assert not store.is_being_processed(doc.id)  # Registered, but nobody took it.

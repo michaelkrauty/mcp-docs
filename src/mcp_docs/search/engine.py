@@ -32,6 +32,7 @@ from vector_core.storage.embedding_fragments import (
     fragment_marker,
     is_derived_fragment,
 )
+from vector_core.storage.embedding_migration import active_embedding_collection
 
 from mcp_docs.embedding import EmbeddingCollection, embedding_operation
 from mcp_docs.models import DocumentNotFoundError
@@ -173,6 +174,15 @@ def _normalize_tag_filters(tags: list[str]) -> list[str]:
     """
     normalized = (tag.lower().strip() for tag in tags)
     return [tag for tag in normalized if tag]
+
+
+def _filters(doc_type: str | None, tags: list[str] | None) -> list[FieldCondition]:
+    conditions = []
+    if doc_type:
+        conditions.append(FieldCondition(key="doc_type", match=MatchValue(value=doc_type)))
+    for tag in _normalize_tag_filters(tags or []):
+        conditions.append(FieldCondition(key="tags", match=MatchValue(value=tag)))
+    return conditions
 
 
 @dataclass
@@ -381,14 +391,7 @@ class DocumentSearchEngine(EmbeddingCollection):
         if (image is not None or modality == "visual") and not images:
             raise ValueError("Visual search requires an image-capable embedding profile")
 
-        filter_conditions: list[FieldCondition] = []
-        if doc_type:
-            filter_conditions.append(
-                FieldCondition(key="doc_type", match=MatchValue(value=doc_type))
-            )
-        if tags:
-            for tag in _normalize_tag_filters(tags):
-                filter_conditions.append(FieldCondition(key="tags", match=MatchValue(value=tag)))
+        filter_conditions = _filters(doc_type, tags)
 
         if image is not None:
             parts: list[TextPart | ImagePart] = [TextPart(query)] if query.strip() else []
@@ -483,9 +486,43 @@ class DocumentSearchEngine(EmbeddingCollection):
             results.append(entry.item)
         return results
 
+    async def search_sparse(
+        self,
+        query: str,
+        *,
+        limit: int,
+        doc_type: str | None,
+        tags: list[str] | None,
+        include_chunks: bool,
+        include_full_content: bool,
+    ) -> list[SearchResult] | None:
+        """Search stored keywords after an outage, or return None if no fallback is possible."""
+        await self._ensure_components()
+        assert self.storage is not None and self._searcher is not None
+        if not self._searcher.sparse_weight:
+            return None
+        sparse = self.global_vocab.vectorize_query(query)
+        if not sparse.indices:
+            return None
+        # Resolving the dense dimension may itself have failed. Read only the
+        # published target; never start or resume a migration to search it.
+        collection = await active_embedding_collection(self.storage, self.collection_name)
+        if collection is None:
+            return None
+        return await self._query(
+            None,
+            sparse,
+            [*TEXT_FILTERS, *_filters(doc_type, tags)],
+            limit,
+            include_chunks,
+            query,
+            include_full_content,
+            collection=collection,
+        )
+
     async def _query(
         self,
-        dense_vector: list[float],
+        dense_vector: list[float] | None,
         sparse_vector: SparseVector,
         filter_conditions: list[FieldCondition | Filter],
         limit: int,
@@ -493,13 +530,15 @@ class DocumentSearchEngine(EmbeddingCollection):
         query: str,
         full: bool,
         sparse_weight: float | None = None,
+        collection: str | None = None,
     ) -> list[SearchResult]:
         """Run one ranked search over the active collection."""
         if self._searcher is None:
             raise RuntimeError("Search engine not initialized. Call _ensure_components() first.")
         results = await self._searcher.search(
-            collection=self.collection_name,
-            dense_query=dense_vector,
+            collection=collection or self.collection_name,
+            dense_query=dense_vector or [],
+            dense_weight=0.0 if dense_vector is None else None,
             sparse_query=sparse_vector,
             # These go straight to Filter.must, which accepts nested filters as
             # well as the annotated field conditions.

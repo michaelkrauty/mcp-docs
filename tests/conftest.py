@@ -9,22 +9,79 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import httpx
 import pytest
 
-# Set before anything reads the settings, which happens once.
+# Pydantic matches environment names case-insensitively. Remove every spelling
+# before setting defaults, including credentials, OCR and collection overrides.
+for key in list(os.environ):
+    if key.upper().startswith(("VECTOR_", "DOCS_")) or key.upper() in {
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+    }:
+        del os.environ[key]
+
+# Stdio subprocesses inherit HOME but not necessarily the service settings.
 _test_state = tempfile.TemporaryDirectory(prefix="mcp-docs-tests-")
+TEST_DATA_DIR = Path(_test_state.name)
 atexit.register(_test_state.cleanup)
-os.environ["VECTOR_SHARED_DATA_DIR"] = str(Path(_test_state.name) / "data")
-os.environ["VECTOR_CACHE_DIR"] = str(Path(_test_state.name) / "cache")
-os.environ["VECTOR_EMBEDDING_CONFIG"] = ""  # Never read the host's embedding.toml.
-os.environ["DOCS_CONFIG"] = ""  # Never read the host's config.toml.
-os.environ["VECTOR_QDRANT_URL"] = os.environ.get("MCP_DOCS_TEST_QDRANT_URL", "http://127.0.0.1:1")
-os.environ["VECTOR_EMBEDDING_URL"] = os.environ.get(
-    "MCP_DOCS_TEST_EMBEDDING_URL", "http://127.0.0.1:1"
+_QDRANT_URL = os.environ.get("MCP_DOCS_TEST_QDRANT_URL", "").strip().rstrip("/")
+_EMBEDDING_URL = (
+    os.environ.get("MCP_DOCS_TEST_EMBEDDING_URL", "").strip().rstrip("/").removesuffix("/v1")
 )
-# An unavailable service fails at once instead of being waited for.
-os.environ["VECTOR_EMBEDDING_DOCUMENT_RETRY_TIMEOUT_SECONDS"] = "0"
-os.environ["VECTOR_EMBEDDING_QUERY_RETRY_TIMEOUT_SECONDS"] = "0"
+_EMBEDDING_MODEL = os.environ.get("MCP_DOCS_TEST_EMBEDDING_MODEL", "").strip()
+# An unsupported scheme fails before opening a socket, even on a host with local services.
+_OFFLINE = "offline://disabled"
+os.environ.update(
+    HOME=str(TEST_DATA_DIR),
+    XDG_CONFIG_HOME=str(TEST_DATA_DIR / ".config"),
+    XDG_CACHE_HOME=str(TEST_DATA_DIR / ".cache"),
+    XDG_DATA_HOME=str(TEST_DATA_DIR / ".local/share"),
+    VECTOR_SHARED_DATA_DIR=str(TEST_DATA_DIR / "data"),
+    VECTOR_CACHE_DIR=str(TEST_DATA_DIR / "cache"),
+    VECTOR_EMBEDDING_CONFIG="",
+    DOCS_CONFIG="",
+    VECTOR_QDRANT_URL=_QDRANT_URL or _OFFLINE,
+    VECTOR_EMBEDDING_MODEL=_EMBEDDING_MODEL,
+    VECTOR_EMBEDDING_DOCUMENT_RETRY_TIMEOUT_SECONDS="0",
+    VECTOR_EMBEDDING_QUERY_RETRY_TIMEOUT_SECONDS="0",
+)
+
+
+def qdrant_available() -> bool:
+    """Check the selected test Qdrant, if any."""
+    if not _QDRANT_URL:
+        return False
+    try:
+        return httpx.get(f"{_QDRANT_URL}/collections", timeout=2.0).status_code == 200
+    except (httpx.HTTPError, httpx.InvalidURL):
+        return False
+
+
+def _probe_embedding_service() -> int | None:
+    """Check the selected model and get its width before any settings are cached."""
+    if not _EMBEDDING_URL:
+        return None
+    try:
+        response = httpx.post(
+            f"{_EMBEDDING_URL}/v1/embeddings",
+            json={"model": _EMBEDDING_MODEL, "input": "probe"},
+            timeout=10.0,
+        )
+        if response.status_code != 200:
+            return None
+        vector = response.json()["data"][0]["embedding"]
+        return len(vector) if isinstance(vector, list) and vector else None
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, LookupError, TypeError):
+        return None
+
+
+_QDRANT_AVAILABLE = qdrant_available()
+# Never pair a real endpoint with the fallback width used by offline tests.
+_EMBEDDING_DIM = _probe_embedding_service()
+os.environ["VECTOR_EMBEDDING_URL"] = _EMBEDDING_URL if _EMBEDDING_DIM else _OFFLINE
+os.environ["VECTOR_EMBEDDING_DIM"] = str(_EMBEDDING_DIM or 128)
 
 from vector_core.settings import settings as _vector_settings  # noqa: E402
 
@@ -32,46 +89,18 @@ from vector_core.settings import settings as _vector_settings  # noqa: E402
 _ = _vector_settings.cache_dir
 
 
-def qdrant_available() -> bool:
-    """Check if Qdrant is running."""
-    import httpx
-
-    url = os.environ.get("MCP_DOCS_TEST_QDRANT_URL")
-    if not url:
-        return False
-    try:
-        response = httpx.get(f"{url}/collections", timeout=2.0)
-        return response.status_code == 200
-    except Exception:
-        return False
-
-
-def embedding_available() -> bool:
-    """Check if embedding service is running."""
-    import httpx
-
-    url = os.environ.get("MCP_DOCS_TEST_EMBEDDING_URL")
-    if not url:
-        return False
-    try:
-        response = httpx.get(f"{url}/health", timeout=2.0)
-        return response.status_code == 200
-    except Exception:
-        return False
-
-
 requires_qdrant = pytest.mark.skipif(
-    not qdrant_available(),
-    reason="Qdrant not available at localhost:6333",
+    not _QDRANT_AVAILABLE,
+    reason="Set MCP_DOCS_TEST_QDRANT_URL to an available test service",
 )
 
 requires_embedding = pytest.mark.skipif(
-    not embedding_available(),
-    reason="Embedding service not available at localhost:8080",
+    not _EMBEDDING_DIM,
+    reason="Set MCP_DOCS_TEST_EMBEDDING_URL to an available test service",
 )
 
 requires_services = pytest.mark.skipif(
-    not (qdrant_available() and embedding_available()),
+    not (_QDRANT_AVAILABLE and _EMBEDDING_DIM),
     reason="Qdrant and/or embedding service not available",
 )
 
@@ -105,10 +134,9 @@ async def qdrant_storage():
     """Create QdrantStorage instance for testing."""
     from vector_core import QdrantStorage
 
-    url = os.environ.get("MCP_DOCS_TEST_QDRANT_URL")
-    if not url:
+    if not _QDRANT_URL:
         pytest.skip("Set MCP_DOCS_TEST_QDRANT_URL to an isolated test service")
-    storage = QdrantStorage(url=url)
+    storage = QdrantStorage(url=_QDRANT_URL)
     yield storage
     await storage.close()
 

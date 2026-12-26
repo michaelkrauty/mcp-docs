@@ -30,7 +30,9 @@ if TYPE_CHECKING:
     # Processes submitted documents, and returns the path and any error of each by its ID
     Drain = Callable[[], Awaitable[dict[str, tuple[Path, str | None]]]]
 
-COMMANDS = frozenset("search grep ls list show add tag rm root index status mcp skill".split())
+COMMANDS = frozenset(
+    "search grep ls list show add tag rm root index repair-vocabulary status mcp skill".split()
+)
 _VALUE_OPTIONS = frozenset(
     "--collection -n --limit -t --tag -T --type --modality --image --similar".split()
 )
@@ -290,6 +292,12 @@ def build_parser(json_errors: bool = False) -> argparse.ArgumentParser:
         "--force", action="store_true", help="rebuild all documents (requires --all or --visuals)"
     )
     sub.add_argument("--visuals", action="store_true", help="embed page images and images")
+    sub = command("repair-vocabulary", "Preview a vocabulary rebuild from stored text points")
+    sub.add_argument(
+        "--apply",
+        action="store_true",
+        help="replace the docs contribution to the shared vocabulary without reading source files",
+    )
     command("status", "Inspect embedding configuration and registry counts")
     command("mcp", "Start the MCP server on stdio")
     command("skill", "Print the bundled usage guide").add_argument("--path", action="store_true")
@@ -504,6 +512,8 @@ async def _dispatch(args: argparse.Namespace, deps: Deps, drain: Drain) -> dict:
                     visuals=opts.get("visuals", False),
                 )
             )
+        case "repair-vocabulary":
+            return await indexing.repair_vocabulary(apply=opts.get("apply", False))
         case "status":
             return await indexing.get_status()
     raise ValueError(f"Unknown command: {args.command}")
@@ -645,6 +655,8 @@ def _report(args: argparse.Namespace, result: dict, out: Printer) -> int:
     if not (args.json or args.quiet):
         if rows == []:
             out.note("no results")
+        elif result.get("dry_run") and args.command == "repair-vocabulary":
+            out.note("no changes; --apply replaces the docs contribution to the shared vocabulary")
         elif result.get("dry_run"):
             count = result["affected_count"]
             out.note(f"nothing removed; --apply unregisters the root and {count} document(s)")
