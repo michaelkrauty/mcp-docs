@@ -133,18 +133,19 @@ class DocumentScanner:
     def _is_unfinished(self, document: Document, path: Path) -> bool:
         """Whether an unchanged file still has to be processed, but no running process will.
 
-        The process that had it may have been interrupted. After a failure, it is
+        The process that had it may have been interrupted, or an endpoint may have been
+        down, which later scans make up for. After a failure to read the file, it is
         worth another try if the file has been moved here or touched since, for
         example made readable.
         """
+        from mcp_docs.extraction.ocr import is_incomplete_ocr  # Most commands scan nothing.
+
         status = document.extraction_status
         if status in {ExtractionStatus.INDEXED, ExtractionStatus.CANCELLED}:
             return False
         if self.document_store.is_being_processed(document.id):
             return False
-        if status == ExtractionStatus.FAILED or (
-            status == ExtractionStatus.EXTRACTED and document.extraction_error is not None
-        ):
+        if status == ExtractionStatus.FAILED and not is_incomplete_ocr(document.extraction_error):
             # File times lag behind the clock a little.
             return (
                 document.path != str(path)

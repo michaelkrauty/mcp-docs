@@ -58,6 +58,9 @@ class _OCRSettings(BaseModel, frozen=True, strict=True, extra="forbid"):
             return None
 
 
+_INCOMPLETE_OCR = "OCR incomplete for "
+
+
 class IncompleteOCRError(ExtractionError):
     """OCR left pages that a later attempt may still complete.
 
@@ -84,9 +87,14 @@ class IncompleteOCRError(ExtractionError):
             "starts from the last saved progress."
         )
         super().__init__(
-            f"OCR incomplete for {filename}: {len(failed_pages)} of {page_count} pages "
+            f"{_INCOMPLETE_OCR}{filename}: {len(failed_pages)} of {page_count} pages "
             f"failed and will be retried ({_describe_pages(failed_pages)}). {outcome}"
         )
+
+
+def is_incomplete_ocr(error: str | None) -> bool:
+    """Whether a recorded extraction error is an IncompleteOCRError."""
+    return error is not None and error.startswith(_INCOMPLETE_OCR)
 
 
 def _describe_pages(pages: list[int]) -> str:

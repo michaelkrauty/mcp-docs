@@ -8,6 +8,7 @@ from uuid import UUID
 
 import pytest
 
+from mcp_docs.extraction.ocr import IncompleteOCRError
 from mcp_docs.models import DocumentStatus, ExtractionStatus
 from mcp_docs.scanning import DocumentScanner, ScanResult
 from mcp_docs.storage.database import DocumentStore, compute_file_hash
@@ -880,7 +881,8 @@ class TestUnfinishedDocuments:
             ("queued", "of an earlier attempt", True),
             ("processing", None, True),
             ("extracted", None, True),  # It ended before the text was indexed.
-            ("extracted", "index offline", False),  # `docs index` can still do it.
+            ("extracted", "index offline", True),  # The file is not to blame.
+            ("failed", str(IncompleteOCRError("file1.pdf", [2], 3)), True),
             ("failed", "no text", False),
             ("indexed", None, False),
             ("cancelled", None, False),
