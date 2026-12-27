@@ -21,7 +21,7 @@ from vector_core import GlobalVocabulary
 
 from mcp_docs.extraction import ContentExtractor
 from mcp_docs.models import DocumentStatus, ExtractionStatus
-from mcp_docs.ops import documents, roots
+from mcp_docs.ops import documents, indexing, roots
 from mcp_docs.ops._common import Deps
 from mcp_docs.processing import DocumentProcessor
 from mcp_docs.scanning import DocumentScanner
@@ -621,7 +621,123 @@ async def test_registered_copy_takes_the_document_over(world) -> None:
     second = await world.register("b.txt")
     assert (second["id"], second["already_registered"]) == (first["id"], True)
     assert world.index() == {"one": "b.txt"} and len(world.present()) == 1
+    assert "same content" in second["notes"][0] and first["path"] in second["notes"][0]
     assert await world.scan() == {}
+    # A moved file is no copy.
+    (world.root / "b.txt").rename(world.root / "c.txt")
+    (world.root / "a.txt").unlink()
+    assert "notes" not in await world.register("c.txt")
+
+
+async def test_removal_of_a_file_that_a_scan_finds_again_says_so(world, tmp_path) -> None:
+    world.write("a.txt", "one")
+    await world.scan()
+    removed = await documents.delete_document(str(world.root / "a.txt"), deps=world.deps)
+    assert str(world.root) in removed["notes"][0] and "scan" in removed["notes"][0]
+    assert await world.scan() == {"new": 1}
+    outside = tmp_path / "b.txt"
+    outside.write_text("two")
+    await documents.register_document(str(outside), deps=world.deps)
+    assert "notes" not in await documents.delete_document(str(outside), deps=world.deps)
+
+
+class Killed(BaseException):
+    """Stands for the end of the process, after which nothing is cleaned up."""
+
+
+@pytest.mark.parametrize("command", ["rm", "index", "index --all"])
+async def test_killed_command_leaves_a_document_that_is_completed(
+    world, monkeypatch, command
+) -> None:
+    path = world.write("a.txt", "one")
+    await world.scan()
+    await world.process()
+    with monkeypatch.context() as context:
+        if command == "rm":
+            context.setattr(world.store, "delete", MagicMock(side_effect=Killed))
+            operation = documents.delete_document(str(path), deps=world.deps)
+        else:
+            context.setattr(world.storage, "scroll", AsyncMock(side_effect=Killed))
+            context.setattr(world.storage, "update_payload", AsyncMock())
+            operation = (
+                indexing.index_document(str(path), deps=world.deps)
+                if command == "index"
+                else world.indexer.index_all(force=True)
+            )
+        with pytest.raises(Killed):
+            await operation
+    assert [status for *_, status in world.present()] == ["extracted"]
+    await world.scan()
+    await world.process()
+    assert world.index() == {"one": "a.txt"}
+    assert [status for *_, status in world.present()] == ["indexed"]
+    world.check_counts()
+
+
+async def test_unreadable_index_is_not_taken_for_an_empty_one(world, monkeypatch) -> None:
+    """All documents would be extracted and embedded again."""
+    world.write("a.txt", "one")
+    await world.scan()
+    await world.process()
+    embed = AsyncMock(side_effect=AssertionError)
+    monkeypatch.setattr(world.indexer.embedder, "embed_all", embed)
+    offline = AsyncMock(side_effect=OSError("offline"))
+    monkeypatch.setattr(world.storage, "scroll_points", offline)
+    result = await indexing.index_documents(deps=world.deps)
+    assert "offline" in result["message"]
+    embed.assert_not_awaited()
+
+
+async def test_removal_needs_no_embedding_service(world, monkeypatch) -> None:
+    path = world.write("a.txt", "one")
+    await world.scan()
+    await world.process()
+    monkeypatch.setattr(
+        "mcp_docs.embedding.ensure_embedding_collection", AsyncMock(side_effect=OSError("down"))
+    )
+    assert (await documents.delete_document(str(path), deps=world.deps))["success"]
+    assert world.index() == {}
+
+
+async def test_status_lists_what_is_missing_from_the_index(world, monkeypatch) -> None:
+    for name in ("whole", "older", "missing", "partial", "waiting"):
+        world.write(f"{name}.txt", name)
+    await world.scan()
+    await world.process()
+    ids = {Path(document.path).stem: document.id for document in world.store.iter_all()}
+    world.store.update(ids["waiting"], extraction_status=ExtractionStatus.EXTRACTED)
+    for payload in [point.payload for point in world.storage.points.values()]:
+        name = payload["filename"]
+        if name == "older.txt" or (name == "partial.txt" and payload["type"] == "document"):
+            del payload["source_layout"]
+    # New tags replace the summary, but do not complete the text.
+    tagged = world.store.update_tags(ids["partial"], ["tag"])
+    await world.indexer.update_document_tags_in_index(tagged)
+    for name in ("missing", "waiting"):
+        await world.storage.delete_by_filter("", "document_id", str(ids[name]))
+
+    connection = MagicMock()
+    connection.__aenter__.return_value = world.storage
+    monkeypatch.setattr("vector_core.QdrantStorage", lambda: connection)
+    active = AsyncMock(return_value="docs")
+    monkeypatch.setattr(
+        "vector_core.storage.embedding_migration.active_embedding_collection", active
+    )
+    embedding = {"logical_collection_name": "docs"}
+    monkeypatch.setattr(indexing, "get_embedding_status", AsyncMock(return_value=embedding))
+    status = await indexing.get_status(deps=world.deps)
+    assert status["unindexed"]["count"] == 2
+    assert set(status["unindexed"]["ids"]) == {str(ids["missing"]), str(ids["partial"])}
+    assert "docs index" in status["notes"][0]
+    for name in ("missing", "partial"):
+        assert (await indexing.index_document(str(ids[name]), deps=world.deps))["success"]
+    status = await indexing.get_status(deps=world.deps)
+    assert status["unindexed"] == {"count": 0, "ids": []} and "notes" not in status
+
+    active.side_effect = OSError("offline")
+    status = await indexing.get_status(deps=world.deps)
+    assert status["unindexed"] is None and "offline" in status["notes"][0]
+    assert status["documents"] == 5
 
 
 async def test_failed_takeover_is_reported_and_retried(world, monkeypatch) -> None:

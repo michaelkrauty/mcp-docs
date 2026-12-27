@@ -54,6 +54,8 @@ NO_SPARSE = SparseVector(indices=[], values=[])
 
 # A passage can hold tens of thousands of characters, so results show an excerpt.
 EXCERPT_CHARS = 800
+# How much of a document is read at once
+READ_CHARS = 8000
 # How much of an excerpt comes before the match it shows
 LEAD_CHARS = 200
 # Points fetched at once with their complete text
@@ -110,6 +112,16 @@ def _match_start(text: str, query: str) -> int | None:
     return starts[max(range(len(found)), key=distinct)]
 
 
+def _cut(text: str, end: int) -> int:
+    """Where to cut a text, at the last line or word before ``end`` if one ends near it."""
+    if end < len(text):
+        for separator in "\n ":
+            position = text.rfind(separator, end - LEAD_CHARS, end + 1)
+            if position >= 0:
+                return position
+    return end
+
+
 def _excerpt(text: str, match: int | None = None) -> tuple[int, int]:
     """Bounds of the excerpt around a match, or at the beginning, cut at a line or word."""
     if len(text) <= EXCERPT_CHARS:
@@ -122,12 +134,7 @@ def _excerpt(text: str, match: int | None = None) -> tuple[int, int]:
             if cut := re.compile(separator).search(text, start - 1, match):
                 start = cut.end()
                 break
-    if end < len(text):
-        for separator in "\n ":
-            position = text.rfind(separator, end - LEAD_CHARS, end + 1)
-            if position >= 0:
-                end = position
-                break
+    end = _cut(text, end)
     return start, start + len(text[start:end].rstrip())
 
 
@@ -501,14 +508,14 @@ class DocumentSearchEngine(EmbeddingCollection):
         assert self.storage is not None and self._searcher is not None
         if not self._searcher.sparse_weight:
             return None
-        sparse = self.global_vocab.vectorize_query(query)
-        if not sparse.indices:
-            return None
         # Resolving the dense dimension may itself have failed. Read only the
         # published target; never start or resume a migration to search it.
         collection = await active_embedding_collection(self.storage, self.collection_name)
         if collection is None:
             return None
+        sparse = self.global_vocab.vectorize_query(query)
+        if not sparse.indices:
+            return []  # No document has any of these words.
         return await self._query(
             None,
             sparse,
@@ -574,7 +581,7 @@ class DocumentSearchEngine(EmbeddingCollection):
                 payloads[_plain_id(point.id)] = point.payload or {}
         return payloads
 
-    @embedding_operation()
+    @embedding_operation(embeds=False)
     async def keyword_search(
         self,
         keyword: str,
@@ -653,7 +660,7 @@ class DocumentSearchEngine(EmbeddingCollection):
             if point_id in payloads
         ]
 
-    @embedding_operation()
+    @embedding_operation(embeds=False)
     async def find_similar(
         self,
         document_id: UUID,
@@ -782,7 +789,65 @@ class DocumentSearchEngine(EmbeddingCollection):
             )
         return results
 
-    @embedding_operation()
+    async def _chunk_places(self, document_id: UUID) -> list[tuple[int | str, dict]]:
+        """IDs of a document's chunks, in order, and where they are, without their text."""
+        await self._ensure_components()
+        assert self.storage is not None
+        places: list[tuple[int | str, dict]] = []
+        async for record in self.storage.scroll_records(
+            self.collection_name,
+            [
+                FieldCondition(key="type", match=MatchValue(value="doc_chunk")),
+                FieldCondition(key="document_id", match=MatchValue(value=str(document_id))),
+            ],
+            payload_fields=["chunk_index", "char_start", "char_end", FRAGMENT_KEY],
+        ):
+            payload = record.payload or {}
+            if not is_derived_fragment(payload):
+                places.append((_plain_id(record.id), payload))
+        return sorted(places, key=lambda place: place[1].get("chunk_index") or 0)
+
+    @embedding_operation(embeds=False)
+    async def read_text(self, document_id: UUID, start: int) -> tuple[int, str, int]:
+        """
+        Read a document's indexed text from a character on.
+
+        Args:
+            document_id: Document ID
+            start: Offset in the document, as in the ``char_start`` of a search result
+
+        Returns:
+            Where the text begins, up to READ_CHARS characters of it, and how many the
+            document has
+        """
+        places = await self._chunk_places(document_id)
+        payloads: dict[int | str, dict] = {}
+        spans: list[tuple[int, int, int | str]] = []
+        if all(isinstance(p.get(k), int) for _, p in places for k in ("char_start", "char_end")):
+            spans = [(p["char_start"], p["char_end"], point_id) for point_id, p in places]
+        else:
+            # Chunks of an older release have no offsets, so put them one after another.
+            payloads = await self._payloads(point_id for point_id, _ in places)
+            total = 0
+            for point_id, _ in places:
+                length = len(payloads.get(point_id, {}).get("content") or "")
+                spans.append((total, total + length, point_id))
+                total += length
+        total = max((end for _, end, _ in spans), default=0)
+        # One character more, to see whether a word ends there
+        wanted = [span for span in spans if span[1] > start and span[0] <= start + READ_CHARS]
+        start = max(start, wanted[0][0]) if wanted else start
+        payloads = payloads or await self._payloads(point_id for *_, point_id in wanted)
+        text = ""
+        for first, _, point_id in wanted:
+            position = start + len(text)
+            if first > position:
+                break
+            content = payloads.get(point_id, {}).get("content") or ""
+            text += content[position - first :]  # Chunks overlap.
+        return start, text[: _cut(text, READ_CHARS)], total
+
+    @embedding_operation(embeds=False)
     async def get_document_chunks(
         self,
         document_id: UUID,
@@ -802,32 +867,15 @@ class DocumentSearchEngine(EmbeddingCollection):
         Returns:
             The chunks as dictionaries, and how many the document has
         """
-        await self._ensure_components()
-        if self.storage is None:
-            raise RuntimeError("Storage not initialized. Call _ensure_components() first.")
-
-        positions: list[tuple[int, int | str]] = []
-        async for record in self.storage.scroll_records(
-            self.collection_name,
-            [
-                FieldCondition(key="type", match=MatchValue(value="doc_chunk")),
-                FieldCondition(key="document_id", match=MatchValue(value=str(document_id))),
-            ],
-            payload_fields=["chunk_index", FRAGMENT_KEY],
-        ):
-            payload = record.payload or {}
-            if not is_derived_fragment(payload):
-                positions.append((payload.get("chunk_index") or 0, _plain_id(record.id)))
-        positions.sort(key=lambda position: position[0])
-
-        page = [point_id for _, point_id in positions[offset : offset + limit]]
+        places = await self._chunk_places(document_id)
+        page = [point_id for point_id, _ in places[offset : offset + limit]]
         payloads = await self._payloads(page)
         shown = "chunk_index section_title char_start char_end content_chars truncated content"
         chunks = []
         for payload in (payloads[point_id] for point_id in page if point_id in payloads):
             chunk = {**payload, **_content_fields(payload, full=include_full_content)}
             chunks.append({key: chunk[key] for key in shown.split() if chunk.get(key) is not None})
-        return chunks, len(positions)
+        return chunks, len(places)
 
     async def close(self) -> None:
         """Close async resources."""

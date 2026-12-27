@@ -8,6 +8,7 @@ from functools import wraps
 from typing import Any, ParamSpec, TypeVar
 
 from vector_core.storage.embedding_migration import (
+    active_embedding_collection,
     embedding_collection_lock,
     ensure_embedding_collection,
     resolve_shared_embedding_text,
@@ -38,7 +39,10 @@ class EmbeddingCollection:
         return None
 
     @asynccontextmanager
-    async def collection_operation(self, *, write: bool) -> AsyncIterator[None]:
+    async def collection_operation(
+        self, *, write: bool, embeds: bool = True
+    ) -> AsyncIterator[None]:
+        """Bind to the index. An operation that embeds nothing needs no embedding service."""
         # Nested indexing helpers stay on the outer operation's physical target.
         if self.active_collection_name() is not None:
             yield
@@ -47,28 +51,33 @@ class EmbeddingCollection:
         await owner._ensure_components()
         logical_name = owner.collection_name
 
-        async def bind(*, lock_held: bool) -> Any:
-            return await ensure_embedding_collection(
+        async def bind(*, lock_held: bool) -> str:
+            if not embeds:
+                active = await active_embedding_collection(owner.storage, logical_name)
+                if active is not None:
+                    return active
+            generation = await ensure_embedding_collection(
                 owner.storage,
                 logical_name,
                 owner.embedder,
                 document_embedding_text,
                 lock_held=lock_held,
             )
+            return generation.physical_name
 
         if write:
             async with embedding_collection_lock(owner.storage, logical_name):
-                generation = await bind(lock_held=True)
                 token = self._active_collection.set(
-                    (asyncio.current_task(), generation.physical_name)
+                    (asyncio.current_task(), await bind(lock_held=True))
                 )
                 try:
                     yield
                 finally:
                     self._active_collection.reset(token)
         else:
-            generation = await bind(lock_held=False)
-            token = self._active_collection.set((asyncio.current_task(), generation.physical_name))
+            token = self._active_collection.set(
+                (asyncio.current_task(), await bind(lock_held=False))
+            )
             try:
                 yield
             finally:
@@ -76,7 +85,7 @@ class EmbeddingCollection:
 
 
 def embedding_operation(
-    *, write: bool = False
+    *, write: bool = False, embeds: bool = True
 ) -> Callable[[Callable[P, Awaitable[R]]], Callable[P, Awaitable[R]]]:
     """Resolve once per operation; serialize mutations with migration."""
 
@@ -84,7 +93,7 @@ def embedding_operation(
         @wraps(method)
         async def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
             owner: Any = args[0]
-            async with owner.collection_operation(write=write):
+            async with owner.collection_operation(write=write, embeds=embeds):
                 return await method(*args, **kwargs)
 
         return wrapped

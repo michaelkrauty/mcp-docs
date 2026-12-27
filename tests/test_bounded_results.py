@@ -9,15 +9,18 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from qdrant_client.models import Filter, MatchPhrase, MatchValue
+from vector_core.embeddings.client import EmbeddingInputRejectedError
 from vector_core.embeddings.sparse import SparseVector
-from vector_core.errors import EmbeddingUnavailableError
+from vector_core.errors import EmbeddingServiceError, EmbeddingUnavailableError
 
+from mcp_docs.indexing.chunker import DocumentChunker
 from mcp_docs.ops._common import Deps
 from mcp_docs.ops.documents import get_document
 from mcp_docs.ops.search import keyword_search, search_documents
 from mcp_docs.search.engine import (
     EXCERPT_CHARS,
     LEAD_CHARS,
+    READ_CHARS,
     DocumentSearchEngine,
     SearchResult,
 )
@@ -215,13 +218,12 @@ class TestSearchDocuments:
         assert found["truncated"] and "keyword only" in found["notes"][0]
         assert len(found["results"]) == 1 and found["results"][0]["truncated"]
 
-    @pytest.mark.parametrize("reason", ["visual", "no terms", "no collection", "disabled"])
+    @pytest.mark.parametrize("reason", ["visual", "no collection", "disabled"])
     async def test_outage_without_a_keyword_fallback_remains_an_error(self, monkeypatch, reason):
         engine, deps = engine_for()
         engine.embedder.supports_modality = MagicMock(return_value=True)
         engine.embedder.embed_single_cached.side_effect = EmbeddingUnavailableError("unused", 1)
-        terms = [] if reason == "no terms" else [1]
-        engine.global_vocab.vectorize_query.return_value.indices = terms
+        engine.global_vocab.vectorize_query.return_value.indices = [1]
         engine._searcher = AsyncMock(sparse_weight=0 if reason == "disabled" else 1)
         monkeypatch.setattr(
             "mcp_docs.search.engine.active_embedding_collection",
@@ -232,6 +234,70 @@ class TestSearchDocuments:
                 "report", modality="visual" if reason == "visual" else "text", deps=deps
             )
         engine._searcher.search.assert_not_awaited()
+
+    async def test_outage_with_a_query_of_unknown_words_finds_nothing(self, monkeypatch):
+        engine, deps = engine_for()
+        engine.embedder.embed_single_cached.side_effect = EmbeddingUnavailableError("unused", 1)
+        engine.global_vocab.vectorize_query.return_value = SparseVector(indices=[], values=[])
+        engine._searcher = AsyncMock(sparse_weight=1)
+        monkeypatch.setattr(
+            "mcp_docs.search.engine.active_embedding_collection", AsyncMock(return_value="docs")
+        )
+        found = await search_documents("zyxwvut", deps=deps)
+        assert found["results"] == [] and "keyword only" in found["notes"][0]
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            EmbeddingInputRejectedError(400, "model not found"),
+            EmbeddingServiceError("Embedding service error: 401 - model not found"),
+        ],
+    )
+    async def test_refused_query_is_searched_by_keyword(self, monkeypatch, error):
+        engine, deps = engine_for()
+        engine.embedder.supports_modality = MagicMock(return_value=True)
+        engine.embedder.embed_single_cached.side_effect = error
+        engine.global_vocab.vectorize_query.return_value = SparseVector(indices=[1], values=[1.0])
+        engine._searcher = AsyncMock(sparse_weight=1)
+        hit = SimpleNamespace(score=0.9, payload=document("a.txt", "report")[1])
+        engine._searcher.search.return_value = [hit]
+        monkeypatch.setattr(
+            "mcp_docs.search.engine.active_embedding_collection", AsyncMock(return_value="docs")
+        )
+        found = await search_documents("report", deps=deps)
+        assert [row["filename"] for row in found["results"]] == ["a.txt"]
+        assert str(error) in found["notes"][0] and "keyword only" in found["notes"][0]
+        if isinstance(error, ValueError):
+            refused = await search_documents("report", modality="visual", deps=deps)
+            assert refused["error_code"] == "validation_failed"
+
+    async def test_reading_needs_no_embedding_service(
+        self, monkeypatch, document_store, sample_text
+    ):
+        monkeypatch.setattr(
+            "mcp_docs.embedding.ensure_embedding_collection",
+            AsyncMock(side_effect=EmbeddingUnavailableError("https://example.invalid", 1)),
+        )
+        registered = document_store.register(sample_text)
+        points = document("a.txt", "annual report")
+        for payload in points:
+            payload["document_id"] = str(registered.id)
+        engine, deps = engine_for(*points)
+        deps = Deps(
+            get_document_store=lambda: document_store, get_search_engine=deps.get_search_engine
+        )
+        assert len((await keyword_search("annual", deps=deps))["results"]) == 1
+        shown = await get_document(str(sample_text), include_chunks=True, deps=deps)
+        assert shown["total_chunks"] == 1
+        read = await get_document(str(sample_text), start_char=7, deps=deps)
+        assert read["content"] == "report"
+        client = SimpleNamespace(
+            scroll=AsyncMock(return_value=([SimpleNamespace(id=2, vector={"dense": [1.0]})], None)),
+            query_points_groups=AsyncMock(return_value=SimpleNamespace(groups=[])),
+        )
+        monkeypatch.setattr(engine.storage, "get_client", AsyncMock(return_value=client))
+        similar = await search_documents(similar_to=str(sample_text), deps=deps)
+        assert similar["results"] == []
 
 
 class TestKeywordSearch:
@@ -363,7 +429,11 @@ class TestDocumentChunks:
     async def test_following_pages(self, read):
         result = await read(chunk_offset=20, chunk_limit=10)
         assert [chunk["chunk_index"] for chunk in result["chunks"]] == list(range(20, 25))
-        assert result["truncated"] is False
+        # These are all chunks, but not all of their text.
+        assert result["truncated"] is True and "--chunk-offset" not in str(result["notes"])
+        assert f"--from {result['chunks'][0]['char_end']} " in result["notes"][0]
+        result = await read(chunk_offset=20, include_full_content=True)
+        assert result["truncated"] is False and "notes" not in result
         result = await read(chunk_offset=99)
         assert (result["chunks"], result["total_chunks"], result["truncated"]) == ([], 25, False)
 
@@ -372,3 +442,63 @@ class TestDocumentChunks:
         (chunk,) = result["chunks"]
         assert chunk["content"] == f"3 {self.text}" and chunk["truncated"] is False
         assert result["truncated"] is True  # There are more chunks.
+        assert "--chunk-offset 4 " in result["notes"][0]
+
+
+class TestReading:
+    """A document's text can be read from any character on, in bounded steps."""
+
+    @pytest.fixture
+    def read(self, document_store, sample_text):
+        registered = document_store.register(sample_text)
+        self.text = "".join(f"Line {i} of the report. {FILLER}" for i in range(400))
+        chunks = DocumentChunker(max_chars=9000, overlap_chars=500).chunk(registered.id, self.text)
+        self.payloads = document("sample.txt", *[chunk.content for chunk in chunks.chunks])
+        for payload in self.payloads:
+            payload["document_id"] = str(registered.id)
+        for payload, chunk in zip(self.payloads[1:], chunks.chunks, strict=True):
+            payload.update(char_start=chunk.char_start, char_end=chunk.char_end)
+        self.engine, deps = engine_for(*reversed(self.payloads))
+        deps = Deps(
+            get_document_store=lambda: document_store, get_search_engine=deps.get_search_engine
+        )
+
+        async def run(start, **kwargs):
+            return await get_document(str(sample_text), start_char=start, deps=deps, **kwargs)
+
+        return run
+
+    async def test_pages_make_up_the_document(self, read):
+        text, position = "", 0
+        while True:
+            page = await read(position)
+            assert page["char_start"] == position and page["total_chars"] == len(self.text)
+            assert 0 < len(page["content"]) <= READ_CHARS
+            text += page["content"]
+            position = page["char_end"]
+            if not page["truncated"]:
+                break
+            assert f"--from {position} " in page["notes"][0]
+        assert text == self.text and "notes" not in page
+
+    async def test_reads_on_from_a_hit(self, read):
+        hit = SearchResult.from_payload(self.payloads[3], query="line 200 of").to_dict()
+        assert self.text[hit["char_start"] : hit["char_end"]] == hit["content"]
+        page = await read(hit["char_start"] - 100)
+        assert page["content"].startswith(self.text[hit["char_start"] - 100 : hit["char_end"]])
+        # Only the chunks that have this text were read.
+        assert len(self.engine.storage.retrieved) <= 2
+
+    async def test_beyond_the_end(self, read):
+        page = await read(len(self.text) + 5)
+        assert (page["content"], page["truncated"]) == ("", False)
+        assert (await read(-5))["char_start"] == 0
+        assert (await read(0, include_chunks=True))["error_code"] == "invalid_input"
+
+    async def test_chunks_without_offsets_follow_each_other(self, read):
+        for payload in self.payloads[1:]:
+            del payload["char_start"], payload["char_end"]
+        whole = "".join(payload["content"] for payload in self.payloads[1:])
+        page = await read(8500)
+        assert page["total_chars"] == len(whole)
+        assert page["content"] == whole[8500 : page["char_end"]]

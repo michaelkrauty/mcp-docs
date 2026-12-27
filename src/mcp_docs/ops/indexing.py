@@ -15,6 +15,9 @@ from mcp_docs.settings import settings
 
 logger = logging.getLogger(__name__)
 
+# IDs of documents to repair that the status lists, besides their number
+SHOWN_UNINDEXED = 20
+
 # index_document extracts on its own bounded pool, so a burst of requests runs
 # no more extractions (and OCR passes) at once than the processing queue does.
 # Created on first use, so commands that never index start no threads.
@@ -315,9 +318,71 @@ async def get_status(*, deps: Deps = DEFAULT_DEPS) -> dict:
     if is_error(embedding):
         return embedding
     store = deps.store()
-    return {
+    queue = store.queue_counts()
+    present = sum(queue.values())
+    result = {
         "embedding": embedding,
-        "documents": store.count(),
-        "queue": store.queue_counts(),
+        "documents": present,
+        "deleted_documents": store.count() - present,
+        "queue": queue,
         "visuals": store.count_visuals(),
     }
+    try:
+        unindexed = await _list_unindexed(store.list_indexed())
+        if unindexed:  # Leave out what was being written or removed just now.
+            still = set(store.list_indexed())
+            unindexed = [document_id for document_id in unindexed if document_id in still]
+    except Exception as e:
+        result["unindexed"] = None
+        result["notes"] = [f"Could not compare the documents with the index: {error_message(e)}"]
+        return result
+    result["unindexed"] = {"count": len(unindexed), "ids": unindexed[:SHOWN_UNINDEXED]}
+    if unindexed:
+        result["notes"] = [
+            f"{len(unindexed)} document(s) marked as indexed are missing from "
+            f"{embedding['logical_collection_name']}, wholly or in part. "
+            "Repair those in unindexed.ids with `docs index ID...` "
+            "(MCP: index_documents, one at a time)"
+        ]
+    return result
+
+
+async def _list_unindexed(expected: list[str]) -> list[str]:
+    """Which of these documents have no summary in the index, or were only partly written.
+
+    Writing a document first takes the layout from its former summary, and ends with a new
+    one. A summary without a layout is fine if the chunks have none either, as they are
+    from an older release then.
+    """
+    if not expected:
+        return expected
+    from qdrant_client.models import FieldCondition, MatchAny, MatchValue
+    from vector_core import QdrantStorage
+    from vector_core.storage.embedding_migration import active_embedding_collection
+
+    async def layouts(collection: str, *conditions: FieldCondition) -> dict[str, bool]:
+        """Whether any of these points has a layout, by document."""
+        found: dict[str, bool] = {}
+        fields = ["document_id", "source_layout"]
+        async for record in storage.scroll_records(collection, conditions, payload_fields=fields):
+            payload = record.payload or {}
+            owner = str(payload.get("document_id"))
+            found[owner] = found.get(owner, False) or payload.get("source_layout") is not None
+        return found
+
+    async with QdrantStorage() as storage:
+        collection = await active_embedding_collection(storage, settings.collection_name)
+        if collection is None:
+            return expected
+        written = await layouts(
+            collection, FieldCondition(key="type", match=MatchValue(value="document"))
+        )
+        unmarked = [document_id for document_id, marked in written.items() if not marked]
+        partial = {}
+        if unmarked:
+            partial = await layouts(
+                collection,
+                FieldCondition(key="type", match=MatchValue(value="doc_chunk")),
+                FieldCondition(key="document_id", match=MatchAny(any=unmarked)),
+            )
+    return [key for key in expected if key not in written or partial.get(key)]

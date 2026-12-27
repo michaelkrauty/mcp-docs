@@ -67,6 +67,8 @@ class FakeStorage:
         )
         for point in matches:
             point.payload.update(payload)
+            for key in [key for key, value in payload.items() if value is None]:
+                del point.payload[key]  # As Qdrant does.
 
     async def retrieve(self, collection, ids, **kwargs):
         return [self.points[point_id] for point_id in ids if point_id in self.points]

@@ -597,7 +597,7 @@ class DocumentIndexer(EmbeddingCollection):
                 "rescan the document before repairing its index"
             )
 
-    @embedding_operation(write=True)
+    @embedding_operation(write=True, embeds=False)
     async def delete_document_index(self, document_id: UUID) -> None:
         """
         Remove a document from the index.
@@ -622,6 +622,7 @@ class DocumentIndexer(EmbeddingCollection):
                 was_indexed, tokens = await self._indexed_token_set(document_id)
             except Exception as e:
                 raise IndexDeletionError(error_message(e)) from e
+            self.document_store.mark_unindexed(document_id)
             await self._delete_document_points(document_id)
             self.document_store.delete_visuals(document_id)
             if was_indexed:
@@ -780,26 +781,23 @@ class DocumentIndexer(EmbeddingCollection):
         return hashlib.sha256(content.encode()).hexdigest()[:16]
 
     async def _get_indexed_hashes(self) -> set[str]:
-        """Get hashes of already indexed documents."""
-        try:
-            assert self.storage is not None
-            results = await self.storage.scroll_points(
-                self.collection_name,
-                filter_conditions=[
-                    FieldCondition(key="type", match=MatchValue(value="document")),
-                    FieldCondition(
-                        key="source_layout", match=MatchValue(value=SOURCE_LAYOUT_VERSION)
-                    ),
-                ],
-                payload_fields=["doc_hash"],
-                limit=10000,
-                max_results=0,
-            )
-            # scroll_points returns list of payload dicts, not ScoredPoint objects
-            return {p.get("doc_hash", "") for p in results if p}
-        except Exception as e:
-            logger.debug(f"Could not retrieve indexed hashes (collection may not exist): {e}")
-            return set()
+        """Get hashes of already indexed documents.
+
+        Errors are raised, as all documents would be extracted and embedded again if
+        they looked unindexed.
+        """
+        assert self.storage is not None
+        payloads = await self.storage.scroll_points(
+            self.collection_name,
+            filter_conditions=[
+                FieldCondition(key="type", match=MatchValue(value="document")),
+                FieldCondition(key="source_layout", match=MatchValue(value=SOURCE_LAYOUT_VERSION)),
+            ],
+            payload_fields=["doc_hash"],
+            limit=10000,
+            max_results=0,
+        )
+        return {payload.get("doc_hash", "") for payload in payloads}
 
     async def _delete_document_points(self, document_id: UUID) -> None:
         """Delete all points of a document, or raise an IndexDeletionError.
@@ -917,8 +915,10 @@ class DocumentIndexer(EmbeddingCollection):
             if isinstance(parent_id, UUID):
                 parent_id = str(parent_id)
             groups.setdefault(parent_id, []).append(point)
-        # Invalidate an existing completion marker before any partial update.
+        # Invalidate an existing completion marker before any partial update, and have
+        # the document indexed again if this does not get to its end.
         # The final summary publishes it only after body writes and stale-ID cleanup.
+        self.document_store.mark_unindexed(document_id)
         await self.storage.update_payload(
             self.collection_name,
             filter_conditions=[

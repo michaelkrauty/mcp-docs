@@ -37,7 +37,13 @@ def routing(monkeypatch):
         events.append("resolved")
         return SimpleNamespace(physical_name="documents_generation_new")
 
+    async def active(storage, logical_name):
+        assert logical_name == "documents"
+        events.append("resolved")
+        return "documents_generation_new"
+
     ensure_mock = AsyncMock(side_effect=ensure)
+    monkeypatch.setattr("mcp_docs.embedding.active_embedding_collection", active)
     monkeypatch.setattr("mcp_docs.embedding.ensure_embedding_collection", ensure_mock)
     monkeypatch.setattr("mcp_docs.embedding.embedding_collection_lock", lock)
     return events, ensure_mock
@@ -79,7 +85,6 @@ async def test_child_task_does_not_reuse_parent_generation_after_exit(routing):
         child = asyncio.create_task(child_write())
     parent_finished.set()
     await child
-    assert ensure.await_count == 2
     assert events == ["locked", "resolved", "unlocked"] * 2
     assert storage.delete_by_filter.await_args.args[0] == "documents_generation_new"
 
@@ -464,10 +469,14 @@ async def test_real_migration_retains_unavailable_document_and_index_state(
             side_effect=lambda texts, **kwargs: [[0.0, 1.0, 0.0] for _ in texts]
         )
         engine = DocumentSearchEngine(storage, newer, vocab, "documents")
+        # Reading stored text does not start that. Searching by meaning does.
         assert (await engine.get_document_chunks(doc.id))[1] == 1
+        assert await active_embedding_collection(storage, "documents") == target
+        async with engine.collection_operation(write=False):
+            pass
         assert await active_embedding_collection(storage, "documents") != target
         with pytest.raises(EmbeddingMigrationError, match="superseded"):
-            await indexer.delete_document_index(doc.id)
+            await indexer.update_document_tags_in_index(doc)
         assert document_store.read(doc.id) == before
         vocab.update_codebase_incremental.assert_not_called()
         await newer.close()

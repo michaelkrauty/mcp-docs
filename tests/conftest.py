@@ -156,6 +156,10 @@ def embedding_generation(monkeypatch):
         "mcp_docs.embedding.ensure_embedding_collection", AsyncMock(side_effect=ensure)
     )
     monkeypatch.setattr("mcp_docs.embedding.embedding_collection_lock", lock)
+    monkeypatch.setattr(
+        "mcp_docs.embedding.active_embedding_collection",
+        AsyncMock(side_effect=lambda storage, logical_name: logical_name),
+    )
 
 
 @pytest.fixture

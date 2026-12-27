@@ -78,11 +78,16 @@ class Printer:
         if self.json_output:
             emit_json(payload)
             return
-        for message in payload.get("notes", []):
-            self.note(message)
         rows = payload["results"] if "results" in payload else [payload]
+        for part in [payload, *rows] if "results" in payload else rows:
+            for message in part.get("notes", []):
+                self.note(message)
         failed = [row for row in rows if "error" in row]
-        done = [row for row in rows if "error" not in row]
+        done = [
+            {key: value for key, value in row.items() if key != "notes"}
+            for row in rows
+            if "error" not in row
+        ]
         if self.files_only:
             lines = list(dict.fromkeys(sanitize_terminal_text(row["path"]) for row in done))
         else:

@@ -71,8 +71,9 @@ async def test_retirement_spares_an_inner_root_registration(world, claimed):
     assert current.document_root == str(inner) and current.status == "active"
     assert not world.index()
     if claimed:
-        assert world.store.read_owned(doc.id, attempts[0]) == current
-        assert world.processor.queue.empty()
+        # The submission by the registration no longer counts.
+        await world.process()
+        assert world.store.read_owned(doc.id, attempts[0]) == current and not world.index()
     else:
         assert current.extraction_status == "queued"
         await roots.scan_document_root(str(inner), deps=world.deps)
