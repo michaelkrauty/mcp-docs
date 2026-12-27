@@ -190,10 +190,12 @@ async def get_document(
         engine = await deps.search_engine()
         start, text, total = await engine.read_text(document.id, max(0, start_char))
         end = start + len(text)
-        if not text and end < total:
+        # An image has no body text in the index.
+        expected = document.word_count and document.doc_type != DocumentType.IMAGE
+        if not text and (end < total or (expected and not total)):
             return error_response(
                 ErrorCode.CONFLICT,
-                f"The index lacks the text from character {start} on, of {total}. Repair it with "
+                f"The index lacks the text from character {start} on. Repair it with "
                 f"`docs index {document.id}` (MCP: index_documents)",
             )
         result |= {

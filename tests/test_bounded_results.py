@@ -512,6 +512,16 @@ class TestReading:
         assert page["error_code"] == "conflict" and "character 8000 on" in page["message"]
         assert (await read(self.payloads[2]["char_start"]))["content"]
 
+    async def test_no_text_is_an_error_unless_the_document_is_empty(self, read, document_store):
+        self.engine.storage.points.clear()
+        (registered,) = document_store.iter_all()
+        document_store.update(registered.id, word_count=0)
+        page = await read(0)
+        assert (page["content"], page["total_chars"], page["truncated"]) == ("", 0, False)
+        document_store.update(registered.id, word_count=5)
+        page = await read(0)
+        assert page["error_code"] == "conflict" and "`docs index " in page["message"]
+
     async def test_whitespace_between_chunks_is_skipped(self, read):
         for payload in self.payloads[1:]:
             payload["char_start"] += 10
