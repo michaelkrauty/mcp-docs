@@ -4,7 +4,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from mcp_docs.extraction.markitdown_extractor import extract_text_markitdown
+from mcp_docs.extraction.markitdown_extractor import extract_pdf_text_markitdown
 from mcp_docs.models import ExtractedContent, ExtractionError
 
 logger = logging.getLogger(__name__)
@@ -33,7 +33,7 @@ def extract_pdf(path: Path) -> ExtractedContent:
         reader = PdfReader(path)
 
         # Extract text via markitdown (preserves structure, tables, headings)
-        text = extract_text_markitdown(path)
+        text = extract_pdf_text_markitdown(path)
 
         # Get metadata
         metadata: dict[str, Any] = dict(reader.metadata) if reader.metadata else {}

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from mcp_docs.extraction import ContentExtractor, extract_content
+from mcp_docs.extraction import ContentExtractor, extract_content, markitdown_extractor
 from mcp_docs.extraction.notebook import extract_ipynb
 from mcp_docs.extraction.text import (
     _csv_to_markdown_table,
@@ -265,6 +265,42 @@ def test_unknown_type_keeps_content_conversion(
     else:
         assert content.text == ""
     assert path.read_bytes() == raw
+
+
+def test_pdf_text_is_that_of_markitdown_without_type_detection(
+    temp_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from markitdown import MarkItDown
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    font = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        }
+    )
+    writer = PdfWriter()
+    for number in (1, 2):
+        page = writer.add_blank_page(width=612, height=792)
+        page[NameObject("/Resources")] = DictionaryObject(
+            {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font})}
+        )
+        content = DecodedStreamObject()
+        content.set_data(
+            f"BT /F1 12 Tf 50 740 Td 15 TL (Page {number} of the report   ) Tj T* "
+            "(second line ) Tj 0 -200 Td (  ) Tj 0 -200 Td (last line) Tj ET".encode()
+        )
+        page[NameObject("/Contents")] = writer._add_object(content)
+    path = temp_dir / "report.pdf"
+    writer.write(path)
+    expected = MarkItDown(enable_plugins=False).convert(path).markdown
+    assert "Page 2 of the report\nsecond line\n" in expected
+
+    monkeypatch.setattr("magika.Magika", None)  # It takes longer to load than the PDF.
+    markitdown_extractor._get_md.cache_clear()
+    assert extract_content(path).text == expected
 
 
 class TestPptxExtraction:

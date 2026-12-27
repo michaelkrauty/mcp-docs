@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -22,3 +23,18 @@ def extract_text_markitdown(path: Path) -> str:
     """Convert a document to markdown text using MarkItDown."""
     result = _get_md().convert(path)
     return result.markdown or ""
+
+
+def extract_pdf_text_markitdown(path: Path) -> str:
+    """The text that extract_text_markitdown has for a PDF, without detecting its type.
+
+    MarkItDown loads a model for that, which costs more than converting a short PDF.
+    """
+    from markitdown import StreamInfo
+    from markitdown.converters import PdfConverter
+
+    with path.open("rb") as file:
+        text = PdfConverter().convert(file, StreamInfo(extension=".pdf")).markdown or ""
+    # MarkItDown cleans up the whitespace of every conversion like this.
+    text = "\n".join(line.rstrip() for line in re.split(r"\r?\n", text))
+    return re.sub(r"\n{3,}", "\n\n", text)
