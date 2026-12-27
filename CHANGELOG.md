@@ -1,5 +1,30 @@
 # Changelog
 
+## [3.2.0] - 2026-12-26
+
+This release uses vector-core 2.0.2. Existing indexes, registrations and OCR caches keep working. No reindex is required.
+
+### Added
+
+- `docs show ID --from CHAR` (MCP: `start_char`) reads a document from any position, up to 8,000 characters at a time, so an agent can read past the end of a search hit.
+- `docs status` lists documents that are registered as indexed but have no vectors under `unindexed`, and reports registered files that are gone as `deleted_documents`. `docs index` accepts several documents, so the gaps can be repaired without `--all`.
+
+### Changed
+
+- `docs grep`, `docs show`, `docs rm` and searches with `--similar` use the active index and no longer start an embedding migration.
+- `docs ls` leaves out documents of deleted files unless `--status deleted` is given, and so do the `documents` and `queue` counts of `docs status`.
+- A text search falls back to keywords on any embedding failure, including a query that the model refuses, and says why.
+- While its points are written or removed, a document counts as `extracted`. A scan or server start finishes the work if it is interrupted.
+- Converting a PDF no longer loads a file type detection model, which saves up to a second of CPU time per file.
+
+### Fixed
+
+- A scan retries documents whose indexing failed or whose OCR was incomplete, so they no longer stay outdated after an embedding or OCR outage. Unreadable files still wait for a change.
+- OCR progress is saved after every page. An interrupted run continues with the first unfinished page.
+- If an OCR refresh cannot read a page, the page keeps its former text.
+- With the OCR cache disabled, an endpoint outage is an error. It no longer replaces good text with placeholders.
+- A Qdrant read error stops `docs index --all`. It no longer rebuilds every document.
+
 ## [3.1.0] - 2026-12-26
 
 This release uses vector-core 2.0.1. Existing indexes, registrations and OCR caches keep working. No reindex is required.
