@@ -430,6 +430,66 @@ def test_refresh_that_fails_for_every_page_keeps_the_former_text(vision, profile
     assert vision.sent == [1, 2, 3]
 
 
+@pytest.fixture
+def refresh(vision, profile, pdfinfo, monkeypatch):
+    """Extract again with another model and page limit."""
+    monkeypatch.setattr(ocr_mod.settings, "ocr_refresh_on_settings_change", True)
+    monkeypatch.setattr(ocr_mod.settings, "ocr_max_page_attempts", 1)
+
+    def run(model: str, limit: int = 3) -> str:
+        monkeypatch.setattr(ocr_mod.settings, "ocr_vision_model", model)
+        monkeypatch.setattr(ocr_mod.settings, "ocr_max_pages", limit)
+        vision.texts = {page: f"{model} {page}" for page in (1, 2, 3)}
+        vision.sent.clear()
+        return extract().text
+
+    return run
+
+
+def pages(*texts: str) -> str:
+    return "\n\n".join(f"--- Page {n} ---\n\n{text}" for n, text in enumerate(texts, 1))
+
+
+def test_refresh_under_a_lower_page_limit_keeps_the_former_text_of_later_pages(vision, refresh):
+    assert refresh("a") == pages("a 1", "a 2", "a 3")
+    assert refresh("b", limit=1) == "b 1"
+    vision.fail(2, timeout(2))
+    assert refresh("b") == pages("b 1", "a 2", "b 3")
+    assert refresh("b") == pages("b 1", "a 2", "b 3")
+    assert vision.sent == []
+    assert refresh("c") == pages("c 1", "c 2", "c 3")
+
+
+def test_refresh_keeps_the_former_text_of_unfinished_progress(vision, refresh, monkeypatch):
+    vision.fail(3, outage())
+    with pytest.raises(IncompleteOCRError):
+        refresh("a")
+    # Neither an interruption nor failures of all pages lose what only the progress has.
+    vision.fail(1, KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        refresh("b")
+    for page in (1, 2, 3):
+        vision.fail(page, *[timeout(page)] * 2)
+    for _ in range(2):
+        assert refresh("b") == pages("a 1", "a 2", "[OCR failed for page 3]")
+        assert vision.sent == [1, 2, 3]
+    vision.fail(1, timeout(1))
+    assert refresh("b") == pages("a 1", "b 2", "b 3")
+
+
+def test_former_text_is_reused_once_no_refresh_is_wanted(vision, refresh, monkeypatch):
+    vision.fail(3, outage())
+    with pytest.raises(IncompleteOCRError):
+        refresh("a")
+    for page in (1, 2, 3):
+        vision.fail(page, outage())
+    with pytest.raises(IncompleteOCRError):
+        refresh("b")
+    monkeypatch.setattr(ocr_mod.settings, "ocr_refresh_on_settings_change", False)
+    assert refresh("b") == pages("a 1", "a 2", "b 3")
+    assert vision.sent == [3]
+
+
 def test_refresh_keeps_matching_pages_and_resets_stale_attempts(vision, profile, monkeypatch):
     vision.fail(2, timeout(2))
     vision.fail(3, timeout(3), timeout(3), timeout(3))
@@ -914,13 +974,21 @@ def test_connection_failure_and_open_breaker_are_endpoint_outages(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "error", [httpx.ConnectTimeout, httpx.PoolTimeout, httpx.WriteTimeout, httpx.WriteError]
+    "error",
+    [
+        httpx.ConnectTimeout,
+        httpx.PoolTimeout,
+        httpx.WriteTimeout,
+        httpx.WriteError,
+        httpx.ReadError,
+        httpx.RemoteProtocolError,
+    ],
 )
-def test_failures_before_the_request_is_sent_are_endpoint_outages(monkeypatch, error):
+def test_lost_connections_are_endpoint_outages(monkeypatch, error):
     client = VisionOCRClient(base_url="http://vision.invalid", model="m")
 
     def unreachable(request):
-        raise error("not sent", request=request)
+        raise error("lost", request=request)
 
     respond(monkeypatch, client, unreachable)
 
@@ -928,16 +996,13 @@ def test_failures_before_the_request_is_sent_are_endpoint_outages(monkeypatch, e
         asyncio.run(client.ocr_image(b"img"))
 
 
-# The endpoint had the whole request, and a page that keeps crashing or
-# stalling it must still run out of attempts.
-@pytest.mark.parametrize("error", [httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError])
-def test_failures_after_the_request_is_sent_count_against_the_page(monkeypatch, error):
+def test_a_page_that_takes_too_long_runs_out_of_attempts(monkeypatch):
     client = VisionOCRClient(base_url="http://vision.invalid", model="m")
 
-    def lost_response(request):
-        raise error("no response", request=request)
+    def stall(request):
+        raise httpx.ReadTimeout("no response", request=request)
 
-    respond(monkeypatch, client, lost_response)
+    respond(monkeypatch, client, stall)
 
     with pytest.raises(VisionOCRError) as raised:
         asyncio.run(client.ocr_image(b"img"))

@@ -21,9 +21,9 @@ class VisionOCRError(Exception):
 class VisionOCRUnavailableError(VisionOCRError):
     """The endpoint could not serve the request, so the failure says nothing about the page.
 
-    Raised for connection failures, timeouts and write errors before the
-    request was fully sent, an open circuit breaker, and HTTP statuses that
-    signal an overloaded or restarting endpoint. OCR retries these pages without
+    Raised for connections that fail or are lost before the answer is complete, an
+    open circuit breaker, and HTTP statuses that signal an overloaded or restarting
+    endpoint, but not if the answer takes too long. OCR retries these pages without
     counting the failure against them.
     """
 
@@ -192,21 +192,7 @@ Begin OCR transcription:"""
             self._record_success()
             return content
 
-        except (
-            httpx.ConnectTimeout,
-            httpx.PoolTimeout,
-            httpx.WriteTimeout,
-            httpx.WriteError,
-        ) as e:
-            # The endpoint never received the whole request, so it did not
-            # try the page.
-            self._record_failure()
-            raise VisionOCRUnavailableError(
-                f"Vision OCR request for page {page_num} could not be sent to "
-                f"{self.base_url}: {type(e).__name__}"
-            ) from e
-
-        except httpx.TimeoutException as e:
+        except httpx.ReadTimeout as e:
             self._record_failure()
             raise VisionOCRError(
                 f"Vision OCR timeout for page {page_num} after {self.timeout}s. "
@@ -226,11 +212,13 @@ Begin OCR transcription:"""
                 f"HTTP {e.response.status_code} - {error_detail}"
             ) from e
 
-        except httpx.ConnectError as e:
+        except httpx.TransportError as e:
+            # Unlike a timeout, a refused or lost connection is no sign of a
+            # difficult page. The endpoint may have been stopped while reading it.
             self._record_failure()
             raise VisionOCRUnavailableError(
-                f"Cannot connect to vision OCR server at {self.base_url}. "
-                f"Is the server running? Error: {e}"
+                f"No answer for page {page_num} from the vision OCR server at "
+                f"{self.base_url}. Is it running? Error: {type(e).__name__}: {e}"
             ) from e
 
         except Exception as e:
