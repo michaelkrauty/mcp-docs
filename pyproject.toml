@@ -1,6 +1,6 @@
 [project]
 name = "mcp-docs"
-version = "3.2.0"
+version = "3.3.0"
 description = "CLI and MCP server for document management with vector search"
 readme = "README.md"
 authors = [
@@ -12,11 +12,13 @@ dependencies = [
     "mcp~=2.0.0",
     "pydantic~=2.0",
     "pydantic-settings~=2.0",
-    "vector-core @ git+https://github.com/michaelkrauty/vector-core.git@v2.0.2",
+    "vector-core @ git+https://github.com/michaelkrauty/vector-core.git@v2.0.3",
     # Extraction dependencies
     "pypdf~=5.0",
     "python-docx~=1.0",
     "python-pptx~=1.0",
+    "openpyxl~=3.1",
+    "defusedxml>=0.7.1,<1",
     "markitdown[all]>=0.1.5,<0.2",
     "charset-normalizer>=3.4,<4",
     "httpx>=0.27.0,<1",
@@ -79,7 +81,7 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 
 [tool.uv.sources]
-vector-core = { git = "https://github.com/michaelkrauty/vector-core", tag = "v2.0.2" }
+vector-core = { git = "https://github.com/michaelkrauty/vector-core", tag = "v2.0.3" }
 
 [tool.mypy]
 python_version = "3.12"

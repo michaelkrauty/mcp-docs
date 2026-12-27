@@ -256,7 +256,7 @@ async def test_status_uses_one_connection_for_inventory_and_layouts(
     await build_generation(memory_storage)
     store = MagicMock()
     store.queue_counts.return_value = {"indexed": 1}
-    store.list_indexed.return_value = ["missing"]
+    store.list_indexed.return_value = {"missing": True}
     make_storage = MagicMock(return_value=memory_storage)
     monkeypatch.setattr("vector_core.QdrantStorage", make_storage)
     status = await indexing.get_status(deps=indexing.Deps(get_document_store=lambda: store))

@@ -33,15 +33,15 @@ async def test_metadata_and_passage_share_one_rank(summary_first):
         *([summary, body] if summary_first else [body, summary]),
         hit(doc, "doc_chunk", "second", 0.7),
         hit(other, "document", "filename only", 0.6),
-        hit(doc, "document", "different tags", 0.5, ["new"]),
-        hit(other, "document", "extra", 0.4),
+        hit(doc, "document", "filename retagged", 0.5, ["new"]),
+        hit(other, "document", "filename extra", 0.4),
     ]
-    hits = await engine._query([1.0], NO_SPARSE, TEXT_FILTERS, 4, True, "query", False)
+    hits = await engine._query([1.0], NO_SPARSE, TEXT_FILTERS, 4, True, "filename", False)
     assert [(r.content, r.score) for r in hits] == [
         ("first", 0.9),
         ("second", 0.7),
         ("filename only", 0.6),
-        ("different tags", 0.5),
+        ("filename retagged", 0.5),
     ]
 
 
