@@ -12,6 +12,7 @@ from vector_core import validate_limit
 from vector_core.cli_utils import make_list_envelope
 from vector_core.errors import ErrorCode, error_response
 
+from mcp_docs.errors import error_message
 from mcp_docs.models import (
     Document,
     DocumentNotFoundError,
@@ -110,11 +111,15 @@ async def register_document(
             rejected |= await processor.enqueue(document_id) is False
         document = store.read(document.id) or document
 
-    # A new document has got its tags already.
-    if any(tag not in document.tags for tag in tags):
+    # An interrupted update may have committed the tags but not the search filters.
+    if tags and (
+        document.extraction_status == ExtractionStatus.INDEXED
+        or any(tag not in document.tags for tag in tags)
+    ):
         tagged = await _add_tags(document, tags, is_pending=document.id in pending, deps=deps)
         if isinstance(tagged, dict):
-            result.errors.append(f"Tags not added: {tagged['message']}")
+            result.errors.append(tagged["message"])
+            document = store.read(document.id) or document
         else:
             document = tagged
 
@@ -264,7 +269,10 @@ async def update_document_tags(
         try:
             await indexer.update_document_tags_in_index(updated)
         except Exception as e:
-            logger.warning(f"Failed to sync tags to index for {document.id}: {e}")
+            return check_complete(
+                updated.to_dict(),
+                [f"Tags saved, but index update failed. Retry the command: {error_message(e)}"],
+            )
 
     return updated.to_dict()
 

@@ -4,7 +4,9 @@ import asyncio
 import logging
 import shlex
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from vector_core.errors import CircuitBreakerOpenError, ErrorCode, error_response
 
@@ -12,6 +14,9 @@ from mcp_docs.errors import error_code, error_message
 from mcp_docs.models import Document, DocumentType, ExtractionStatus, SourceChangedError
 from mcp_docs.ops._common import DEFAULT_DEPS, Deps, is_error, resolve_document
 from mcp_docs.settings import settings
+
+if TYPE_CHECKING:
+    from vector_core import QdrantStorage
 
 logger = logging.getLogger(__name__)
 
@@ -254,7 +259,7 @@ async def repair_vocabulary(*, apply: bool = False) -> dict:
         }
 
 
-async def get_embedding_status() -> dict:
+async def get_embedding_status(*, storage: "QdrantStorage | None" = None) -> dict:
     """Inspect the embedding configuration and the index's generations."""
     from vector_core import EmbeddingClient, QdrantStorage, list_embedding_generations
 
@@ -268,11 +273,13 @@ async def get_embedding_status() -> dict:
             async with EmbeddingClient.from_settings(settings) as embedder:
                 identity = embedder.configured_identity()
 
-        storage = QdrantStorage(embedding_dim=settings.embedding_dim)
-        try:
-            generations = await list_embedding_generations(storage, logical_name)
-        finally:
-            await storage.close()
+        connection = (
+            QdrantStorage(embedding_dim=settings.embedding_dim)
+            if storage is None
+            else nullcontext(storage)
+        )
+        async with connection as backend:
+            generations = await list_embedding_generations(backend, logical_name)
 
         active = next((g for g in generations if g.active), None)
         matches_active = None
@@ -319,7 +326,14 @@ async def get_embedding_status() -> dict:
 
 async def get_status(*, deps: Deps = DEFAULT_DEPS) -> dict:
     """Combine the embedding status with registry, queue and visual counts."""
-    embedding = await get_embedding_status()
+    from vector_core import QdrantStorage
+
+    async with QdrantStorage() as storage:
+        return await _status(deps, storage)
+
+
+async def _status(deps: Deps, storage: "QdrantStorage") -> dict:
+    embedding = await get_embedding_status(storage=storage)
     if is_error(embedding):
         return embedding
     store = deps.store()
@@ -333,7 +347,7 @@ async def get_status(*, deps: Deps = DEFAULT_DEPS) -> dict:
         "visuals": store.count_visuals(),
     }
     try:
-        unindexed = await _list_unindexed(store.list_indexed())
+        unindexed = await _list_unindexed(storage, store.list_indexed())
         if unindexed:  # Leave out what was being written or removed just now.
             still = set(store.list_indexed())
             unindexed = [document_id for document_id in unindexed if document_id in still]
@@ -352,7 +366,7 @@ async def get_status(*, deps: Deps = DEFAULT_DEPS) -> dict:
     return result
 
 
-async def _list_unindexed(expected: dict[str, bool]) -> list[str]:
+async def _list_unindexed(storage: "QdrantStorage", expected: dict[str, bool]) -> list[str]:
     """Which of these documents have no summary or text in the index, or were only partly written.
 
     Writing a document first takes the layout from its former summary, and ends with a new
@@ -365,7 +379,6 @@ async def _list_unindexed(expected: dict[str, bool]) -> list[str]:
     if not expected:
         return []
     from qdrant_client.models import FieldCondition, MatchAny, MatchValue
-    from vector_core import QdrantStorage
     from vector_core.storage.embedding_migration import active_embedding_collection
 
     from mcp_docs.indexing.vocabulary import without_chunks
@@ -380,21 +393,20 @@ async def _list_unindexed(expected: dict[str, bool]) -> list[str]:
             found[owner] = found.get(owner, False) or payload.get("source_layout") is not None
         return found
 
-    async with QdrantStorage() as storage:
-        collection = await active_embedding_collection(storage, settings.collection_name)
-        if collection is None:
-            return list(expected)
-        written = await layouts(
-            collection, FieldCondition(key="type", match=MatchValue(value="document"))
+    collection = await active_embedding_collection(storage, settings.collection_name)
+    if collection is None:
+        return list(expected)
+    written = await layouts(
+        collection, FieldCondition(key="type", match=MatchValue(value="document"))
+    )
+    unmarked = [document_id for document_id, marked in written.items() if not marked]
+    partial = {}
+    if unmarked:
+        partial = await layouts(
+            collection,
+            FieldCondition(key="type", match=MatchValue(value="doc_chunk")),
+            FieldCondition(key="document_id", match=MatchAny(any=unmarked)),
         )
-        unmarked = [document_id for document_id, marked in written.items() if not marked]
-        partial = {}
-        if unmarked:
-            partial = await layouts(
-                collection,
-                FieldCondition(key="type", match=MatchValue(value="doc_chunk")),
-                FieldCondition(key="document_id", match=MatchAny(any=unmarked)),
-            )
-        with_text = [key for key, has_text in expected.items() if has_text and key in written]
-        gaps = await without_chunks(storage, collection, with_text)
+    with_text = [key for key, has_text in expected.items() if has_text and key in written]
+    gaps = await without_chunks(storage, collection, with_text)
     return [key for key in expected if key not in written or partial.get(key) or key in gaps]

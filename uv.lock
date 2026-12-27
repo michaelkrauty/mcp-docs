@@ -1002,13 +1002,15 @@ wheels = [
 
 [[package]]
 name = "mcp-docs"
-version = "3.2.0"
+version = "3.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "charset-normalizer" },
+    { name = "defusedxml" },
     { name = "httpx" },
     { name = "markitdown", extra = ["all"] },
     { name = "mcp" },
+    { name = "openpyxl" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
     { name = "pypdf" },
@@ -1045,9 +1047,11 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "charset-normalizer", specifier = ">=3.4,<4" },
+    { name = "defusedxml", specifier = ">=0.7.1,<1" },
     { name = "httpx", specifier = ">=0.27.0,<1" },
     { name = "markitdown", extras = ["all"], specifier = ">=0.1.5,<0.2" },
     { name = "mcp", specifier = "~=2.0.0" },
+    { name = "openpyxl", specifier = "~=3.1" },
     { name = "pdf2image", marker = "extra == 'ocr'", specifier = "~=1.16" },
     { name = "pillow", marker = "extra == 'ocr'", specifier = ">=10.0,<13" },
     { name = "pydantic", specifier = "~=2.0" },
@@ -1056,10 +1060,10 @@ requires-dist = [
     { name = "python-docx", specifier = "~=1.0" },
     { name = "python-pptx", specifier = "~=1.0" },
     { name = "striprtf", specifier = "~=0.0.26" },
-    { name = "vector-core", git = "https://github.com/michaelkrauty/vector-core?tag=v2.0.2" },
-    { name = "vector-core", extras = ["media"], marker = "extra == 'media'", git = "https://github.com/michaelkrauty/vector-core?tag=v2.0.2" },
-    { name = "vector-core", extras = ["media"], marker = "extra == 'ocr'", git = "https://github.com/michaelkrauty/vector-core?tag=v2.0.2" },
-    { name = "vector-core", extras = ["tokenizer"], marker = "extra == 'tokenizer'", git = "https://github.com/michaelkrauty/vector-core?tag=v2.0.2" },
+    { name = "vector-core", git = "https://github.com/michaelkrauty/vector-core?tag=v2.0.3" },
+    { name = "vector-core", extras = ["media"], marker = "extra == 'media'", git = "https://github.com/michaelkrauty/vector-core?tag=v2.0.3" },
+    { name = "vector-core", extras = ["media"], marker = "extra == 'ocr'", git = "https://github.com/michaelkrauty/vector-core?tag=v2.0.3" },
+    { name = "vector-core", extras = ["tokenizer"], marker = "extra == 'tokenizer'", git = "https://github.com/michaelkrauty/vector-core?tag=v2.0.3" },
 ]
 provides-extras = ["tokenizer", "ocr", "media"]
 
@@ -2287,8 +2291,8 @@ wheels = [
 
 [[package]]
 name = "vector-core"
-version = "2.0.2"
-source = { git = "https://github.com/michaelkrauty/vector-core?tag=v2.0.2#58ad7ae862fc62ed1a757174eb2e4f244f7ade1d" }
+version = "2.0.3"
+source = { git = "https://github.com/michaelkrauty/vector-core?tag=v2.0.3#ab138b70014cf8d98124c6603eeb8feeb955999f" }
 dependencies = [
     { name = "httpx" },
     { name = "pathspec" },

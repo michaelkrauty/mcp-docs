@@ -248,3 +248,19 @@ async def test_status_errors(profiles, memory_storage, monkeypatch):
     monkeypatch.delenv("VECTOR_COLLECTION_NAME")
     clear_service_settings_cache()
     assert "VECTOR_COLLECTION_NAME" in str(await indexing.get_embedding_status())
+
+
+async def test_status_uses_one_connection_for_inventory_and_layouts(
+    profiles, memory_storage, monkeypatch
+):
+    await build_generation(memory_storage)
+    store = MagicMock()
+    store.queue_counts.return_value = {"indexed": 1}
+    store.list_indexed.return_value = {"missing": True}
+    make_storage = MagicMock(return_value=memory_storage)
+    monkeypatch.setattr("vector_core.QdrantStorage", make_storage)
+    status = await indexing.get_status(deps=indexing.Deps(get_document_store=lambda: store))
+    assert status["embedding"]["matches_active"] is True
+    assert status["unindexed"] == {"count": 1, "ids": ["missing"]}
+    make_storage.assert_called_once_with()
+    memory_storage.close.assert_awaited_once_with()

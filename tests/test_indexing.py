@@ -471,6 +471,8 @@ class TestDocumentIndexerTagSync:
 
             fake_storage = MagicMock()
             fake_storage.scroll_points = AsyncMock(return_value=[{"source_layout": 2}])
+            fake_storage.get_client = AsyncMock()
+            fake_storage.get_client.return_value.scroll.return_value = ([], None)
             fake_storage.update_payload = AsyncMock()
             fake_storage.upsert_batch = AsyncMock()
             fake_embedder = MagicMock()
@@ -521,6 +523,8 @@ class TestDocumentIndexerTagSync:
 
             fake_storage = MagicMock()
             fake_storage.scroll_points = AsyncMock(return_value=[])
+            fake_storage.get_client = AsyncMock()
+            fake_storage.get_client.return_value.scroll.return_value = ([], None)
             fake_storage.update_payload = AsyncMock()
             fake_storage.upsert_batch = AsyncMock()
             fake_embedder = MagicMock()

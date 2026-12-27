@@ -1,10 +1,12 @@
-"""Office document extraction using markitdown for text, python-docx/python-pptx for metadata."""
+"""Text and metadata extraction for Office documents."""
 
 import logging
+from contextlib import closing
 from pathlib import Path
+from zipfile import is_zipfile
 
 from mcp_docs.extraction.markitdown_extractor import extract_text_markitdown
-from mcp_docs.extraction.text import extract_rtf
+from mcp_docs.extraction.text import _markdown_table, extract_rtf
 from mcp_docs.models import ExtractedContent, ExtractionError
 
 logger = logging.getLogger(__name__)
@@ -299,6 +301,25 @@ def extract_ppt(path: Path) -> ExtractedContent:
         ) from e
 
 
+def _xlsx_to_markdown(path: Path) -> str:
+    """Read stored cell values without inferring numbers or nulls from text."""
+    from openpyxl import load_workbook
+
+    sheets = []
+    with closing(load_workbook(path, read_only=True, data_only=True, keep_links=False)) as book:
+        for sheet in book.worksheets:
+            # Ignore stale dimensions and let the table renderer pad ragged rows.
+            sheet.reset_dimensions()
+            rows = []
+            for values in sheet.values:
+                row = ["" if value is None else str(value) for value in values]
+                while row and not row[-1]:  # Cells with only formatting are stored too.
+                    row.pop()
+                rows.append(row)
+            sheets.append(f"## {sheet.title}\n{_markdown_table(rows)}".rstrip())
+    return "\n\n".join(sheets)
+
+
 def extract_xlsx(path: Path) -> ExtractedContent:
     """
     Extract content from an XLSX (or legacy XLS) spreadsheet.
@@ -313,7 +334,11 @@ def extract_xlsx(path: Path) -> ExtractedContent:
         ExtractionError: If extraction fails
     """
     try:
-        text = extract_text_markitdown(path)
+        # MarkItDown detects other formats, such as CSV, behind a wrong suffix.
+        if path.suffix.lower() == ".xls" or not is_zipfile(path):
+            text = extract_text_markitdown(path)
+        else:
+            text = _xlsx_to_markdown(path)
         word_count = len(text.split()) if text else 0
         return ExtractedContent(
             text=text,

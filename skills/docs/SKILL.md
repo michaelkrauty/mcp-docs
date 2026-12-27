@@ -24,6 +24,7 @@ docs status
 ```
 
 - Name a document by ID or file path. Only registered files are searchable: `add` or `root add` first.
+- For local text files you plan to read, `docs QUERY --files -n 3` skips excerpts. If you already know the file and phrase, use `rg` directly.
 - Results show excerpts of up to 800 characters. `--full` prints whole passages, which can be huge.
 - To read the text around a hit, run `docs show ID --from CHAR` with a number somewhat below its `char_start`. Continue at `char_end` while `truncated` is true.
 - `--json` prints one JSON value. Check `results`, `truncated` and `notes`, including keyword-only fallback when embeddings are unavailable.

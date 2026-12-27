@@ -229,9 +229,8 @@ class DocumentIndexer(EmbeddingCollection):
         compensate for a delta that was never applied: inverting one that
         failed would subtract tokens and a document that were never added.
 
-        Indexing must not fail because the shared vocabulary database was busy:
-        a missed delta degrades ranking, while a raised error would lose the
-        document. ``docs repair-vocabulary --apply`` repairs any drift.
+        ``docs repair-vocabulary --apply`` can repair count drift, but not
+        missing dimensions. The writer must check for those on failure.
         """
         if not added_tokens and not removed_tokens and not net_doc_change:
             return True
@@ -261,7 +260,8 @@ class DocumentIndexer(EmbeddingCollection):
         ``previous`` are the tokens it is counted with so far, or None if it is not.
         """
         assert self.global_vocab is not None
-        applied = tokens != previous and self._update_vocabulary(
+        changed = tokens != previous
+        applied = changed and self._update_vocabulary(
             added_tokens=[tokens],
             removed_tokens=[] if previous is None else [previous],
             net_doc_change=int(previous is None),
@@ -269,9 +269,17 @@ class DocumentIndexer(EmbeddingCollection):
         try:
             for point in points:
                 assert isinstance(point.vector, dict) and point.payload is not None
-                point.vector["sparse"] = sparse_to_qdrant(
-                    self.global_vocab.vectorize_document(point.payload["content"])
-                )
+                text = point.payload["content"]
+                sparse = self.global_vocab.vectorize_document(text)
+                # A failed count update is tolerable only if every distinct
+                # term already has a dimension. Check before replacing any point.
+                if (
+                    changed
+                    and not applied
+                    and len(sparse.indices) != len(set(self.global_vocab.tokenize(text)))
+                ):
+                    raise RuntimeError("Vocabulary update failed; retry indexing for all terms")
+                point.vector["sparse"] = sparse_to_qdrant(sparse)
             await write()
         except BaseException:  # A cancelled write needs the repair as much as a failed one.
             if applied:
@@ -790,19 +798,24 @@ class DocumentIndexer(EmbeddingCollection):
             content += ":whole-file-text-v1"
         return hashlib.sha256(content.encode()).hexdigest()[:16]
 
-    async def _get_indexed_hashes(self) -> set[str]:
-        """Get hashes of already indexed documents.
+    async def _get_indexed_hashes(self, document_id: UUID | None = None) -> set[str]:
+        """Get hashes of already indexed documents, or of just one.
 
         Errors are raised, as all documents would be extracted and embedded again if
         they looked unindexed.
         """
         assert self.storage is not None
+        conditions = [
+            FieldCondition(key="type", match=MatchValue(value="document")),
+            FieldCondition(key="source_layout", match=MatchValue(value=SOURCE_LAYOUT_VERSION)),
+        ]
+        if document_id is not None:
+            conditions.append(
+                FieldCondition(key="document_id", match=MatchValue(value=str(document_id)))
+            )
         payloads = await self.storage.scroll_points(
             self.collection_name,
-            filter_conditions=[
-                FieldCondition(key="type", match=MatchValue(value="document")),
-                FieldCondition(key="source_layout", match=MatchValue(value=SOURCE_LAYOUT_VERSION)),
-            ],
+            filter_conditions=conditions,
             payload_fields=["doc_hash"],
             limit=10000,
             max_results=0,
@@ -1290,7 +1303,7 @@ class DocumentIndexer(EmbeddingCollection):
         Updates the tags payload on every existing point and, when the document
         is indexed, regenerates the summary point so its content and vectors
         reflect the new tags. This is metadata-only and does not need the
-        source file. Best-effort: failures are logged, not raised. The summary
+        source file. Failures reach the caller so it can retry. The summary
         holds a hash of the tags and is only written once the other points have
         them, so ``index_all`` finds a document whose tags did not get here.
 
@@ -1299,19 +1312,18 @@ class DocumentIndexer(EmbeddingCollection):
         """
         await self._ensure_components()
         assert self.storage is not None  # set by _ensure_components
-        try:
-            # Tag filter payload on every point (no-op if the document is unindexed).
-            await self.storage.update_payload(
-                self.collection_name,
-                filter_conditions=[
-                    FieldCondition(key="document_id", match=MatchValue(value=str(document.id))),
-                ],
-                payload={"tags": document.tags},
-            )
+        # Tag filter payload on every point (no-op if the document is unindexed).
+        await self.storage.update_payload(
+            self.collection_name,
+            filter_conditions=[
+                FieldCondition(key="document_id", match=MatchValue(value=str(document.id))),
+            ],
+            payload={"tags": document.tags},
+        )
+        # Repeating a tag update need not embed the same summary again.
+        if self._doc_hash(document) not in await self._get_indexed_hashes(document.id):
             await self._refresh_indexed_summary(document)
-            await self._refresh_visual_sparse(document)
-        except Exception as e:
-            logger.warning(f"Failed to update tags in the index for document {document.id}: {e}")
+        await self._refresh_visual_sparse(document)
 
     async def close(self) -> None:
         """Close async resources."""

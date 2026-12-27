@@ -2,7 +2,12 @@
 
 import csv
 import io
+import logging
+import posixpath
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
+from xml.etree.ElementTree import Element
+from zipfile import ZipFile
 
 from charset_normalizer import from_bytes
 from charset_normalizer.utils import is_multi_byte_encoding
@@ -10,6 +15,8 @@ from striprtf.striprtf import rtf_to_text
 
 from mcp_docs.extraction.markitdown_extractor import extract_text_markitdown
 from mcp_docs.models import ExtractedContent, ExtractionError
+
+logger = logging.getLogger(__name__)
 
 # Encodings tried in order after any BOM check. utf-8-sig precedes utf-8 so a
 # UTF-8 BOM is stripped (it decodes BOM-less UTF-8 identically). cp1252 precedes
@@ -109,7 +116,11 @@ def _csv_to_markdown_table(raw: str) -> str:
     # newlines embedded in quoted fields, instead of StringIO pre-translating
     # them (CR-only input otherwise raises "new-line character seen in
     # unquoted field").
-    rows = list(csv.reader(io.StringIO(raw, newline="")))
+    return _markdown_table(list(csv.reader(io.StringIO(raw, newline=""))))
+
+
+def _markdown_table(rows: list[list[str]]) -> str:
+    """Render a table with the first row as headers, padding ragged rows."""
     # Drop trailing fully-blank rows (common trailing-newline artifact).
     while rows and not any(cell.strip() for cell in rows[-1]):
         rows.pop()
@@ -354,21 +365,63 @@ def extract_csv(path: Path) -> ExtractedContent:
         raise ExtractionError(f"Failed to extract CSV content: {e}") from e
 
 
+def _epub_metadata(package: Element) -> str:
+    """Keep MarkItDown's searchable metadata header ahead of the chapters."""
+    lines = []
+    for key in ("title", "creator", "language", "publisher", "date", "description", "identifier"):
+        nodes = package.findall(f"{{*}}metadata/{{http://purl.org/dc/elements/1.1/}}{key}")
+        values = ["".join(node.itertext()).strip() for node in nodes]
+        if values:
+            label = "Authors" if key == "creator" else key.capitalize()
+            value = ", ".join(values) if key == "creator" else values[0]
+            lines.append(f"**{label}:** {value}")
+    return "\n".join(lines)
+
+
+def _epub_to_markdown(archive: ZipFile) -> str:
+    from defusedxml.ElementTree import fromstring
+    from markitdown import StreamInfo
+    from markitdown.converters import HtmlConverter
+
+    container = fromstring(archive.read("META-INF/container.xml"))
+    opf = container.find(".//{*}rootfile").attrib["full-path"]
+    package = fromstring(archive.read(opf))
+    manifest = {
+        item.get("id"): item.get("href", "") for item in package.findall("{*}manifest/{*}item")
+    }
+    members = set(archive.namelist())
+    converter = HtmlConverter()
+    chapters: list[str] = []
+    unavailable: list[str] = []
+    for ref in package.findall("{*}spine/{*}itemref"):
+        # Manifest hrefs are URLs relative to the package, not literal ZIP names.
+        name = ref.get("idref", "")
+        url = urlsplit(manifest.get(name, ""))
+        if url.scheme or url.netloc:
+            continue
+        paths = [
+            posixpath.normpath(posixpath.join("/", posixpath.dirname(opf), path)).lstrip("/")
+            for path in (unquote(url.path), url.path)
+        ]
+        member = next((path for path in paths if path in members), None)
+        if member is None:
+            unavailable.append(url.path or name)
+            continue
+        stream = io.BytesIO(archive.read(member))
+        chapters.append(converter.convert(stream, StreamInfo()).markdown.strip())
+    if unavailable:
+        message = f"Missing EPUB chapters: {', '.join(unavailable)}"
+        if not any(chapters):
+            raise ValueError(message)
+        logger.warning(message)
+    return "\n\n".join([_epub_metadata(package), *chapters]).strip()
+
+
 def extract_epub(path: Path) -> ExtractedContent:
-    """
-    Extract content from an EPUB file.
-
-    Args:
-        path: Path to the EPUB file
-
-    Returns:
-        ExtractedContent with text and word count
-
-    Raises:
-        ExtractionError: If extraction fails
-    """
+    """Extract metadata and local chapters in spine order."""
     try:
-        text = extract_text_markitdown(path)
+        with ZipFile(path) as archive:
+            text = _epub_to_markdown(archive)
         word_count = len(text.split()) if text else 0
         return ExtractedContent(
             text=text,

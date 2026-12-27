@@ -633,6 +633,39 @@ class TestNotebookExtraction:
             extract_ipynb(nb_file)
 
 
+def test_xlsx_preserves_cell_values_and_sheet_boundaries(tmp_path: Path) -> None:
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+
+    path = tmp_path / "codes.xlsx"
+    book = Workbook()
+    book.active.append(["Code", "Flag", "Count"])
+    book.active.append(["001234567890123456789", "NA", 0])
+    book.active.append(["000987654321098765432", "NULL", 7])
+    book.active.append(["003", None, False])
+    book.active["XFD2"].font = Font(bold=True)  # Formatted but empty
+    notes = book.create_sheet("Notes")
+    notes.append(["Description"])
+    notes.append(["red|blue\ngreen"])
+    book.save(path)
+
+    content = extract_content(path)
+    assert content.text == (
+        "## Sheet\n| Code | Flag | Count |\n| --- | --- | --- |\n"
+        "| 001234567890123456789 | NA | 0 |\n"
+        "| 000987654321098765432 | NULL | 7 |\n"
+        "| 003 |  | False |\n\n"
+        "## Notes\n| Description |\n| --- |\n| red\\|blue green |"
+    )
+    assert content.word_count == len(content.text.split())
+
+
+def test_xlsx_suffix_on_csv_content(tmp_path: Path) -> None:
+    path = tmp_path / "export.xlsx"
+    path.write_text("code,flag\n17,yes\n")
+    assert "yes" in extract_content(path).text
+
+
 class TestCsvMarkdownTable:
     """_csv_to_markdown_table rendering (the fallback renderer)."""
 

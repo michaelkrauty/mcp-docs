@@ -60,6 +60,8 @@ READ_CHARS = 8000
 LEAD_CHARS = 200
 # Points fetched at once with their complete text
 RETRIEVE_BATCH = 64
+# Short filenames and titles easily outrank the passages that answer a question.
+SUMMARY_WEIGHT = 0.8
 
 
 def _plain_id(point_id: Any) -> int | str:
@@ -542,6 +544,9 @@ class DocumentSearchEngine(EmbeddingCollection):
         """Run one ranked search over the active collection."""
         if self._searcher is None:
             raise RuntimeError("Search engine not initialized. Call _ensure_components() first.")
+        # A matching passage already carries its document's title, filename and tags.
+        # Allow one redundant summary per passage without losing the last result.
+        passages = include_chunks and TEXT_TYPES in filter_conditions
         results = await self._searcher.search(
             collection=collection or self.collection_name,
             dense_query=dense_vector or [],
@@ -550,19 +555,48 @@ class DocumentSearchEngine(EmbeddingCollection):
             # These go straight to Filter.must, which accepts nested filters as
             # well as the annotated field conditions.
             filter_conditions=cast(list[FieldCondition], filter_conditions),
-            limit=limit,
+            limit=2 * limit if passages else limit,
             sparse_weight=sparse_weight,
             group_by=None if include_chunks else "document_id",
         )
 
         search_results = []
+        terms = set(_words(query))
         for result in results:
+            score = result.score
+            if (
+                passages
+                and result.payload.get("type") == "document"
+                and not terms.issubset(_words(result.payload.get("content") or ""))
+            ):
+                score *= SUMMARY_WEIGHT
             try:
                 search_results.append(
-                    SearchResult.from_payload(result.payload, result.score, query, full)
+                    SearchResult.from_payload(result.payload, score, query, full)
                 )
             except ValueError as e:
                 logger.warning(f"Skipping an unreadable search result {result.id}: {e}")
+        if passages:
+            search_results.sort(key=lambda hit: hit.score or 0.0, reverse=True)
+            # Give the best passage the better of its own and its summary's rank.
+            # Keep metadata-only hits and every other matching passage.
+            first: dict[UUID, int] = {}
+            hits: list[SearchResult] = []
+            for hit in search_results:
+                index = first.setdefault(hit.document_id, len(hits))
+                if index < len(hits):
+                    previous = hits[index]
+                    if previous.point_type != hit.point_type and (
+                        previous.filename,
+                        previous.title,
+                        previous.tags,
+                    ) == (hit.filename, hit.title, hit.tags):
+                        if previous.point_type == "document":
+                            hit.score = previous.score
+                            hits[index] = hit
+                        continue
+                hits.append(hit)
+            return hits[:limit]
         return search_results
 
     async def _payloads(self, point_ids: Iterable[int | str]) -> dict[int | str, dict]:

@@ -18,7 +18,7 @@ Supports stateless MCP `2026-07-28` requests and legacy MCP clients from the sam
 Requires [vector-core](https://github.com/michaelkrauty/vector-core).
 
 ```bash
-pip install git+https://github.com/michaelkrauty/vector-core.git@v2.0.2
+pip install git+https://github.com/michaelkrauty/vector-core.git@v2.0.3
 pip install git+https://github.com/michaelkrauty/mcp-docs.git
 ```
 
@@ -168,9 +168,9 @@ Results are the same as those of the CLI with `--json`, bounded unless `include_
 | Word (legacy) | `.doc` | RTF-disguised files only; true DOC requires conversion |
 | PowerPoint | `.pptx` | Slide text via MarkItDown + metadata via python-pptx |
 | PowerPoint (legacy) | `.ppt` | Best-effort via MarkItDown; may require conversion |
-| Excel | `.xlsx`, `.xls` | Spreadsheet to markdown table via MarkItDown |
+| Excel | `.xlsx`, `.xls` | Markdown table per sheet; XLSX preserves text cells such as `00123` and `NA` |
 | CSV | `.csv` | Markdown table via the csv module, with encoding fallback (utf-8-sig, utf-8, cp1252, latin-1) for non-ASCII exports |
-| EPUB | `.epub` | E-book text extraction via MarkItDown |
+| EPUB | `.epub` | Metadata and local chapters in reading order; missing chapters are logged and skipped, external resources are not fetched |
 | XML | `.xml` | XML content extraction via MarkItDown |
 | Text | `.txt`, `.md` | Direct text / markdown with title extraction |
 | Jupyter | `.ipynb` | Markdown cells as prose, code cells as language-tagged fenced blocks; outputs and raw cells skipped; title from first H1 |
@@ -318,7 +318,9 @@ After cutover, processes still using the old model need the restart. `docs statu
 
 Document passages preserve exact extracted-text slices, including headings and oversized section or paragraph tails. Every retained source span is embedded within the configured model's exact token budget; request batching handles transport limits separately. Search results show an excerpt of the matching passage: the exact phrase of the query if it occurs, else the part with most of its words, else the beginning. `char_start` and `char_end` locate that content in the document when available. Results from chunks that were embedded in several fragments also expose `embedding_span` and `evidence_span`, relative to their canonical retained chunk. A canonical sparse match can describe text beyond its first dense span: `evidence_kind="keyword_excerpt"` explicitly identifies a query-matching excerpt from that retained text, without claiming it is the dense-vector span. `get_document(include_chunks=True, include_full_content=True)` returns complete canonical retained chunks, excluding derived search fragments. Character offsets refer to extracted text, not bytes or positions in the original PDF or office file; older retained chunks may not have original-document offsets.
 
-`search_documents(include_chunks=False)` searches document content and groups matches into one result per document. The default passage mode can return several matches from the same document. Filename, title and tag summaries provide auxiliary metadata matches in both modes. `search_documents(similar_to=...)` compares every indexed source passage against other documents' passages in bounded concurrent batches and ranks each document by its best passage-pair similarity, excluding the source document before retrieval and fetching full payloads only for final winners. Query failures cancel outstanding work and fail the request rather than return partial results. It does not replace body content with metadata summaries or average away distinctive tails.
+`search_documents(include_chunks=False)` searches document content and groups matches into one result per document. The default passage mode can return several matches from the same document. If a passage and a metadata summary match with the same filename, title and tags, the passage takes the higher rank instead of showing the same metadata twice. Summaries without a matching passage still appear. A summary that contains only some of the query words counts for less than a passage, so a question finds the text that answers it before files with a similar name, while a complete filename, title or tag still ranks high.
+
+`search_documents(similar_to=...)` compares every indexed source passage against other documents' passages in bounded concurrent batches and ranks each document by its best passage-pair similarity, excluding the source document before retrieval and fetching full payloads only for final winners. Query failures cancel outstanding work and fail the request rather than return partial results. It does not replace body content with metadata summaries or average away distinctive tails.
 
 Coverage applies to retained or newly extracted text. Migration cannot recreate text omitted by an earlier extractor or chunker when the source file is unavailable. Incremental source-backed indexing repairs old document layouts once when originals are available; matching current-layout hashes skip subsequent extraction. Repair verifies an indexed file's registered hash before and after extraction and before publication; changed files require a rescan and keep their retained index. Completion markers are published only after obsolete-point cleanup succeeds, and metadata-only updates do not certify body repair. Missing originals are listed in `unavailable_sources` with document IDs and paths, and their retained index is left unchanged. OCR page limits and extraction failures can leave unextracted source content; notebook outputs are not part of the extracted text. Legacy note metadata in a shared collection is not a recovered note body. Force reindexing still requires the original files; embedding migration uses retained text instead.
 
@@ -343,6 +345,7 @@ External libraries:
 - pypdf (PDF extraction)
 - python-docx (DOCX metadata)
 - python-pptx (PPTX metadata)
-- markitdown (unified text conversion for DOCX, PPTX, XLSX, EPUB, XML, HTML, TXT)
+- openpyxl (XLSX cell values)
+- markitdown (text conversion for DOCX, PPTX, XLS, EPUB chapters, XML, HTML, TXT)
 - Python standard-library csv module (CSV tables, with encoding fallback across utf-8-sig, utf-8, cp1252, and latin-1)
 - striprtf (RTF extraction)

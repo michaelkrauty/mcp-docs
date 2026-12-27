@@ -363,6 +363,28 @@ class TestFailedVocabularyWriteIsNotCompensated:
     """A delta that never reached the database must not be inverted. Doing so
     would subtract tokens, and a document, that were never added."""
 
+    async def test_missing_dimension_prevents_publication_until_retry(
+        self, tmp_path, store, vocab, monkeypatch
+    ) -> None:
+        indexer, storage = _make_indexer(store, vocab)
+        monkeypatch.setattr(indexer, "ensure_collection", AsyncMock())
+        first = _register(store, tmp_path, "known.txt", "baseline later")
+        await indexer.index_document(first.id, "baseline later")
+        before = dict(storage.points)
+        later = _register(store, tmp_path, "later.txt", "baseline zebrabeacon")
+        with monkeypatch.context() as context:
+            failed = MagicMock(side_effect=OSError("disk full"))
+            context.setattr(vocab, "update_codebase_incremental", failed)
+            with pytest.raises(RuntimeError, match="Vocabulary update failed"):
+                await indexer.index_document(later.id, "baseline zebrabeacon")
+            failed.assert_called_once()
+        assert storage.points == before
+        assert store.read(later.id).extraction_status == "extracted"
+        assert (await indexer.index_all())["indexed"] == 1
+        assert "zebrabeacon" in (await indexer._stored_tokens(later.id))["doc_chunk"]
+        assert all(storage.points[key] is point for key, point in before.items())
+        assert (await indexer.index_all())["skipped"]
+
     @pytest.mark.parametrize("bulk", [False, True])
     async def test_failed_delta_then_failed_write_leaves_counts_alone(
         self, tmp_path, store, vocab, monkeypatch: pytest.MonkeyPatch, bulk
@@ -370,8 +392,9 @@ class TestFailedVocabularyWriteIsNotCompensated:
         indexer, _ = _make_indexer(store, vocab)
         monkeypatch.setattr(indexer, "ensure_collection", AsyncMock())
 
-        established = _register(store, tmp_path, "established.txt", "alpha shared")
-        await indexer.index_document(established.id, "alpha shared")
+        # All dimensions already exist, so a failed count update permits the write.
+        established = _register(store, tmp_path, "established.txt", "doomed beta shared")
+        await indexer.index_document(established.id, "doomed beta shared")
         before_count = vocab.get_codebase_doc_count(DOCS_CODEBASE_ID)
         before_shared = _doc_freq(vocab, "shared")
 
@@ -939,7 +962,8 @@ class TestSummaryMetadataVocabulary:
         fail = AsyncMock(side_effect=RuntimeError("summary unavailable"))
         with monkeypatch.context() as context:
             context.setattr("mcp_docs.indexing.indexer.upsert_fragment_group", fail)
-            await indexer.update_document_tags_in_index(doc)
+            with pytest.raises(RuntimeError, match="summary unavailable"):
+                await indexer.update_document_tags_in_index(doc)
         fail.assert_awaited_once()
 
         freqs = vocab._get_doc_freq()
@@ -956,7 +980,7 @@ class TestSummaryMetadataVocabulary:
         assert vocab.get_codebase_doc_count(DOCS_CODEBASE_ID) == count
 
     @pytest.mark.asyncio
-    async def test_vocabulary_write_failure_refreshes_summary_without_compensation(
+    async def test_missing_dimension_keeps_previous_summary_without_compensation(
         self, tmp_path, store, vocab, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         indexer, storage = self._indexer(store, vocab, monkeypatch)
@@ -977,16 +1001,20 @@ class TestSummaryMetadataVocabulary:
 
         monkeypatch.setattr(vocab, "update_codebase_incremental", flaky)
         doc = store.update_tags(doc.id, ["zxqnewtag"])
-        await indexer.update_document_tags_in_index(doc)
+        with pytest.raises(RuntimeError, match="Vocabulary update failed"):
+            await indexer.update_document_tags_in_index(doc)
 
         # The failed write is not inverted. A mock that kept failing would hide
         # that compensation, because the repair would fail too.
         assert calls["n"] == 1
         content = _summary_point(storage, doc.id).payload["content"]
-        assert "zxqnewtag" in content
-        assert "zxqoldtag" not in content
+        assert "zxqnewtag" not in content
+        assert "zxqoldtag" in content
         assert vocab._get_doc_freq() == before
         assert "zxqnewtag" not in vocab._get_doc_freq()
+        assert vocab.get_codebase_doc_count(DOCS_CODEBASE_ID) == count
+        assert (await indexer.index_all())["indexed"] == 1
+        assert "zxqnewtag" in (await indexer._stored_tokens(doc.id))["document"]
         assert vocab.get_codebase_doc_count(DOCS_CODEBASE_ID) == count
 
     @pytest.mark.asyncio
@@ -1029,7 +1057,8 @@ class TestSummaryMetadataVocabulary:
                 yield record
 
         storage.scroll_records = flaky_scroll
-        await indexer.update_document_tags_in_index(doc)
+        with pytest.raises(RuntimeError, match="scroll failed"):
+            await indexer.update_document_tags_in_index(doc)
 
         assert "zxqnewtag" not in _summary_point(storage, doc.id).payload["content"]
         assert vocab._get_doc_freq() == before

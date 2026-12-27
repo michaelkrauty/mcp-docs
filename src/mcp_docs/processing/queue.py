@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, suppress
@@ -461,7 +462,13 @@ class DocumentProcessor:
     ) -> ProcessingResult:
         """Record what was extracted and index it."""
         store, indexer = self.document_store, self.indexer
-        extracted = store.complete_extraction(document, attempt, content)
+        try:
+            extracted = store.complete_extraction(document, attempt, content)
+        except (sqlite3.OperationalError, OSError) as e:
+            # The file was readable. Retry publication on the next scan even if
+            # the source has not changed since this attempt.
+            store.end_processing_attempt(document.id, attempt, ExtractionStatus.QUEUED, str(e))
+            return ProcessingResult(document.id, ProcessingStatus.FAILED, str(e))
         if indexer is None:
             return ProcessingResult(document.id, ProcessingStatus.COMPLETED)
 
