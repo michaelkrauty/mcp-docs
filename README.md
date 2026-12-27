@@ -168,7 +168,7 @@ Results are the same as those of the CLI with `--json`, bounded unless `include_
 | Word (legacy) | `.doc` | RTF-disguised files only; true DOC requires conversion |
 | PowerPoint | `.pptx` | Slide text via MarkItDown + metadata via python-pptx |
 | PowerPoint (legacy) | `.ppt` | Best-effort via MarkItDown; may require conversion |
-| Excel | `.xlsx`, `.xls` | Spreadsheet to markdown table via MarkItDown |
+| Excel | `.xlsx`, `.xls` | Markdown table per sheet; XLSX preserves text cells such as `00123` and `NA` |
 | CSV | `.csv` | Markdown table via the csv module, with encoding fallback (utf-8-sig, utf-8, cp1252, latin-1) for non-ASCII exports |
 | EPUB | `.epub` | E-book text extraction via MarkItDown |
 | XML | `.xml` | XML content extraction via MarkItDown |
@@ -345,6 +345,7 @@ External libraries:
 - pypdf (PDF extraction)
 - python-docx (DOCX metadata)
 - python-pptx (PPTX metadata)
-- markitdown (unified text conversion for DOCX, PPTX, XLSX, EPUB, XML, HTML, TXT)
+- openpyxl (XLSX cell values)
+- markitdown (text conversion for DOCX, PPTX, XLS, EPUB chapters, XML, HTML, TXT)
 - Python standard-library csv module (CSV tables, with encoding fallback across utf-8-sig, utf-8, cp1252, and latin-1)
 - striprtf (RTF extraction)

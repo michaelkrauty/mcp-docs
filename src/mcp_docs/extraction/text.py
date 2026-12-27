@@ -109,7 +109,11 @@ def _csv_to_markdown_table(raw: str) -> str:
     # newlines embedded in quoted fields, instead of StringIO pre-translating
     # them (CR-only input otherwise raises "new-line character seen in
     # unquoted field").
-    rows = list(csv.reader(io.StringIO(raw, newline="")))
+    return _markdown_table(list(csv.reader(io.StringIO(raw, newline=""))))
+
+
+def _markdown_table(rows: list[list[str]]) -> str:
+    """Render a table with the first row as headers, padding ragged rows."""
     # Drop trailing fully-blank rows (common trailing-newline artifact).
     while rows and not any(cell.strip() for cell in rows[-1]):
         rows.pop()
