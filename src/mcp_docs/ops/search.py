@@ -117,11 +117,15 @@ async def search_documents(
             include_full_content=include_full_content,
         )
     except (EmbeddingServiceError, ValueError) as e:
-        from vector_core.embeddings.client import EmbeddingInputRejectedError
+        from vector_core.embeddings.client import (
+            EmbeddingInputRejectedError,
+            EmbeddingRequestTooLargeError,
+        )
 
+        refused = EmbeddingInputRejectedError | EmbeddingRequestTooLargeError
         fallback = None
         if (
-            isinstance(e, EmbeddingServiceError | EmbeddingInputRejectedError)
+            isinstance(e, EmbeddingServiceError | refused)
             and image is None
             and modality != "visual"
         ):

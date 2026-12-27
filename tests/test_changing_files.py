@@ -18,8 +18,10 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from vector_core import GlobalVocabulary
+from vector_core.errors import CircuitBreakerOpenError
 
 from mcp_docs.extraction import ContentExtractor
+from mcp_docs.extraction.ocr import IncompleteOCRError
 from mcp_docs.models import DocumentStatus, ExtractionStatus
 from mcp_docs.ops import documents, indexing, roots
 from mcp_docs.ops._common import Deps
@@ -700,8 +702,9 @@ async def test_removal_needs_no_embedding_service(world, monkeypatch) -> None:
 
 
 async def test_status_lists_what_is_missing_from_the_index(world, monkeypatch) -> None:
-    for name in ("whole", "older", "missing", "partial", "waiting"):
+    for name in ("whole", "older", "missing", "partial", "bodiless", "waiting"):
         world.write(f"{name}.txt", name)
+    world.write("empty.txt", " ")
     await world.scan()
     await world.process()
     ids = {Path(document.path).stem: document.id for document in world.store.iter_all()}
@@ -716,6 +719,8 @@ async def test_status_lists_what_is_missing_from_the_index(world, monkeypatch) -
     for name in ("missing", "waiting"):
         await world.storage.delete_by_filter("", "document_id", str(ids[name]))
 
+    _remove_chunks(world, ids["bodiless"])
+
     connection = MagicMock()
     connection.__aenter__.return_value = world.storage
     monkeypatch.setattr("vector_core.QdrantStorage", lambda: connection)
@@ -726,10 +731,11 @@ async def test_status_lists_what_is_missing_from_the_index(world, monkeypatch) -
     embedding = {"logical_collection_name": "docs"}
     monkeypatch.setattr(indexing, "get_embedding_status", AsyncMock(return_value=embedding))
     status = await indexing.get_status(deps=world.deps)
-    assert status["unindexed"]["count"] == 2
-    assert set(status["unindexed"]["ids"]) == {str(ids["missing"]), str(ids["partial"])}
+    gaps = ("missing", "partial", "bodiless")
+    assert status["unindexed"]["count"] == 3
+    assert set(status["unindexed"]["ids"]) == {str(ids[name]) for name in gaps}
     assert "docs index" in status["notes"][0]
-    for name in ("missing", "partial"):
+    for name in gaps:
         assert (await indexing.index_document(str(ids[name]), deps=world.deps))["success"]
     status = await indexing.get_status(deps=world.deps)
     assert status["unindexed"] == {"count": 0, "ids": []} and "notes" not in status
@@ -737,7 +743,62 @@ async def test_status_lists_what_is_missing_from_the_index(world, monkeypatch) -
     active.side_effect = OSError("offline")
     status = await indexing.get_status(deps=world.deps)
     assert status["unindexed"] is None and "offline" in status["notes"][0]
-    assert status["documents"] == 5
+    assert status["documents"] == 7
+
+
+def _remove_chunks(world, document_id) -> None:
+    for key, point in list(world.storage.points.items()):
+        payload = point.payload
+        if payload["document_id"] == str(document_id) and payload["type"] == "doc_chunk":
+            del world.storage.points[key]
+
+
+async def test_indexing_all_restores_missing_text(world) -> None:
+    for name, text in {"a.txt": "one", "b.txt": "two", "empty.txt": " "}.items():
+        world.write(name, text)
+    await world.scan()
+    await world.process()
+    complete = world.index()
+    _remove_chunks(world, world.store.get_by_path(str(world.root / "a.txt")).id)
+    assert world.index() != complete
+    assert (await world.indexer.index_all())["indexed"] == 1
+    assert world.index() == complete
+    assert (await world.indexer.index_all())["skipped"]
+
+
+@pytest.mark.parametrize("fault", ["ocr", "embedding"])
+@pytest.mark.parametrize("everything", [False, True])
+async def test_scan_retries_a_refresh_that_met_an_outage(
+    world, monkeypatch, fault, everything
+) -> None:
+    path = world.write("a.txt", "one")
+    await world.scan()
+    await world.process()
+    former = world.index()
+
+    with monkeypatch.context() as patch:
+        if fault == "ocr":
+            down = MagicMock(side_effect=IncompleteOCRError("a.txt", [2], 3))
+            patch.setattr("mcp_docs.extraction.extractor.extract_content", down)
+            patch.setattr("mcp_docs.indexing.indexer.extract_content", down)
+        else:
+            down = AsyncMock(side_effect=CircuitBreakerOpenError("embedding offline", 1))
+            patch.setattr(world.indexer, "_build_points", down)
+        if everything:
+            assert (await world.indexer.index_all(force=True))["errors"]
+        else:
+            assert "error_code" in await indexing.index_document(str(path), deps=world.deps)
+        down.assert_called_once()
+    document = world.store.get_by_path(str(path))
+    assert document.extraction_status == ExtractionStatus.EXTRACTED
+    assert ("OCR incomplete" if fault == "ocr" else "offline") in document.extraction_error
+    assert world.index() == former  # It can still be found.
+
+    await world.scan()
+    await world.process()
+    document = world.store.get_by_path(str(path))
+    assert document.extraction_status == ExtractionStatus.INDEXED
+    assert document.extraction_error is None
 
 
 async def test_failed_takeover_is_reported_and_retried(world, monkeypatch) -> None:

@@ -190,6 +190,12 @@ async def get_document(
         engine = await deps.search_engine()
         start, text, total = await engine.read_text(document.id, max(0, start_char))
         end = start + len(text)
+        if not text and end < total:
+            return error_response(
+                ErrorCode.CONFLICT,
+                f"The index lacks the text from character {start} on, of {total}. Repair it with "
+                f"`docs index {document.id}` (MCP: index_documents)",
+            )
         result |= {
             "total_chars": total,
             "char_start": start,

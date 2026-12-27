@@ -589,7 +589,7 @@ class TestIndexAllCompleteCorpus:
         mock_store.count.return_value = n
         mock_store.is_being_processed.return_value = False
 
-        indexer = DocumentIndexer(document_store=mock_store, collection_name="test_collection")
+        indexer = DocumentIndexer(mock_store, MagicMock(), collection_name="test_collection")
         monkeypatch.setattr(indexer, "_ensure_components", AsyncMock())
         monkeypatch.setattr(indexer, "ensure_collection", AsyncMock())
         # No already-indexed hashes, so every enumerated doc survives the

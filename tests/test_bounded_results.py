@@ -9,7 +9,10 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from qdrant_client.models import Filter, MatchPhrase, MatchValue
-from vector_core.embeddings.client import EmbeddingInputRejectedError
+from vector_core.embeddings.client import (
+    EmbeddingInputRejectedError,
+    EmbeddingRequestTooLargeError,
+)
 from vector_core.embeddings.sparse import SparseVector
 from vector_core.errors import EmbeddingServiceError, EmbeddingUnavailableError
 
@@ -250,6 +253,7 @@ class TestSearchDocuments:
         "error",
         [
             EmbeddingInputRejectedError(400, "model not found"),
+            EmbeddingRequestTooLargeError("query refused (413)"),
             EmbeddingServiceError("Embedding service error: 401 - model not found"),
         ],
     )
@@ -494,6 +498,13 @@ class TestReading:
         assert (page["content"], page["truncated"]) == ("", False)
         assert (await read(-5))["char_start"] == 0
         assert (await read(0, include_chunks=True))["error_code"] == "invalid_input"
+
+    async def test_missing_text_is_an_error_that_names_the_repair(self, read):
+        storage = self.engine.storage
+        first = next(key for key, p in storage.points.items() if p.get("char_start") == 0)
+        del storage.points[first]
+        page = await read(0)
+        assert page["error_code"] == "conflict" and "`docs index " in page["message"]
 
     async def test_chunks_without_offsets_follow_each_other(self, read):
         for payload in self.payloads[1:]:

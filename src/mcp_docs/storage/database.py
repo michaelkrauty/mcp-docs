@@ -876,7 +876,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
             )
         return int(cursor.rowcount)
 
-    def revert_failed_visuals(self, document: Document, error: str) -> bool:
+    def revert_to_extracted(self, document: Document, error: str) -> bool:
         """Take an indexed document back to extracted, unless it has got other content."""
         conn = self._get_conn()
         with conn:
@@ -1324,13 +1324,13 @@ class DocumentStore(ThreadSafeSQLiteStore):
         )
         return dict(rows)
 
-    def list_indexed(self) -> list[str]:
-        """IDs of all documents that should be in the index, the latest first."""
+    def list_indexed(self) -> dict[str, bool]:
+        """Whether each document that should be in the index has text, by ID, the latest first."""
         rows = self._get_conn().execute(
-            "SELECT id FROM documents WHERE status != 'deleted' "
-            "AND extraction_status = 'indexed' ORDER BY indexed_at DESC"
+            "SELECT id, doc_type != 'image' AND COALESCE(word_count, 0) > 0 FROM documents "
+            "WHERE status != 'deleted' AND extraction_status = 'indexed' ORDER BY indexed_at DESC"
         )
-        return [row[0] for row in rows]
+        return {document_id: bool(has_text) for document_id, has_text in rows}
 
     def iter_all(
         self,
