@@ -119,6 +119,32 @@ class TestProcessing:
         failed = store.read(document.id)
         assert (failed.extraction_status, failed.extraction_error) == ("failed", result.error)
 
+    @pytest.mark.parametrize("superseded", [False, True])
+    async def test_failed_publication_leaves_work_pending(
+        self, store, register, start, monkeypatch, superseded
+    ):
+        document = register()
+
+        def full(*args):
+            if superseded:
+                token = store.mark_queued(document.id)
+                assert store.claim(document.id, token)
+            raise sqlite3.OperationalError("database or disk is full")
+
+        with monkeypatch.context() as context:
+            context.setattr(store, "complete_extraction", full)
+            processor, results = await start()
+            await drain(processor, document)
+        (result,) = results
+        assert result.status == ProcessingStatus.FAILED and "disk is full" in result.error
+        current = store.read(document.id)
+        if superseded:
+            assert (current.extraction_status, current.extraction_error) == ("processing", None)
+            assert store.is_being_processed(document.id)
+        else:
+            assert (current.extraction_status, current.extraction_error) == ("queued", result.error)
+            assert not store.is_being_processed(document.id)
+
     async def test_a_failing_callback_does_not_end_the_worker(self, store, register):
         callback = MagicMock(side_effect=[RuntimeError("callback"), None])
         processor = DocumentProcessor(store, max_workers=1, on_complete=callback)
