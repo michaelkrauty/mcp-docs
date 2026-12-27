@@ -3,6 +3,7 @@
 import logging
 from contextlib import closing
 from pathlib import Path
+from zipfile import is_zipfile
 
 from mcp_docs.extraction.markitdown_extractor import extract_text_markitdown
 from mcp_docs.extraction.text import _markdown_table, extract_rtf
@@ -309,7 +310,12 @@ def _xlsx_to_markdown(path: Path) -> str:
         for sheet in book.worksheets:
             # Ignore stale dimensions and let the table renderer pad ragged rows.
             sheet.reset_dimensions()
-            rows = [["" if value is None else str(value) for value in row] for row in sheet.values]
+            rows = []
+            for values in sheet.values:
+                row = ["" if value is None else str(value) for value in values]
+                while row and not row[-1]:  # Cells with only formatting are stored too.
+                    row.pop()
+                rows.append(row)
             sheets.append(f"## {sheet.title}\n{_markdown_table(rows)}".rstrip())
     return "\n\n".join(sheets)
 
@@ -328,7 +334,8 @@ def extract_xlsx(path: Path) -> ExtractedContent:
         ExtractionError: If extraction fails
     """
     try:
-        if path.suffix.lower() == ".xls":
+        # MarkItDown detects other formats, such as CSV, behind a wrong suffix.
+        if path.suffix.lower() == ".xls" or not is_zipfile(path):
             text = extract_text_markitdown(path)
         else:
             text = _xlsx_to_markdown(path)

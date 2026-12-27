@@ -42,6 +42,8 @@ def _book(path: Path, href: str, member: str | None = None, end: str = "Last cha
         ("ch1.xhtml", "OPS/ch1.xhtml"),
         ("./ch1.xhtml", "OPS/ch1.xhtml"),
         ("Chapter%201.xhtml", "OPS/Chapter 1.xhtml"),
+        ("Chapter%201.xhtml", "OPS/Chapter%201.xhtml"),
+        ("/OPS/ch1.xhtml", "OPS/ch1.xhtml"),
         ("../Text/Caf%C3%A9%23a.xhtml#start", "Text/Café#a.xhtml"),
     ],
 )
@@ -56,9 +58,18 @@ def test_epub_reads_local_chapters_in_spine_order(tmp_path: Path, href: str, mem
     assert content.word_count == len(content.text.split())
 
 
-def test_epub_reports_missing_local_chapter(tmp_path: Path) -> None:
+@pytest.mark.parametrize("href", ["missing.xhtml", "../../outside.xhtml", ""])
+def test_epub_keeps_other_chapters_if_one_is_missing(tmp_path: Path, href: str, caplog) -> None:
     path = tmp_path / "book.epub"
-    _book(path, "missing.xhtml")
+    _book(path, href)
+    text = extract_content(path).text
+    assert "First chapter" not in text and "Last chapter" in text
+    assert f"Missing EPUB chapters: {href or 'start'}" in caplog.text
+
+
+def test_epub_reports_missing_chapters_without_other_text(tmp_path: Path) -> None:
+    path = tmp_path / "book.epub"
+    _book(path, "missing.xhtml", end="")
     with pytest.raises(ExtractionError, match="missing.xhtml"):
         extract_content(path)
 
@@ -71,8 +82,7 @@ def test_epub_skips_external_chapter(tmp_path: Path) -> None:
     assert "Last chapter" in text
 
 
-def test_epub_rejects_metadata_only_output(tmp_path: Path) -> None:
+def test_epub_without_text_keeps_metadata(tmp_path: Path) -> None:
     path = tmp_path / "book.epub"
     _book(path, "//example.org/ch1.xhtml", end="")
-    with pytest.raises(ExtractionError, match="No readable local EPUB chapters"):
-        extract_content(path)
+    assert extract_content(path).text.startswith("**Title:** A book")

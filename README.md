@@ -170,7 +170,7 @@ Results are the same as those of the CLI with `--json`, bounded unless `include_
 | PowerPoint (legacy) | `.ppt` | Best-effort via MarkItDown; may require conversion |
 | Excel | `.xlsx`, `.xls` | Markdown table per sheet; XLSX preserves text cells such as `00123` and `NA` |
 | CSV | `.csv` | Markdown table via the csv module, with encoding fallback (utf-8-sig, utf-8, cp1252, latin-1) for non-ASCII exports |
-| EPUB | `.epub` | Metadata and local chapters in reading order; external resources are not fetched |
+| EPUB | `.epub` | Metadata and local chapters in reading order; missing chapters are logged and skipped, external resources are not fetched |
 | XML | `.xml` | XML content extraction via MarkItDown |
 | Text | `.txt`, `.md` | Direct text / markdown with title extraction |
 | Jupyter | `.ipynb` | Markdown cells as prose, code cells as language-tagged fenced blocks; outputs and raw cells skipped; title from first H1 |

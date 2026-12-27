@@ -289,6 +289,17 @@ async def test_source_layout_repair_once_and_missing_original_preservation(
         assert await indexer._get_indexed_hashes() == {indexer._doc_hash(document)}
         assert (await indexer.index_all())["skipped"] is True
         assert extraction.call_count == 1
+        # Repeating current tags repairs the filters without another embedding.
+        with monkeypatch.context() as patched:
+            refresh = AsyncMock()
+            patched.setattr(indexer, "_refresh_indexed_summary", refresh)
+            await indexer.update_document_tags_in_index(document)
+            refresh.assert_not_awaited()
+            document.tags = ["new"]
+            await indexer.update_document_tags_in_index(document)
+            refresh.assert_awaited_once_with(document)
+            document.tags = []
+            await indexer.update_document_tags_in_index(document)
         records = await storage.scroll_points("coverage", max_results=0)
         assert any(is_derived_fragment(record) for record in records)
         canonical = [record for record in records if not is_derived_fragment(record)]

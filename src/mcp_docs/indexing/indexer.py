@@ -798,19 +798,24 @@ class DocumentIndexer(EmbeddingCollection):
             content += ":whole-file-text-v1"
         return hashlib.sha256(content.encode()).hexdigest()[:16]
 
-    async def _get_indexed_hashes(self) -> set[str]:
-        """Get hashes of already indexed documents.
+    async def _get_indexed_hashes(self, document_id: UUID | None = None) -> set[str]:
+        """Get hashes of already indexed documents, or of just one.
 
         Errors are raised, as all documents would be extracted and embedded again if
         they looked unindexed.
         """
         assert self.storage is not None
+        conditions = [
+            FieldCondition(key="type", match=MatchValue(value="document")),
+            FieldCondition(key="source_layout", match=MatchValue(value=SOURCE_LAYOUT_VERSION)),
+        ]
+        if document_id is not None:
+            conditions.append(
+                FieldCondition(key="document_id", match=MatchValue(value=str(document_id)))
+            )
         payloads = await self.storage.scroll_points(
             self.collection_name,
-            filter_conditions=[
-                FieldCondition(key="type", match=MatchValue(value="document")),
-                FieldCondition(key="source_layout", match=MatchValue(value=SOURCE_LAYOUT_VERSION)),
-            ],
+            filter_conditions=conditions,
             payload_fields=["doc_hash"],
             limit=10000,
             max_results=0,
@@ -1315,7 +1320,9 @@ class DocumentIndexer(EmbeddingCollection):
             ],
             payload={"tags": document.tags},
         )
-        await self._refresh_indexed_summary(document)
+        # Repeating a tag update need not embed the same summary again.
+        if self._doc_hash(document) not in await self._get_indexed_hashes(document.id):
+            await self._refresh_indexed_summary(document)
         await self._refresh_visual_sparse(document)
 
     async def close(self) -> None:

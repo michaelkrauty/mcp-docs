@@ -6,7 +6,7 @@ This release uses vector-core 2.0.3. No reindex is required. To recover text mis
 
 ### Fixed
 
-- XLSX extraction preserves text cells such as `00123`, `NA` and `NULL`. EPUB extraction follows local chapter references in reading order, including relative and percent-encoded paths.
+- XLSX extraction preserves text cells such as `00123`, `NA` and `NULL`. EPUB extraction follows local chapter references in reading order, including relative and percent-encoded paths, and logs chapters that are missing from the file.
 - Indexing retries incomplete metadata updates and does not publish incomplete keyword vectors when vocabulary registration fails. Repeating a tag update repairs search filters even if the registry already has the requested tags.
 
 ### Changed

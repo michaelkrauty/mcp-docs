@@ -2,6 +2,7 @@
 
 import csv
 import io
+import logging
 import posixpath
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -14,6 +15,8 @@ from striprtf.striprtf import rtf_to_text
 
 from mcp_docs.extraction.markitdown_extractor import extract_text_markitdown
 from mcp_docs.models import ExtractedContent, ExtractionError
+
+logger = logging.getLogger(__name__)
 
 # Encodings tried in order after any BOM check. utf-8-sig precedes utf-8 so a
 # UTF-8 BOM is stripped (it decodes BOM-less UTF-8 identically). cp1252 precedes
@@ -384,24 +387,33 @@ def _epub_to_markdown(archive: ZipFile) -> str:
     opf = container.find(".//{*}rootfile").attrib["full-path"]
     package = fromstring(archive.read(opf))
     manifest = {
-        item.attrib["id"]: item.attrib["href"]
-        for item in package.findall("{*}manifest/{*}item")
+        item.get("id"): item.get("href", "") for item in package.findall("{*}manifest/{*}item")
     }
+    members = set(archive.namelist())
     converter = HtmlConverter()
-    chapters = []
+    chapters: list[str] = []
+    unavailable: list[str] = []
     for ref in package.findall("{*}spine/{*}itemref"):
         # Manifest hrefs are URLs relative to the package, not literal ZIP names.
-        url = urlsplit(manifest[ref.attrib["idref"]])
+        name = ref.get("idref", "")
+        url = urlsplit(manifest.get(name, ""))
         if url.scheme or url.netloc:
             continue
-        path = unquote(url.path, errors="strict")
-        member = posixpath.normpath(posixpath.join(posixpath.dirname(opf), path))
-        if member.startswith(("/", "../")) or member == "..":
-            raise ValueError(f"Invalid EPUB chapter path: {path}")
+        paths = [
+            posixpath.normpath(posixpath.join("/", posixpath.dirname(opf), path)).lstrip("/")
+            for path in (unquote(url.path), url.path)
+        ]
+        member = next((path for path in paths if path in members), None)
+        if member is None:
+            unavailable.append(url.path or name)
+            continue
         stream = io.BytesIO(archive.read(member))
         chapters.append(converter.convert(stream, StreamInfo()).markdown.strip())
-    if not any(chapters):
-        raise ValueError("No readable local EPUB chapters")
+    if unavailable:
+        message = f"Missing EPUB chapters: {', '.join(unavailable)}"
+        if not any(chapters):
+            raise ValueError(message)
+        logger.warning(message)
     return "\n\n".join([_epub_metadata(package), *chapters]).strip()
 
 

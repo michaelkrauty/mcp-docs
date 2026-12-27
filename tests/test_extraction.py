@@ -635,6 +635,7 @@ class TestNotebookExtraction:
 
 def test_xlsx_preserves_cell_values_and_sheet_boundaries(tmp_path: Path) -> None:
     from openpyxl import Workbook
+    from openpyxl.styles import Font
 
     path = tmp_path / "codes.xlsx"
     book = Workbook()
@@ -642,6 +643,7 @@ def test_xlsx_preserves_cell_values_and_sheet_boundaries(tmp_path: Path) -> None
     book.active.append(["001234567890123456789", "NA", 0])
     book.active.append(["000987654321098765432", "NULL", 7])
     book.active.append(["003", None, False])
+    book.active["XFD2"].font = Font(bold=True)  # Formatted but empty
     notes = book.create_sheet("Notes")
     notes.append(["Description"])
     notes.append(["red|blue\ngreen"])
@@ -656,6 +658,12 @@ def test_xlsx_preserves_cell_values_and_sheet_boundaries(tmp_path: Path) -> None
         "## Notes\n| Description |\n| --- |\n| red\\|blue green |"
     )
     assert content.word_count == len(content.text.split())
+
+
+def test_xlsx_suffix_on_csv_content(tmp_path: Path) -> None:
+    path = tmp_path / "export.xlsx"
+    path.write_text("code,flag\n17,yes\n")
+    assert "yes" in extract_content(path).text
 
 
 class TestCsvMarkdownTable:
