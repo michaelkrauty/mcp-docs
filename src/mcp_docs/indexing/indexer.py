@@ -229,9 +229,8 @@ class DocumentIndexer(EmbeddingCollection):
         compensate for a delta that was never applied: inverting one that
         failed would subtract tokens and a document that were never added.
 
-        Indexing must not fail because the shared vocabulary database was busy:
-        a missed delta degrades ranking, while a raised error would lose the
-        document. ``docs repair-vocabulary --apply`` repairs any drift.
+        ``docs repair-vocabulary --apply`` can repair count drift, but not
+        missing dimensions. The writer must check for those on failure.
         """
         if not added_tokens and not removed_tokens and not net_doc_change:
             return True
@@ -261,7 +260,8 @@ class DocumentIndexer(EmbeddingCollection):
         ``previous`` are the tokens it is counted with so far, or None if it is not.
         """
         assert self.global_vocab is not None
-        applied = tokens != previous and self._update_vocabulary(
+        changed = tokens != previous
+        applied = changed and self._update_vocabulary(
             added_tokens=[tokens],
             removed_tokens=[] if previous is None else [previous],
             net_doc_change=int(previous is None),
@@ -269,9 +269,17 @@ class DocumentIndexer(EmbeddingCollection):
         try:
             for point in points:
                 assert isinstance(point.vector, dict) and point.payload is not None
-                point.vector["sparse"] = sparse_to_qdrant(
-                    self.global_vocab.vectorize_document(point.payload["content"])
-                )
+                text = point.payload["content"]
+                sparse = self.global_vocab.vectorize_document(text)
+                # A failed count update is tolerable only if every distinct
+                # term already has a dimension. Check before replacing any point.
+                if (
+                    changed
+                    and not applied
+                    and len(sparse.indices) != len(set(self.global_vocab.tokenize(text)))
+                ):
+                    raise RuntimeError("Vocabulary update failed; retry indexing for all terms")
+                point.vector["sparse"] = sparse_to_qdrant(sparse)
             await write()
         except BaseException:  # A cancelled write needs the repair as much as a failed one.
             if applied:
