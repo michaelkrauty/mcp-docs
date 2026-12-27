@@ -60,6 +60,8 @@ READ_CHARS = 8000
 LEAD_CHARS = 200
 # Points fetched at once with their complete text
 RETRIEVE_BATCH = 64
+# Short filenames and titles easily outrank the passages that answer a question.
+SUMMARY_WEIGHT = 0.8
 
 
 def _plain_id(point_id: Any) -> int | str:
@@ -559,14 +561,23 @@ class DocumentSearchEngine(EmbeddingCollection):
         )
 
         search_results = []
+        terms = set(_words(query))
         for result in results:
+            score = result.score
+            if (
+                passages
+                and result.payload.get("type") == "document"
+                and not terms.issubset(_words(result.payload.get("content") or ""))
+            ):
+                score *= SUMMARY_WEIGHT
             try:
                 search_results.append(
-                    SearchResult.from_payload(result.payload, result.score, query, full)
+                    SearchResult.from_payload(result.payload, score, query, full)
                 )
             except ValueError as e:
                 logger.warning(f"Skipping an unreadable search result {result.id}: {e}")
         if passages:
+            search_results.sort(key=lambda hit: hit.score or 0.0, reverse=True)
             # Give the best passage the better of its own and its summary's rank.
             # Keep metadata-only hits and every other matching passage.
             first: dict[UUID, int] = {}
