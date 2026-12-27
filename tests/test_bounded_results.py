@@ -11,6 +11,7 @@ from hypothesis import strategies as st
 from qdrant_client.models import Filter, MatchPhrase, MatchValue
 from vector_core.embeddings.client import (
     EmbeddingInputRejectedError,
+    EmbeddingInputTooLongError,
     EmbeddingRequestTooLargeError,
 )
 from vector_core.embeddings.sparse import SparseVector
@@ -254,6 +255,7 @@ class TestSearchDocuments:
         [
             EmbeddingInputRejectedError(400, "model not found"),
             EmbeddingRequestTooLargeError("query refused (413)"),
+            EmbeddingInputTooLongError(0, "query", 153, 128, "bytes"),
             EmbeddingServiceError("Embedding service error: 401 - model not found"),
         ],
     )

@@ -119,10 +119,13 @@ async def search_documents(
     except (EmbeddingServiceError, ValueError) as e:
         from vector_core.embeddings.client import (
             EmbeddingInputRejectedError,
+            EmbeddingInputTooLongError,
             EmbeddingRequestTooLargeError,
         )
 
-        refused = EmbeddingInputRejectedError | EmbeddingRequestTooLargeError
+        refused = (
+            EmbeddingInputRejectedError | EmbeddingInputTooLongError | EmbeddingRequestTooLargeError
+        )
         fallback = None
         if (
             isinstance(e, EmbeddingServiceError | refused)
