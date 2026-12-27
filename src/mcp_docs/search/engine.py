@@ -836,7 +836,12 @@ class DocumentSearchEngine(EmbeddingCollection):
         total = max((end for _, end, _ in spans), default=0)
         # One character more, to see whether a word ends there
         wanted = [span for span in spans if span[1] > start and span[0] <= start + READ_CHARS]
-        start = max(start, wanted[0][0]) if wanted else start
+        if wanted and wanted[0][0] > start:
+            # Whitespace between chunks is not indexed; anything else is missing.
+            following = spans.index(wanted[0])
+            expected = (places[following - 1][1]["chunk_index"] + 1) if following else 0
+            if places[following][1]["chunk_index"] == expected:
+                start = wanted[0][0]
         payloads = payloads or await self._payloads(point_id for *_, point_id in wanted)
         text = ""
         for first, _, point_id in wanted:

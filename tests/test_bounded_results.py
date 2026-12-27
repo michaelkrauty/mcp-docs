@@ -507,6 +507,17 @@ class TestReading:
         del storage.points[first]
         page = await read(0)
         assert page["error_code"] == "conflict" and "`docs index " in page["message"]
+        # The next chunk may begin close by, but the text before it is still missing.
+        page = await read(8000)
+        assert page["error_code"] == "conflict" and "character 8000 on" in page["message"]
+        assert (await read(self.payloads[2]["char_start"]))["content"]
+
+    async def test_whitespace_between_chunks_is_skipped(self, read):
+        for payload in self.payloads[1:]:
+            payload["char_start"] += 10
+            payload["char_end"] += 10
+        page = await read(0)
+        assert page["char_start"] == 10 and page["content"][:5000] == self.text[:5000]
 
     async def test_chunks_without_offsets_follow_each_other(self, read):
         for payload in self.payloads[1:]:

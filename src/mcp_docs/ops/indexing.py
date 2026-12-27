@@ -395,6 +395,6 @@ async def _list_unindexed(expected: dict[str, bool]) -> list[str]:
                 FieldCondition(key="type", match=MatchValue(value="doc_chunk")),
                 FieldCondition(key="document_id", match=MatchAny(any=unmarked)),
             )
-        with_text = [key for key, has_text in expected.items() if has_text and written.get(key)]
+        with_text = [key for key, has_text in expected.items() if has_text and key in written]
         gaps = await without_chunks(storage, collection, with_text)
     return [key for key in expected if key not in written or partial.get(key) or key in gaps]

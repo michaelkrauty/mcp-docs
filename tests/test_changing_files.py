@@ -702,7 +702,7 @@ async def test_removal_needs_no_embedding_service(world, monkeypatch) -> None:
 
 
 async def test_status_lists_what_is_missing_from_the_index(world, monkeypatch) -> None:
-    for name in ("whole", "older", "missing", "partial", "bodiless", "waiting"):
+    for name in ("whole", "older", "missing", "partial", "bodiless", "old_bodiless", "waiting"):
         world.write(f"{name}.txt", name)
     world.write("empty.txt", " ")
     await world.scan()
@@ -711,7 +711,8 @@ async def test_status_lists_what_is_missing_from_the_index(world, monkeypatch) -
     world.store.update(ids["waiting"], extraction_status=ExtractionStatus.EXTRACTED)
     for payload in [point.payload for point in world.storage.points.values()]:
         name = payload["filename"]
-        if name == "older.txt" or (name == "partial.txt" and payload["type"] == "document"):
+        old = name in ("older.txt", "old_bodiless.txt")
+        if old or (name == "partial.txt" and payload["type"] == "document"):
             del payload["source_layout"]
     # New tags replace the summary, but do not complete the text.
     tagged = world.store.update_tags(ids["partial"], ["tag"])
@@ -720,6 +721,7 @@ async def test_status_lists_what_is_missing_from_the_index(world, monkeypatch) -
         await world.storage.delete_by_filter("", "document_id", str(ids[name]))
 
     _remove_chunks(world, ids["bodiless"])
+    _remove_chunks(world, ids["old_bodiless"])
 
     connection = MagicMock()
     connection.__aenter__.return_value = world.storage
@@ -731,8 +733,8 @@ async def test_status_lists_what_is_missing_from_the_index(world, monkeypatch) -
     embedding = {"logical_collection_name": "docs"}
     monkeypatch.setattr(indexing, "get_embedding_status", AsyncMock(return_value=embedding))
     status = await indexing.get_status(deps=world.deps)
-    gaps = ("missing", "partial", "bodiless")
-    assert status["unindexed"]["count"] == 3
+    gaps = ("missing", "partial", "bodiless", "old_bodiless")
+    assert status["unindexed"]["count"] == 4
     assert set(status["unindexed"]["ids"]) == {str(ids[name]) for name in gaps}
     assert "docs index" in status["notes"][0]
     for name in gaps:
@@ -743,7 +745,7 @@ async def test_status_lists_what_is_missing_from_the_index(world, monkeypatch) -
     active.side_effect = OSError("offline")
     status = await indexing.get_status(deps=world.deps)
     assert status["unindexed"] is None and "offline" in status["notes"][0]
-    assert status["documents"] == 7
+    assert status["documents"] == 8
 
 
 def _remove_chunks(world, document_id) -> None:
