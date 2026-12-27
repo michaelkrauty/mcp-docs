@@ -2,7 +2,11 @@
 
 import csv
 import io
+import posixpath
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
+from xml.etree.ElementTree import Element
+from zipfile import ZipFile
 
 from charset_normalizer import from_bytes
 from charset_normalizer.utils import is_multi_byte_encoding
@@ -358,21 +362,54 @@ def extract_csv(path: Path) -> ExtractedContent:
         raise ExtractionError(f"Failed to extract CSV content: {e}") from e
 
 
+def _epub_metadata(package: Element) -> str:
+    """Keep MarkItDown's searchable metadata header ahead of the chapters."""
+    lines = []
+    for key in ("title", "creator", "language", "publisher", "date", "description", "identifier"):
+        nodes = package.findall(f"{{*}}metadata/{{http://purl.org/dc/elements/1.1/}}{key}")
+        values = ["".join(node.itertext()).strip() for node in nodes]
+        if values:
+            label = "Authors" if key == "creator" else key.capitalize()
+            value = ", ".join(values) if key == "creator" else values[0]
+            lines.append(f"**{label}:** {value}")
+    return "\n".join(lines)
+
+
+def _epub_to_markdown(archive: ZipFile) -> str:
+    from defusedxml.ElementTree import fromstring
+    from markitdown import StreamInfo
+    from markitdown.converters import HtmlConverter
+
+    container = fromstring(archive.read("META-INF/container.xml"))
+    opf = container.find(".//{*}rootfile").attrib["full-path"]
+    package = fromstring(archive.read(opf))
+    manifest = {
+        item.attrib["id"]: item.attrib["href"]
+        for item in package.findall("{*}manifest/{*}item")
+    }
+    converter = HtmlConverter()
+    chapters = []
+    for ref in package.findall("{*}spine/{*}itemref"):
+        # Manifest hrefs are URLs relative to the package, not literal ZIP names.
+        url = urlsplit(manifest[ref.attrib["idref"]])
+        if url.scheme or url.netloc:
+            continue
+        path = unquote(url.path, errors="strict")
+        member = posixpath.normpath(posixpath.join(posixpath.dirname(opf), path))
+        if member.startswith(("/", "../")) or member == "..":
+            raise ValueError(f"Invalid EPUB chapter path: {path}")
+        stream = io.BytesIO(archive.read(member))
+        chapters.append(converter.convert(stream, StreamInfo()).markdown.strip())
+    if not any(chapters):
+        raise ValueError("No readable local EPUB chapters")
+    return "\n\n".join([_epub_metadata(package), *chapters]).strip()
+
+
 def extract_epub(path: Path) -> ExtractedContent:
-    """
-    Extract content from an EPUB file.
-
-    Args:
-        path: Path to the EPUB file
-
-    Returns:
-        ExtractedContent with text and word count
-
-    Raises:
-        ExtractionError: If extraction fails
-    """
+    """Extract metadata and local chapters in spine order."""
     try:
-        text = extract_text_markitdown(path)
+        with ZipFile(path) as archive:
+            text = _epub_to_markdown(archive)
         word_count = len(text.split()) if text else 0
         return ExtractedContent(
             text=text,
