@@ -1290,7 +1290,7 @@ class DocumentIndexer(EmbeddingCollection):
         Updates the tags payload on every existing point and, when the document
         is indexed, regenerates the summary point so its content and vectors
         reflect the new tags. This is metadata-only and does not need the
-        source file. Best-effort: failures are logged, not raised. The summary
+        source file. Failures reach the caller so it can retry. The summary
         holds a hash of the tags and is only written once the other points have
         them, so ``index_all`` finds a document whose tags did not get here.
 
@@ -1299,19 +1299,16 @@ class DocumentIndexer(EmbeddingCollection):
         """
         await self._ensure_components()
         assert self.storage is not None  # set by _ensure_components
-        try:
-            # Tag filter payload on every point (no-op if the document is unindexed).
-            await self.storage.update_payload(
-                self.collection_name,
-                filter_conditions=[
-                    FieldCondition(key="document_id", match=MatchValue(value=str(document.id))),
-                ],
-                payload={"tags": document.tags},
-            )
-            await self._refresh_indexed_summary(document)
-            await self._refresh_visual_sparse(document)
-        except Exception as e:
-            logger.warning(f"Failed to update tags in the index for document {document.id}: {e}")
+        # Tag filter payload on every point (no-op if the document is unindexed).
+        await self.storage.update_payload(
+            self.collection_name,
+            filter_conditions=[
+                FieldCondition(key="document_id", match=MatchValue(value=str(document.id))),
+            ],
+            payload={"tags": document.tags},
+        )
+        await self._refresh_indexed_summary(document)
+        await self._refresh_visual_sparse(document)
 
     async def close(self) -> None:
         """Close async resources."""

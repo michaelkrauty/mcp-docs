@@ -939,7 +939,8 @@ class TestSummaryMetadataVocabulary:
         fail = AsyncMock(side_effect=RuntimeError("summary unavailable"))
         with monkeypatch.context() as context:
             context.setattr("mcp_docs.indexing.indexer.upsert_fragment_group", fail)
-            await indexer.update_document_tags_in_index(doc)
+            with pytest.raises(RuntimeError, match="summary unavailable"):
+                await indexer.update_document_tags_in_index(doc)
         fail.assert_awaited_once()
 
         freqs = vocab._get_doc_freq()
@@ -1029,7 +1030,8 @@ class TestSummaryMetadataVocabulary:
                 yield record
 
         storage.scroll_records = flaky_scroll
-        await indexer.update_document_tags_in_index(doc)
+        with pytest.raises(RuntimeError, match="scroll failed"):
+            await indexer.update_document_tags_in_index(doc)
 
         assert "zxqnewtag" not in _summary_point(storage, doc.id).payload["content"]
         assert vocab._get_doc_freq() == before

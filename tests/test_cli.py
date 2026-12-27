@@ -844,11 +844,29 @@ class TestTags:
         path.write_text("report")
         # Once while it waits to be processed, and then when it is indexed.
         isolated.register(path, tags=["keep"])
-        for tag, synced in (("one", 0), ("Two", 1), ("two", 1)):
+        for tag, synced in (("one", 0), ("Two", 1), ("two", 2)):
             code, out, _ = run_json(capsys, "add", str(path), "-t", tag)
             assert code == 0 and tag.lower() in out["tags"]
             assert indexer.update_document_tags_in_index.await_count == synced
         assert sorted(isolated.get_by_path(str(path)).tags) == ["keep", "one", "two"]
+
+    @pytest.mark.parametrize("command", ["add", "tag"])
+    def test_retry_after_tag_sync_failure(self, isolated, indexer, tmp_path, capsys, command):
+        path = tmp_path / "report.txt"
+        path.write_text("report")
+        doc = isolated.register(path, tags=["old"])
+        isolated.update(doc.id, extraction_status=ExtractionStatus.INDEXED)
+        sync = indexer.update_document_tags_in_index
+        sync.side_effect = [ConnectionResetError("offline"), None]
+        argv = [command, str(path), *(["-t"] if command == "add" else []), "new"]
+        code, out, _ = run_json(capsys, *argv)
+        assert code == 1 and out["error"]["code"] == "incomplete"
+        assert "offline" in out["error"]["message"]
+        expected = ["new", "old"] if command == "add" else ["new"]
+        assert isolated.read(doc.id).tags == expected
+        assert run_json(capsys, *argv)[0] == 0
+        assert sync.await_count == 2 and sync.await_args.args[0].tags == expected
+        indexer.index_document.assert_not_awaited()
 
     def test_no_tags_do_not_erase_tags(self, isolated, indexer, tmp_path, capsys):
         path = tmp_path / "report.txt"
