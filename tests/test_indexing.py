@@ -207,29 +207,6 @@ class TestDocumentIndexerScrollPoints:
 
         assert result == set()
 
-    @pytest.mark.asyncio
-    async def test_get_indexed_hashes_handles_exception(self) -> None:
-        """_get_indexed_hashes returns empty set on exception."""
-        from unittest.mock import AsyncMock, MagicMock
-
-        from mcp_docs.indexing.indexer import DocumentIndexer
-        from mcp_docs.storage.database import DocumentStore
-
-        mock_store = MagicMock(spec=DocumentStore)
-        mock_storage = MagicMock()
-        mock_storage.scroll_points = AsyncMock(side_effect=Exception("Collection not found"))
-
-        indexer = DocumentIndexer(
-            document_store=mock_store,
-            storage=mock_storage,
-            collection_name="test_collection",
-        )
-
-        result = await indexer._get_indexed_hashes()
-
-        # Should return empty set instead of raising
-        assert result == set()
-
 
 class TestDocumentIndexerColdDelete:
     """delete_document_index must work on a not-yet-initialized indexer."""
@@ -612,7 +589,7 @@ class TestIndexAllCompleteCorpus:
         mock_store.count.return_value = n
         mock_store.is_being_processed.return_value = False
 
-        indexer = DocumentIndexer(document_store=mock_store, collection_name="test_collection")
+        indexer = DocumentIndexer(mock_store, MagicMock(), collection_name="test_collection")
         monkeypatch.setattr(indexer, "_ensure_components", AsyncMock())
         monkeypatch.setattr(indexer, "ensure_collection", AsyncMock())
         # No already-indexed hashes, so every enumerated doc survives the

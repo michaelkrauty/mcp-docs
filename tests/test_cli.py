@@ -203,6 +203,9 @@ USAGE_ERRORS = [
     ["root", "show", "."],
     ["root", "scan", ".", "--all"],
     ["index", "id", "--force"],
+    ["index", "id", "--all"],
+    ["show", "x", "--from", "-1"],
+    ["show", "x", "--from", "0", "--chunks"],
     ["index"],
     ["search", "--similar", " "],
     ["--similar", "id", "query"],
@@ -450,6 +453,36 @@ def test_empty_and_truncated_lists_say_so(monkeypatch, capsys, isolated, tmp_pat
     assert run_json(capsys, "ls", "-n", "3")[1]["truncated"] is False
 
 
+def test_deleted_documents_are_listed_on_request(monkeypatch, capsys, isolated, tmp_path):
+    documents = []
+    for name in ("gone.txt", "here.txt"):
+        path = tmp_path / name
+        path.write_text(name)
+        documents.append(isolated.register(path))
+    assert isolated.mark_deleted(documents[0])
+    assert run(capsys, "ls", "--files") == (0, documents[1].path + "\n", "")
+    assert run(capsys, "ls", "--files", "--status", "deleted")[1] == documents[0].path + "\n"
+    monkeypatch.setattr(indexing, "get_embedding_status", AsyncMock(return_value={}))
+    status = run_json(capsys, "status")[1]
+    assert (status["documents"], status["deleted_documents"]) == (1, 1)
+    assert status["queue"] == {"queued": 1}
+
+
+def test_excerpts_tell_how_to_read_on(monkeypatch, capsys):
+    result = make_list_envelope([{"path": "a", "char_start": 5, "truncated": True}])
+    monkeypatch.setattr(search, "keyword_search", AsyncMock(return_value=result))
+    assert "--from" in run(capsys, "grep", "x")[2]
+    assert run(capsys, "grep", "x", "--files")[2] == ""
+    read = AsyncMock(return_value={"content": "text", "notes": ["continue with --from 9"]})
+    monkeypatch.setattr(documents, "get_document", read)
+    assert run(capsys, "show", "a", "--from", "5") == (
+        0,
+        "content: text\n",
+        "docs: continue with --from 9\n",
+    )
+    assert read.await_args.kwargs["start_char"] == 5
+
+
 def test_root_filter_takes_a_relative_path(monkeypatch, capsys, isolated, tmp_path):
     for name in ("in", "out"):
         path = tmp_path / name / "report.txt"
@@ -474,9 +507,11 @@ def test_no_wait_and_status_use_persisted_state(monkeypatch, capsys, tmp_path):
     )
     assert run_json(capsys, "status")[1] == {
         "documents": 1,
+        "deleted_documents": 0,
         "queue": {"queued": 1},
         "embedding": {"embedding_dim": 8},
         "visuals": {"documents": 0, "pages": 0},
+        "unindexed": {"count": 0, "ids": []},
     }
     start.assert_not_awaited()
 
@@ -741,6 +776,14 @@ class TestTargets:
         shown = run_json(capsys, "show", first, second)[1]["results"]
         assert [row["id"] for row in shown] == [row["id"] for row in added["results"]]
 
+        code, indexed, _ = run_json(capsys, "index", first, "missing", second)
+        assert code == 1 and indexed["results"][1]["error"]["code"] == "not_found"
+        assert [row.get("document_id") for row in indexed["results"]] == [
+            added["results"][0]["id"],
+            None,
+            added["results"][1]["id"],
+        ]
+
         # One failure does not keep the command from the rest, and is reported.
         code, removed, _ = run_json(capsys, "rm", first, "missing", second)
         assert code == 1 and isolated.count() == 0
@@ -796,6 +839,17 @@ class TestTargets:
 
 
 class TestTags:
+    def test_added_to_a_registered_file(self, isolated, indexer, tmp_path, capsys):
+        path = tmp_path / "report.txt"
+        path.write_text("report")
+        # Once while it waits to be processed, and then when it is indexed.
+        isolated.register(path, tags=["keep"])
+        for tag, synced in (("one", 0), ("Two", 1), ("two", 1)):
+            code, out, _ = run_json(capsys, "add", str(path), "-t", tag)
+            assert code == 0 and tag.lower() in out["tags"]
+            assert indexer.update_document_tags_in_index.await_count == synced
+        assert sorted(isolated.get_by_path(str(path)).tags) == ["keep", "one", "two"]
+
     def test_no_tags_do_not_erase_tags(self, isolated, indexer, tmp_path, capsys):
         path = tmp_path / "report.txt"
         path.write_text("report")
@@ -819,7 +873,11 @@ class TestTags:
                     continue  # A single short tag is fine.
                 assert code == 2 and out["error"]["code"] == "validation_failed"
                 assert limit in out["error"]["message"]
-        assert isolated.read(document.id).tags == ["keep"]
+        assert isolated.read(document.id).tags == ["c", "keep"]
+        # Adding one too many leaves the document as it is.
+        code, out, _ = run_json(capsys, "add", str(path), "-t", "d")
+        assert code == 1 and "limit of 2" in out["error"]["message"]
+        assert isolated.read(document.id).tags == ["c", "keep"]
         # Duplicates count once.
         assert run_json(capsys, "tag", str(document.id), "a", "A", "b")[1]["tags"] == ["a", "b"]
 

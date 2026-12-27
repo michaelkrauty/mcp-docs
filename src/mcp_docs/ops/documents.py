@@ -13,6 +13,7 @@ from vector_core.cli_utils import make_list_envelope
 from vector_core.errors import ErrorCode, error_response
 
 from mcp_docs.models import (
+    Document,
     DocumentNotFoundError,
     DocumentStatus,
     DocumentType,
@@ -20,7 +21,7 @@ from mcp_docs.models import (
     IndexDeletionError,
     SourceChangedError,
 )
-from mcp_docs.ops._common import DEFAULT_DEPS, Deps, check_complete, resolve_document
+from mcp_docs.ops._common import DEFAULT_DEPS, Deps, check_complete, is_error, resolve_document
 from mcp_docs.ops._validation import validate_doc_type
 from mcp_docs.scanning.scanner import DocumentScanner, ScanResult
 from mcp_docs.settings import settings
@@ -109,13 +110,46 @@ async def register_document(
             rejected |= await processor.enqueue(document_id) is False
         document = store.read(document.id) or document
 
+    # A new document has got its tags already.
+    if any(tag not in document.tags for tag in tags):
+        tagged = await _add_tags(document, tags, is_pending=document.id in pending, deps=deps)
+        if isinstance(tagged, dict):
+            result.errors.append(f"Tags not added: {tagged['message']}")
+        else:
+            document = tagged
+
     registered = document.to_dict()
+    if (
+        owner is not None
+        and owner.id == document.id
+        and owner.path != document.path
+        and owner.status != DocumentStatus.DELETED
+        and Path(owner.path).exists()
+    ):
+        registered["notes"] = [
+            f"{document.path} has the same content as {owner.path}, which is no longer registered"
+        ]
     if not result.files_new:
         registered["already_registered"] = True
     full = "Registered, but not processed, as too many documents wait for it. Try again later"
     if rejected:
         result.errors.append(full)
     return check_complete(registered, result.errors)
+
+
+async def _add_tags(
+    document: Document, tags: list[str], *, is_pending: bool, deps: Deps
+) -> Document | dict:
+    """Give a registered document further tags, or return an error."""
+    store = deps.store()
+    try:
+        tags = normalize_tags([*document.tags, *tags])
+    except ValueError as e:
+        return error_response(ErrorCode.VALIDATION_FAILED, str(e))
+    if is_pending:
+        return store.update_tags(document.id, tags)  # They get into the index with the document.
+    updated = await update_document_tags(str(document.id), tags, deps=deps)
+    return updated if is_error(updated) else store.read(document.id) or document
 
 
 async def get_document(
@@ -125,10 +159,15 @@ async def get_document(
     chunk_offset: int = 0,
     chunk_limit: int = 10,
     include_full_content: bool = False,
+    start_char: int | None = None,
     *,
     deps: Deps = DEFAULT_DEPS,
 ) -> dict:
-    """Get a document by ID, path or content hash, optionally with some of its indexed chunks."""
+    """Get a document by ID, path or content hash, optionally with some of its indexed text."""
+    if start_char is not None and include_chunks:
+        return error_response(
+            ErrorCode.INVALID_INPUT, "Pass either start_char or include_chunks, not both"
+        )
     store = deps.store()
     if document_id is not None and content_hash is None:
         document = resolve_document(store, document_id)
@@ -147,7 +186,31 @@ async def get_document(
         )
 
     result = document.to_dict()
-    if include_chunks:
+    if start_char is not None:
+        engine = await deps.search_engine()
+        start, text, total = await engine.read_text(document.id, max(0, start_char))
+        end = start + len(text)
+        # An image has no body text in the index.
+        expected = document.word_count and document.doc_type != DocumentType.IMAGE
+        if not text and (end < total or (expected and not total)):
+            return error_response(
+                ErrorCode.CONFLICT,
+                f"The index lacks the text from character {start} on. Repair it with "
+                f"`docs index {document.id}` (MCP: index_documents)",
+            )
+        result |= {
+            "total_chars": total,
+            "char_start": start,
+            "char_end": end,
+            "truncated": end < total,
+            "content": text,
+        }
+        if end < total:
+            result["notes"] = [
+                f"Up to character {end} of {total}; continue with --from {end} "
+                f"(MCP: start_char={end})"
+            ]
+    elif include_chunks:
         chunk_offset = max(0, chunk_offset)
         engine = await deps.search_engine()
         chunks, total = await engine.get_document_chunks(
@@ -157,8 +220,24 @@ async def get_document(
             include_full_content=include_full_content,
         )
         result["total_chunks"] = total
-        result["truncated"] = chunk_offset + len(chunks) < total
+        shown = chunk_offset + len(chunks)
+        cut = next((chunk for chunk in chunks if chunk.get("truncated")), None)
+        result["truncated"] = shown < total or cut is not None
         result["chunks"] = chunks
+        notes = []
+        if shown < total:
+            notes.append(
+                f"{shown} of {total} chunks; continue with --chunk-offset {shown} "
+                f"(MCP: chunk_offset={shown})"
+            )
+        if cut is not None:
+            end = cut.get("char_end", 0)
+            notes.append(
+                "Only the beginnings of long chunks are shown; read the text with "
+                f"--from {end} (MCP: start_char={end})"
+            )
+        if notes:
+            result["notes"] = notes
     return result
 
 
@@ -212,7 +291,7 @@ async def delete_document_artifacts(
     import anyio
 
     indexer = await deps.indexer()
-    async with indexer.collection_operation(write=True):
+    async with indexer.collection_operation(write=True, embeds=False):
         document = store.read(document_id)
         if document is None or document_root not in (None, document.document_root):
             return None
@@ -314,12 +393,18 @@ async def delete_document(document_id: str, *, deps: Deps = DEFAULT_DEPS) -> dic
     if sources_marked is None:
         return error_response(ErrorCode.NOT_FOUND, f"Document not found any more: {document_id}")
 
-    return {
+    result = {
         "success": True,
         "deleted_id": str(document.id),
         "deleted_path": document.path,
         "sources_marked_deleted": sources_marked,
     }
+    path = Path(document.path)
+    if path.is_file() and (root := DocumentScanner(store).root_of(path)):
+        result["notes"] = [
+            f"The next scan of {root} registers {path} again; move the file elsewhere to prevent it"
+        ]
+    return result
 
 
 async def list_documents(

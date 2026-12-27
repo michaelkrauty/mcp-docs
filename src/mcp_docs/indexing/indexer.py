@@ -48,6 +48,7 @@ from vector_core.utils.hashing import compute_file_hash
 from mcp_docs.embedding import EmbeddingCollection, embedding_operation
 from mcp_docs.errors import error_message
 from mcp_docs.extraction.extractor import extract_content
+from mcp_docs.extraction.ocr import IncompleteOCRError
 from mcp_docs.indexing.chunker import chunk_document
 from mcp_docs.indexing.visuals import media_store, render_visuals, visual_pages
 from mcp_docs.indexing.vocabulary import (
@@ -55,6 +56,7 @@ from mcp_docs.indexing.vocabulary import (
     TEXT_POINT_TYPES,
     recount_vocabulary,
     stored_tokens,
+    without_chunks,
 )
 from mcp_docs.models import (
     Document,
@@ -348,7 +350,7 @@ class DocumentIndexer(EmbeddingCollection):
             return 0
         if document.doc_type == DocumentType.IMAGE and not await self.supports_images():
             error = "Image documents require an image-capable embedding profile"
-            self.document_store.revert_failed_visuals(document, error)
+            self.document_store.revert_to_extracted(document, error)
             raise ValueError(error)
 
         async def embed(document: Document) -> list[PointStruct]:
@@ -483,11 +485,16 @@ class DocumentIndexer(EmbeddingCollection):
         # Filter for incremental updates
         if not force:
             indexed_hashes = await self._get_indexed_hashes()
+            registered = self.document_store.list_indexed()
+            with_text = [document_id for document_id, has_text in registered.items() if has_text]
+            assert self.storage is not None
+            gaps = await without_chunks(self.storage, self.collection_name, with_text)
             docs_to_index = [
                 doc
                 for doc in docs_to_index
                 if doc.extraction_status == ExtractionStatus.EXTRACTED
                 or self._doc_hash(doc) not in indexed_hashes
+                or str(doc.id) in gaps
             ]
 
         if not docs_to_index:
@@ -518,6 +525,8 @@ class DocumentIndexer(EmbeddingCollection):
                 summary, chunks = self._split_document(doc, await self._extract_again(doc))
             except Exception as e:
                 logger.warning(f"Failed to extract {doc.filename}: {e}")
+                if isinstance(e, IncompleteOCRError):  # Scans retry it then.
+                    self.document_store.revert_to_extracted(doc, str(e))
                 errors.append(f"{doc.filename}: {e}")
                 continue
 
@@ -535,6 +544,7 @@ class DocumentIndexer(EmbeddingCollection):
             except CircuitBreakerOpenError as e:
                 # Every other document would wait out the same outage in turn.
                 outage = e
+                self.document_store.revert_to_extracted(doc, str(e))
                 left = len(docs_to_index) - position
                 logger.error(f"Embedding unavailable, leaving out {left} documents: {e}")
                 errors.append(f"{left} document(s) not indexed: {e}")
@@ -558,7 +568,7 @@ class DocumentIndexer(EmbeddingCollection):
         """Extract a registered document's text, and update its metadata in place."""
         if doc.doc_type == DocumentType.IMAGE and not await self.supports_images():
             error = "Image documents require an image-capable embedding profile"
-            self.document_store.revert_failed_visuals(doc, error)
+            self.document_store.revert_to_extracted(doc, error)
             raise ExtractionError(error)
         await self._verify_registered_source(doc)
         # Extraction is synchronous and can run for minutes (OCR), so
@@ -574,7 +584,7 @@ class DocumentIndexer(EmbeddingCollection):
                 await self.supports_images()
             ):
                 error = "PDF requires an image-capable embedding profile"
-                self.document_store.revert_failed_visuals(doc, error)
+                self.document_store.revert_to_extracted(doc, error)
                 raise ExtractionError(error)
         elif doc.doc_type in {DocumentType.TXT, DocumentType.MD}:
             doc.word_count = extracted.word_count
@@ -597,7 +607,7 @@ class DocumentIndexer(EmbeddingCollection):
                 "rescan the document before repairing its index"
             )
 
-    @embedding_operation(write=True)
+    @embedding_operation(write=True, embeds=False)
     async def delete_document_index(self, document_id: UUID) -> None:
         """
         Remove a document from the index.
@@ -622,6 +632,7 @@ class DocumentIndexer(EmbeddingCollection):
                 was_indexed, tokens = await self._indexed_token_set(document_id)
             except Exception as e:
                 raise IndexDeletionError(error_message(e)) from e
+            self.document_store.mark_unindexed(document_id)
             await self._delete_document_points(document_id)
             self.document_store.delete_visuals(document_id)
             if was_indexed:
@@ -780,26 +791,23 @@ class DocumentIndexer(EmbeddingCollection):
         return hashlib.sha256(content.encode()).hexdigest()[:16]
 
     async def _get_indexed_hashes(self) -> set[str]:
-        """Get hashes of already indexed documents."""
-        try:
-            assert self.storage is not None
-            results = await self.storage.scroll_points(
-                self.collection_name,
-                filter_conditions=[
-                    FieldCondition(key="type", match=MatchValue(value="document")),
-                    FieldCondition(
-                        key="source_layout", match=MatchValue(value=SOURCE_LAYOUT_VERSION)
-                    ),
-                ],
-                payload_fields=["doc_hash"],
-                limit=10000,
-                max_results=0,
-            )
-            # scroll_points returns list of payload dicts, not ScoredPoint objects
-            return {p.get("doc_hash", "") for p in results if p}
-        except Exception as e:
-            logger.debug(f"Could not retrieve indexed hashes (collection may not exist): {e}")
-            return set()
+        """Get hashes of already indexed documents.
+
+        Errors are raised, as all documents would be extracted and embedded again if
+        they looked unindexed.
+        """
+        assert self.storage is not None
+        payloads = await self.storage.scroll_points(
+            self.collection_name,
+            filter_conditions=[
+                FieldCondition(key="type", match=MatchValue(value="document")),
+                FieldCondition(key="source_layout", match=MatchValue(value=SOURCE_LAYOUT_VERSION)),
+            ],
+            payload_fields=["doc_hash"],
+            limit=10000,
+            max_results=0,
+        )
+        return {payload.get("doc_hash", "") for payload in payloads}
 
     async def _delete_document_points(self, document_id: UUID) -> None:
         """Delete all points of a document, or raise an IndexDeletionError.
@@ -917,8 +925,10 @@ class DocumentIndexer(EmbeddingCollection):
             if isinstance(parent_id, UUID):
                 parent_id = str(parent_id)
             groups.setdefault(parent_id, []).append(point)
-        # Invalidate an existing completion marker before any partial update.
+        # Invalidate an existing completion marker before any partial update, and have
+        # the document indexed again if this does not get to its end.
         # The final summary publishes it only after body writes and stale-ID cleanup.
+        self.document_store.mark_unindexed(document_id)
         await self.storage.update_payload(
             self.collection_name,
             filter_conditions=[
@@ -1184,7 +1194,7 @@ class DocumentIndexer(EmbeddingCollection):
             except Exception as e:
                 if document.requires_visuals() and not isinstance(e, SourceChangedError):
                     error = f"Visual indexing failed: {e}"
-                    self.document_store.revert_failed_visuals(document, error)
+                    self.document_store.revert_to_extracted(document, error)
                 logger.warning(f"Visual indexing failed for {document.filename}: {e}")
                 errors.append(f"{document.filename}: {e}")
                 if isinstance(e, CircuitBreakerOpenError):

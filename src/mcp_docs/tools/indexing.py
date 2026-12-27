@@ -39,6 +39,7 @@ async def get_status() -> dict:
     Report the embedding configuration, index generations and document counts.
 
     matches_active is false if the index needs a migration to the configured
-    embedding model. queue counts documents by processing state.
+    embedding model. queue counts documents by processing state. unindexed names
+    those that count as indexed, but are missing or incomplete in the index.
     """
     return await ops.get_status()

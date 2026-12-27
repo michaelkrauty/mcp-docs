@@ -57,7 +57,7 @@ async def test_keyword_search_ignores_case_and_matches_whole_words(test_collecti
         )
 
         @asynccontextmanager
-        async def unbound(*, write):
+        async def unbound(*, write, embeds):
             yield
 
         engine.collection_operation = unbound  # type: ignore[method-assign]

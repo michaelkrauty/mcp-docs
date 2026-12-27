@@ -18,7 +18,7 @@ Supports stateless MCP `2026-07-28` requests and legacy MCP clients from the sam
 Requires [vector-core](https://github.com/michaelkrauty/vector-core).
 
 ```bash
-pip install git+https://github.com/michaelkrauty/vector-core.git@v2.0.1
+pip install git+https://github.com/michaelkrauty/vector-core.git@v2.0.2
 pip install git+https://github.com/michaelkrauty/mcp-docs.git
 ```
 
@@ -53,25 +53,27 @@ docs status --json
 | `docs [search] QUERY` | Search by meaning, by image (`--image`) or by similarity (`--similar`) |
 | `docs grep QUERY` | Match a whole word or phrase in names and content |
 | `docs ls` | List registered documents, with filters |
-| `docs show TARGET...` | Show metadata, passages (`--chunks`) or a page image (`--page N`); `--hash SHA256` finds a document by content |
-| `docs add FILE...` | Register, extract and index files, or retry failed ones |
+| `docs show TARGET...` | Show metadata, text (`--from CHAR`), passages (`--chunks`) or a page image (`--page N`); `--hash SHA256` finds a document by content |
+| `docs add FILE...` | Register, extract and index files, or retry failed ones. `-t` also adds tags to registered files. |
 | `docs tag TARGET TAG...` | Replace a document's tags, or remove them all with `--clear` |
-| `docs rm TARGET...` | Unregister documents, keeping their files |
+| `docs rm TARGET...` | Unregister documents, keeping their files. The next scan of a root adds its files again. |
 | `docs root [ls\|add\|rm\|scan]` | Manage scanned directories |
-| `docs index TARGET` or `--all` | Reindex documents, or only their images with `--visuals` |
+| `docs index TARGET...` or `--all` | Reindex documents, or only their images with `--visuals` |
 | `docs repair-vocabulary` | Count indexed documents and text points. Add `--apply` to rebuild their keyword statistics. |
-| `docs status` | Show embedding, queue and visual status |
+| `docs status` | Show embedding, queue and visual status, and documents missing from the index |
 | `docs mcp`, `docs skill` | Start the MCP server, print the bundled guide |
 
 A `TARGET` is a document ID or the path of a registered file. `ls` also answers to `list`. Run `docs COMMAND --help` for options. Move, rename or delete files with ordinary shell tools, then run `docs root scan`: moved and renamed files are matched by content hash and keep their document ID and tags.
 
-Search and `grep` results show an excerpt of up to 800 characters around the match, with the length of the whole passage in `content_chars`. `--full` prints whole passages, which can hold 80,000 characters each. `docs show TARGET --chunks` prints the beginnings of the first 10 chunks; page through the rest with `--chunk-offset` and `--chunk-limit`, and add `--full` for their complete text.
+Search and `grep` results show an excerpt of up to 800 characters around the match, with the length of the whole passage in `content_chars`. `--full` prints whole passages, which can hold 80,000 characters each. To read the text around a result, run `docs show ID --from CHAR` with a number somewhat below its `char_start`. It prints up to 8,000 characters. While `truncated` is true, continue at `char_end`. `docs show TARGET --chunks` prints the beginnings of the first 10 chunks; page through the rest with `--chunk-offset` and `--chunk-limit`, and add `--full` for their complete text.
 
-If the embedding service is unavailable, text queries can still rank passages by their indexed keywords. The CLI reports the fallback on stderr. JSON and MCP results describe it in `notes`. This requires a published index, matching vocabulary terms and a nonzero sparse weight. Image queries and `--modality visual` still require the embedding service.
+If the embedding service is unavailable or refuses a query, text queries can still rank passages by their indexed keywords. The CLI reports the fallback on stderr. JSON and MCP results describe it in `notes`. This requires a published index and a nonzero sparse weight. Image queries and `--modality visual` still require the embedding service. `grep`, `show`, `--similar` and `rm` never do once there is an index.
 
 If keyword statistics have drifted after an interrupted update, preview `docs repair-vocabulary` on the collection used for indexing. `docs repair-vocabulary --apply` replaces the documents' contribution to the shared vocabulary from stored text points, including documents still searchable while queued for a refresh. Neither command opens the source files, runs OCR, embeds text or changes the vector index. They hold the collection's writer lock while scanning it. Use this to repair counts, not to recreate missing vectors or a lost token mapping.
 
 `add`, `root add` and `root scan` wait for the documents they submit, with progress on stderr. Running `docs add` again retries a file whose extraction or indexing failed, and updates the document of a file that has changed. If a command is interrupted, scanning the root again continues where it stopped. `--no-wait` leaves the documents queued in SQLite, and an MCP server processes them in the background when it next starts. `docs status` counts documents in each processing state and `docs ls --extraction-status queued` lists the waiting ones. CLI commands never recover unrelated work from earlier runs.
+
+Documents of deleted files are left out of `docs ls`, unless `--status deleted` is given, and counted as `deleted_documents` in `docs status`. Its `unindexed` lists documents that count as indexed, but are missing from the index or only partly in it, for example after the vector database was restored from a backup. `docs index ID...` repairs them.
 
 An incomplete scan still processes readable files. It leaves unseen documents registered and preserves the last complete scan time. Correct the reported errors and scan again before treating a missing file as deleted. If the initial scan failed, repeating `docs root add DIR` retries it with the saved options.
 
@@ -145,14 +147,14 @@ claude mcp add docs \
 | `search_documents` | Hybrid search by text or image, or by similarity to a document (`similar_to`) |
 | `keyword_search` | Case-insensitive whole-word and phrase matching in filenames and content |
 | `list_documents` | List documents with tag, status, type and root filters |
-| `get_document` | Get a document by `document_id` or `content_hash`, optionally with a page of its indexed chunks |
+| `get_document` | Get a document by `document_id` or `content_hash`, and read its text from `start_char` on, or its indexed chunks |
 | `get_document_page_image` | View a PDF page or standalone image |
 | `register_document` | Register a file for indexing, with deduplication, or retry a failed one |
 | `update_document_tags` | Replace a document's tags |
 | `delete_document` | Remove a document from the registry and index, keeping its file |
 | `manage_roots` | List, add, remove or scan document roots (`action`); `delete_documents` only previews without `apply` |
 | `index_documents` | Reindex one document or all, or only their visuals |
-| `get_status` | Embedding configuration, index generations, and document, queue and visual counts |
+| `get_status` | Embedding configuration, index generations, document, queue and visual counts, and documents missing from the index |
 
 Results are the same as those of the CLI with `--json`, bounded unless `include_full_content` is set. Only registrations and scans do not wait for the documents that they submit: whether these could be processed is in their `extraction_status` and `extraction_error`. A `document_id` can also be the path of a registered file. Errors are marked as such (`isError`) and hold the same `error` object, also for a scan or an index run that is `incomplete`. A call with invalid arguments, or with one that the tool does not have, is refused with the code `invalid_input`. The tools carry annotations that tell read-only from destructive ones.
 
@@ -238,7 +240,7 @@ ocr_vision_model = ""
 max_workers = 2
 ```
 
-`--collection NAME` takes precedence over `VECTOR_COLLECTION_NAME`, then `DOCS_COLLECTION_NAME`, then `collection_name` in the file. A collection selects the vector index, not a separate SQLite registry. Other `DOCS_*` variables override the corresponding lowercase keys in the file. Vector-core backend settings and embedding profiles are configured separately.
+`--collection NAME` takes precedence over `VECTOR_COLLECTION_NAME`, then `DOCS_COLLECTION_NAME`, then `collection_name` in the file. A collection selects the vector index, not a separate SQLite registry: a document indexed in one collection counts as indexed in all, and `docs status` lists it as `unindexed` in the others. Other `DOCS_*` variables override the corresponding lowercase keys in the file. Vector-core backend settings and embedding profiles are configured separately.
 
 | Variable | Default | Description |
 |----------|---------|-------------|

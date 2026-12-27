@@ -248,6 +248,7 @@ async def test_page_image_mcp_content(monkeypatch) -> None:
                 "chunk_offset": 5,
                 "chunk_limit": 2,
                 "include_full_content": False,
+                "start_char": None,
             },
         ),
         (

@@ -457,11 +457,22 @@ class TestRecovery:
         indexer = fake_indexer(store)
         indexer.index_document.side_effect = RuntimeError("index offline")
         processor, results = await start(max_workers=1, max_queue_size=1, indexer=indexer)
+
+        async def recover_all():
+            await processor.recover()
+            await processor.queue.join()
+
+        recovery = asyncio.create_task(recover_all())
+        idle_turns = 0
         try:
-            async with asyncio.timeout(10):
-                await processor.recover()
-                await processor.queue.join()
+            while not recovery.done():
+                await asyncio.sleep(0.01)
+                # Whatever the speed of the host, one of the two always has something to do.
+                idle_turns = 0 if processor._busy else idle_turns + 1
+                assert idle_turns < 100, "Recovery and the worker wait for each other"
+            await recovery
         finally:
+            recovery.cancel()
             await processor.stop()
         assert sorted(r.document_id for r in results) == sorted(doc.id for doc in docs)
         assert store.queue_counts() == {"extracted": len(docs)}

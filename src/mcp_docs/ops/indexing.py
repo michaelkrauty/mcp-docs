@@ -6,7 +6,7 @@ import shlex
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from vector_core.errors import ErrorCode, error_response
+from vector_core.errors import CircuitBreakerOpenError, ErrorCode, error_response
 
 from mcp_docs.errors import error_code, error_message
 from mcp_docs.models import Document, DocumentType, ExtractionStatus, SourceChangedError
@@ -14,6 +14,9 @@ from mcp_docs.ops._common import DEFAULT_DEPS, Deps, is_error, resolve_document
 from mcp_docs.settings import settings
 
 logger = logging.getLogger(__name__)
+
+# IDs of documents to repair that the status lists, besides their number
+SHOWN_UNINDEXED = 20
 
 # index_document extracts on its own bounded pool, so a burst of requests runs
 # no more extractions (and OCR passes) at once than the processing queue does.
@@ -112,7 +115,7 @@ async def index_document(document_id: str, *, deps: Deps = DEFAULT_DEPS) -> dict
         )
         if required and not visual:
             error = "Visual indexing requires an image-capable embedding profile"
-            store.revert_failed_visuals(document, error)
+            store.revert_to_extracted(document, error)
             return error_response(ErrorCode.VALIDATION_FAILED, error)
         if required:
             attempt = store.start_indexing(document)
@@ -146,8 +149,13 @@ async def index_document(document_id: str, *, deps: Deps = DEFAULT_DEPS) -> dict
                 result["visual_error"] = str(e)
         return result
     except Exception as e:
+        from mcp_docs.extraction.ocr import is_incomplete_ocr
+
         if attempt is not None:
             store.end_processing_attempt(uuid, attempt, ExtractionStatus.EXTRACTED, str(e))
+        elif isinstance(e, CircuitBreakerOpenError) or is_incomplete_ocr(str(e)):
+            # Scans retry it after the outage. Until then its former text can be found.
+            store.revert_to_extracted(document, str(e))
         logger.error(f"Failed to index document {document_id}: {e}")
         code = (
             ErrorCode.CONFLICT if isinstance(e, SourceChangedError) else ErrorCode.INTERNAL_ERROR
@@ -205,7 +213,7 @@ async def index_document_visuals(
             raise
         except Exception as e:
             if document.requires_visuals():
-                deps.store().revert_failed_visuals(document, f"Visual indexing failed: {e}")
+                deps.store().revert_to_extracted(document, f"Visual indexing failed: {e}")
             raise
         return {"success": True, "document_id": str(document.id), "visuals_indexed": pages}
     except SourceChangedError as e:
@@ -315,9 +323,78 @@ async def get_status(*, deps: Deps = DEFAULT_DEPS) -> dict:
     if is_error(embedding):
         return embedding
     store = deps.store()
-    return {
+    queue = store.queue_counts()
+    present = sum(queue.values())
+    result = {
         "embedding": embedding,
-        "documents": store.count(),
-        "queue": store.queue_counts(),
+        "documents": present,
+        "deleted_documents": store.count() - present,
+        "queue": queue,
         "visuals": store.count_visuals(),
     }
+    try:
+        unindexed = await _list_unindexed(store.list_indexed())
+        if unindexed:  # Leave out what was being written or removed just now.
+            still = set(store.list_indexed())
+            unindexed = [document_id for document_id in unindexed if document_id in still]
+    except Exception as e:
+        result["unindexed"] = None
+        result["notes"] = [f"Could not compare the documents with the index: {error_message(e)}"]
+        return result
+    result["unindexed"] = {"count": len(unindexed), "ids": unindexed[:SHOWN_UNINDEXED]}
+    if unindexed:
+        result["notes"] = [
+            f"{len(unindexed)} document(s) marked as indexed are missing from "
+            f"{embedding['logical_collection_name']}, wholly or in part. "
+            "Repair those in unindexed.ids with `docs index ID...` "
+            "(MCP: index_documents, one at a time)"
+        ]
+    return result
+
+
+async def _list_unindexed(expected: dict[str, bool]) -> list[str]:
+    """Which of these documents have no summary or text in the index, or were only partly written.
+
+    Writing a document first takes the layout from its former summary, and ends with a new
+    one. A summary without a layout is fine if the chunks have none either, as they are
+    from an older release then.
+
+    Args:
+        expected: Whether a document has any text, by ID
+    """
+    if not expected:
+        return []
+    from qdrant_client.models import FieldCondition, MatchAny, MatchValue
+    from vector_core import QdrantStorage
+    from vector_core.storage.embedding_migration import active_embedding_collection
+
+    from mcp_docs.indexing.vocabulary import without_chunks
+
+    async def layouts(collection: str, *conditions: FieldCondition) -> dict[str, bool]:
+        """Whether any of these points has a layout, by document."""
+        found: dict[str, bool] = {}
+        fields = ["document_id", "source_layout"]
+        async for record in storage.scroll_records(collection, conditions, payload_fields=fields):
+            payload = record.payload or {}
+            owner = str(payload.get("document_id"))
+            found[owner] = found.get(owner, False) or payload.get("source_layout") is not None
+        return found
+
+    async with QdrantStorage() as storage:
+        collection = await active_embedding_collection(storage, settings.collection_name)
+        if collection is None:
+            return list(expected)
+        written = await layouts(
+            collection, FieldCondition(key="type", match=MatchValue(value="document"))
+        )
+        unmarked = [document_id for document_id, marked in written.items() if not marked]
+        partial = {}
+        if unmarked:
+            partial = await layouts(
+                collection,
+                FieldCondition(key="type", match=MatchValue(value="doc_chunk")),
+                FieldCondition(key="document_id", match=MatchAny(any=unmarked)),
+            )
+        with_text = [key for key, has_text in expected.items() if has_text and key in written]
+        gaps = await without_chunks(storage, collection, with_text)
+    return [key for key in expected if key not in written or partial.get(key) or key in gaps]

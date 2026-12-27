@@ -22,7 +22,7 @@ async def register_document(path: str, tags: list[str] | None = None) -> dict:
 
     Args:
         path: Absolute path of the file
-        tags: Tags for a new document
+        tags: Tags to add
     """
     return await ops.register_document(path, tags=tags)
 
@@ -36,20 +36,24 @@ async def get_document(
     chunk_offset: int = 0,
     chunk_limit: int = 10,
     include_full_content: bool = False,
+    start_char: int | None = None,
 ) -> dict:
     """
-    Get a document's metadata, and its indexed text a page of chunks at a time.
+    Get a document's metadata, and read its indexed text.
 
-    Pass exactly one of document_id and content_hash.
+    Pass exactly one of document_id and content_hash. To read the text around a
+    search result, pass a start_char somewhat before its char_start.
 
     Args:
         document_id: Document ID or file path
         content_hash: SHA-256 hash of the file content
-        include_chunks: Also return chunks of the text, in order
-        chunk_offset: Chunks to skip. Continue there while truncated is true.
+        include_chunks: Also return the beginnings of the text's chunks, in order
+        chunk_offset: Chunks to skip
         chunk_limit: Maximum chunks to return
         include_full_content: Return whole chunks, of up to 80,000 characters,
             instead of the first 800 characters of each
+        start_char: Return up to 8,000 characters of the text from this one on, 0
+            being the first. While truncated is true, continue at char_end.
     """
     return await ops.get_document(
         document_id,
@@ -58,6 +62,7 @@ async def get_document(
         chunk_offset=chunk_offset,
         chunk_limit=chunk_limit,
         include_full_content=include_full_content,
+        start_char=start_char,
     )
 
 
@@ -101,7 +106,7 @@ async def list_documents(
 
     Args:
         tags: Only documents with ALL of these tags
-        status: Only files in this state
+        status: Only files in this state. Deleted ones are left out by default.
         extraction_status: Only documents in this processing state
         doc_type: Only this document type
         document_root: Only documents of this root path

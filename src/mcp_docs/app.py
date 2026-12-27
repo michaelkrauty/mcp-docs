@@ -85,8 +85,8 @@ mcp = DocsServer(
     instructions=(
         "Searches a registry of local documents: PDF, Office, text and images. Use "
         "search_documents for questions and topics, keyword_search for exact names and terms. "
-        "Results hold excerpts; read on with get_document(include_chunks=True), which pages "
-        "through a document. Register files with register_document, directories with manage_roots."
+        "Results hold excerpts; read on with get_document(start_char=...), which pages "
+        "through the text. Register files with register_document, directories with manage_roots."
     ),
     lifespan=lifespan,
 )

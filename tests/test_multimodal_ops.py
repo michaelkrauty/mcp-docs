@@ -134,7 +134,7 @@ def test_visual_migration_and_atomic_replacement(tmp_path):
     assert store.delete_stale_visuals(doc.id, "other") == 1
 
 
-def test_revert_failed_visuals_guards_hash_and_status(tmp_path):
+def test_revert_to_extracted_guards_hash_and_status(tmp_path):
     from mcp_docs.storage.database import DocumentStore
 
     store = DocumentStore(tmp_path / "db.sqlite")
@@ -143,9 +143,9 @@ def test_revert_failed_visuals_guards_hash_and_status(tmp_path):
     doc = store.register(source)
     store.update(doc.id, extraction_status=ExtractionStatus.INDEXED)
     former = doc.model_copy(update={"content_hash": "former"})
-    assert not store.revert_failed_visuals(former, "boom")
-    assert store.revert_failed_visuals(doc, "boom")
-    assert not store.revert_failed_visuals(doc, "late")
+    assert not store.revert_to_extracted(former, "boom")
+    assert store.revert_to_extracted(doc, "boom")
+    assert not store.revert_to_extracted(doc, "late")
     reverted = store.read(doc.id)
     assert (reverted.extraction_status, reverted.extraction_error) == ("extracted", "boom")
 

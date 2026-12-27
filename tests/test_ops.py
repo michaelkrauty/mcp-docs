@@ -154,6 +154,7 @@ async def test_get_document_lookup_and_chunks(document_store, sample_text):
 
     result = await get_document(content_hash=doc.content_hash, include_chunks=True, deps=deps)
     chunks = [{"content": "passage"}]
+    assert "--chunk-offset 1 " in result.pop("notes")[0]
     assert result == {**by_id, "chunks": chunks, "total_chunks": 3, "truncated": True}
     engine.get_document_chunks.assert_awaited_once_with(
         doc.id, offset=0, limit=10, include_full_content=False

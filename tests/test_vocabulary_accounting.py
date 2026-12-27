@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -23,7 +24,14 @@ from uuid import uuid4
 
 import anyio
 import pytest
-from qdrant_client.models import FieldCondition, Filter, PointStruct, Record
+from qdrant_client.models import (
+    FacetResponse,
+    FacetValueHit,
+    FieldCondition,
+    Filter,
+    PointStruct,
+    Record,
+)
 from vector_core import GlobalVocabulary
 from vector_core.embeddings.tokenization import DEFAULT_STOP_TOKENS, former_tokens
 from vector_core.errors import EmbeddingUnavailableError
@@ -67,6 +75,14 @@ class FakeStorage:
         )
         for point in matches:
             point.payload.update(payload)
+            for key in [key for key, value in payload.items() if value is None]:
+                del point.payload[key]  # As Qdrant does.
+
+    async def facet(self, collection, key, facet_filter, limit, exact):
+        assert exact
+        counts = Counter(point.payload[key] for point in self._filtered(facet_filter))
+        hits = [FacetValueHit(value=value, count=n) for value, n in counts.most_common(limit)]
+        return FacetResponse(hits=hits)
 
     async def retrieve(self, collection, ids, **kwargs):
         return [self.points[point_id] for point_id in ids if point_id in self.points]

@@ -742,6 +742,19 @@ class DocumentStore(ThreadSafeSQLiteStore):
                 raise SourceChangedError("Document changed before it was indexed")
             return self._record_attempt(conn, document.id)
 
+    def mark_unindexed(self, document_id: UUID) -> None:
+        """Take an indexed document back to extracted while its points are written or removed.
+
+        If that is cut short, the next scan or server then completes its index.
+        """
+        conn = self._get_conn()
+        with conn:
+            conn.execute(
+                "UPDATE documents SET extraction_status = 'extracted', extraction_error = NULL "
+                "WHERE id = ? AND extraction_status = 'indexed'",
+                (str(document_id),),
+            )
+
     @staticmethod
     def _queue_missing_index(conn: sqlite3.Connection, document_id: UUID) -> None:
         """A registration that survived removal of its points needs repair unless already busy."""
@@ -863,7 +876,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
             )
         return int(cursor.rowcount)
 
-    def revert_failed_visuals(self, document: Document, error: str) -> bool:
+    def revert_to_extracted(self, document: Document, error: str) -> bool:
         """Take an indexed document back to extracted, unless it has got other content."""
         conn = self._get_conn()
         with conn:
@@ -992,7 +1005,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
 
         Args:
             doc_type: Filter by document type (string or enum)
-            status: Filter by status
+            status: Filter by status. None leaves out deleted documents.
             extraction_status: Filter by extraction status
             document_root: Filter by root directory
             tags: Filter by tags (all must match)
@@ -1014,6 +1027,8 @@ class DocumentStore(ThreadSafeSQLiteStore):
         if status:
             query += " AND status = ?"
             params.append(status.value)
+        else:
+            query += " AND status != 'deleted'"
 
         if extraction_status:
             query += " AND extraction_status = ?"
@@ -1302,11 +1317,20 @@ class DocumentStore(ThreadSafeSQLiteStore):
         return int(cursor.fetchone()[0])
 
     def queue_counts(self) -> dict[str, int]:
-        """Count each persisted processing state without loading the documents."""
+        """Count the documents in each processing state, except those of deleted files."""
         rows = self._get_conn().execute(
-            "SELECT extraction_status, COUNT(*) FROM documents GROUP BY extraction_status"
+            "SELECT extraction_status, COUNT(*) FROM documents WHERE status != 'deleted' "
+            "GROUP BY extraction_status"
         )
         return dict(rows)
+
+    def list_indexed(self) -> dict[str, bool]:
+        """Whether each document that should be in the index has text, by ID, the latest first."""
+        rows = self._get_conn().execute(
+            "SELECT id, doc_type != 'image' AND COALESCE(word_count, 0) > 0 FROM documents "
+            "WHERE status != 'deleted' AND extraction_status = 'indexed' ORDER BY indexed_at DESC"
+        )
+        return {document_id: bool(has_text) for document_id, has_text in rows}
 
     def iter_all(
         self,

@@ -234,7 +234,11 @@ def build_parser(json_errors: bool = False) -> argparse.ArgumentParser:
     limit(sub, 50)
     filters(sub)
     tags(sub)
-    sub.add_argument("--status", type=_nonblank, help="active, modified, relocated or deleted")
+    sub.add_argument(
+        "--status",
+        type=_nonblank,
+        help="active, modified, relocated or deleted; default all but deleted",
+    )
     sub.add_argument("--extraction-status", type=_nonblank, help="e.g. queued, failed or indexed")
     sub.add_argument("--root", dest="document_root", type=_nonblank, metavar="PATH")
     sub = command("show", "Show documents, their indexed passages or a page image")
@@ -242,6 +246,13 @@ def build_parser(json_errors: bool = False) -> argparse.ArgumentParser:
     sub.add_argument("--hash", dest="content_hash", type=_nonblank, metavar="SHA256")
     view = sub.add_mutually_exclusive_group()
     view.add_argument("--chunks", action="store_true", help="include indexed passages")
+    view.add_argument(
+        "--from",
+        dest="start_char",
+        type=_integer(0),
+        metavar="CHAR",
+        help="read the text from a character on, such as the char_start of a search result",
+    )
     view.add_argument(
         "--page", type=_integer(1), metavar="N", help="PDF page image (1 for a standalone image)"
     )
@@ -284,10 +295,9 @@ def build_parser(json_errors: bool = False) -> argparse.ArgumentParser:
     target.add_argument("--all", action="store_true")
     wait(sub)
 
-    sub = command("index", "Index one or all extracted documents")
-    target = sub.add_mutually_exclusive_group(required=True)
-    target.add_argument("target", nargs="?", type=_nonblank, metavar="TARGET")
-    target.add_argument("--all", action="store_true")
+    sub = command("index", "Index the given or all extracted documents")
+    sub.add_argument("targets", nargs="*", default=[], type=_nonblank, metavar="TARGET")
+    sub.add_argument("--all", action="store_true")
     sub.add_argument(
         "--force", action="store_true", help="rebuild all documents (requires --all or --visuals)"
     )
@@ -359,6 +369,8 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
             parser.error("--out requires --page and a single TARGET")
     elif args.command == "tag" and bool(args.tags) == ("clear" in opts):
         parser.error("give the new TAGs, or --clear to remove all tags")
+    elif args.command == "index" and bool(args.targets) == ("all" in opts):
+        parser.error("give the TARGETs, or --all")
     args.verbose = sum(opts.get(f"verbose_{level}") or 0 for level in range(3))
     return args
 
@@ -437,6 +449,7 @@ async def _dispatch(args: argparse.Namespace, deps: Deps, drain: Drain) -> dict:
                     chunk_offset=opts.get("chunk_offset", 0),
                     chunk_limit=opts.get("chunk_limit", 10),
                     include_full_content=opts.get("full", False),
+                    start_char=opts.get("start_char"),
                 )
                 if "page" in opts and not is_error(result):
                     return await _page_image(result["id"], args.page, opts.get("out"))
@@ -464,9 +477,12 @@ async def _dispatch(args: argparse.Namespace, deps: Deps, drain: Drain) -> dict:
                 current_id = document.get("id", document_id)
                 answered |= {document_id, current_id}
                 _, error = processed.get(current_id, processed[document_id])
-                results[i] = (
-                    {"error_code": "processing_failed", "message": error} if error else document
-                )
+                if error:
+                    results[i] = {"error_code": "processing_failed", "message": error}
+                elif "notes" in result:
+                    results[i] = {**document, "notes": result["notes"]}
+                else:
+                    results[i] = document
             for document_id, (path, error) in processed.items():
                 # Another file is processed as well if it has changed since a target got its
                 # former content.
@@ -505,13 +521,18 @@ async def _dispatch(args: argparse.Namespace, deps: Deps, drain: Drain) -> dict:
                 scanned, [f"{path}: {error}" for path, error in processed.values() if error]
             )
         case "index":
-            return check_complete(
-                await indexing.index_documents(
-                    opts.get("target"),
-                    force=opts.get("force", False),
-                    visuals=opts.get("visuals", False),
+
+            async def index(target: str | None) -> dict:
+                return check_complete(
+                    await indexing.index_documents(
+                        target,
+                        force=opts.get("force", False),
+                        visuals=opts.get("visuals", False),
+                    )
                 )
-            )
+
+            targets = args.targets or [None]
+            return _combine(targets, await _each(targets, index))
         case "repair-vocabulary":
             return await indexing.repair_vocabulary(apply=opts.get("apply", False))
         case "status":
@@ -660,12 +681,14 @@ def _report(args: argparse.Namespace, result: dict, out: Printer) -> int:
         elif result.get("dry_run"):
             count = result["affected_count"]
             out.note(f"nothing removed; --apply unregisters the root and {count} document(s)")
-        elif result.get("truncated") and args.command == "show":
-            shown = getattr(args, "chunk_offset", 0) + len(result["chunks"])
-            total = result["total_chunks"]
-            out.note(f"{shown} of {total} chunks; continue with --chunk-offset {shown}")
         elif rows and result.get("truncated") and args.command != "search":
             warn_truncated(len(rows), "documents", hint="use -n N for more")
+        if (
+            args.command in ("search", "grep")
+            and not out.files_only
+            and any(row.get("truncated") and "char_start" in row for row in rows or [])
+        ):
+            out.note("excerpts; read on with 'docs show ID --from CHAR', e.g. from char_start")
     return int(any("error" in row for row in rows or []))
 
 

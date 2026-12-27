@@ -4,7 +4,7 @@ from collections import Counter
 from collections.abc import AsyncIterator
 from itertools import batched
 
-from qdrant_client.models import FieldCondition, MatchAny, Record
+from qdrant_client.models import FieldCondition, Filter, MatchAny, MatchValue, Record
 from vector_core import GlobalVocabulary, QdrantStorage
 from vector_core.storage import sparse_indices
 from vector_core.storage.embedding_fragments import FRAGMENT_KEY, is_derived_fragment
@@ -57,6 +57,24 @@ async def stored_tokens(
                 raise ValueError(f"Text point {record.id} has no recoverable terms")
             tokens = recovered
         yield owner, payload["type"], tokens
+
+
+async def without_chunks(
+    storage: QdrantStorage, collection: str, document_ids: list[str]
+) -> set[str]:
+    """Which of these documents have no body text in the index."""
+    if not document_ids:
+        return set()
+    client = await storage.get_client()
+    # Much faster than reading the chunks, or than a filter for that many IDs.
+    present = await client.facet(
+        collection,
+        key="document_id",
+        facet_filter=Filter(must=[FieldCondition(key="type", match=MatchValue(value="doc_chunk"))]),
+        limit=1_000_000,
+        exact=True,
+    )
+    return set(document_ids) - {str(hit.value) for hit in present.hits}
 
 
 async def recount_vocabulary(
