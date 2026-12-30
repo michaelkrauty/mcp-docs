@@ -1002,7 +1002,7 @@ wheels = [
 
 [[package]]
 name = "mcp-docs"
-version = "3.4.0"
+version = "3.5.0"
 source = { editable = "." }
 dependencies = [
     { name = "charset-normalizer" },
@@ -1041,6 +1041,7 @@ dev = [
     { name = "pytest-asyncio" },
     { name = "pytest-cov" },
     { name = "pytest-mock" },
+    { name = "qdrant-client" },
     { name = "ruff" },
     { name = "xlwt" },
 ]
@@ -1061,10 +1062,10 @@ requires-dist = [
     { name = "python-docx", specifier = "~=1.0" },
     { name = "python-pptx", specifier = "~=1.0" },
     { name = "striprtf", specifier = "~=0.0.26" },
-    { name = "vector-core", git = "https://github.com/michaelkrauty/vector-core?tag=v2.0.3" },
-    { name = "vector-core", extras = ["media"], marker = "extra == 'media'", git = "https://github.com/michaelkrauty/vector-core?tag=v2.0.3" },
-    { name = "vector-core", extras = ["media"], marker = "extra == 'ocr'", git = "https://github.com/michaelkrauty/vector-core?tag=v2.0.3" },
-    { name = "vector-core", extras = ["tokenizer"], marker = "extra == 'tokenizer'", git = "https://github.com/michaelkrauty/vector-core?tag=v2.0.3" },
+    { name = "vector-core", git = "https://github.com/michaelkrauty/vector-core?tag=v3.0.0" },
+    { name = "vector-core", extras = ["media"], marker = "extra == 'media'", git = "https://github.com/michaelkrauty/vector-core?tag=v3.0.0" },
+    { name = "vector-core", extras = ["media"], marker = "extra == 'ocr'", git = "https://github.com/michaelkrauty/vector-core?tag=v3.0.0" },
+    { name = "vector-core", extras = ["tokenizer"], marker = "extra == 'tokenizer'", git = "https://github.com/michaelkrauty/vector-core?tag=v3.0.0" },
 ]
 provides-extras = ["tokenizer", "ocr", "media"]
 
@@ -1076,6 +1077,7 @@ dev = [
     { name = "pytest-asyncio", specifier = ">=0.24.0" },
     { name = "pytest-cov", specifier = ">=4.0.0" },
     { name = "pytest-mock", specifier = ">=3.12.0" },
+    { name = "qdrant-client", specifier = "==1.16.2" },
     { name = "ruff", specifier = ">=0.1.0" },
     { name = "xlwt", specifier = ">=1.3.0" },
 ]
@@ -2293,14 +2295,13 @@ wheels = [
 
 [[package]]
 name = "vector-core"
-version = "2.0.3"
-source = { git = "https://github.com/michaelkrauty/vector-core?tag=v2.0.3#ab138b70014cf8d98124c6603eeb8feeb955999f" }
+version = "3.0.0"
+source = { git = "https://github.com/michaelkrauty/vector-core?tag=v3.0.0#5aaf9711348f7e7bf92135c1d696ec0c5e674559" }
 dependencies = [
     { name = "httpx" },
     { name = "pathspec" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
-    { name = "qdrant-client" },
     { name = "rapidfuzz" },
 ]
 

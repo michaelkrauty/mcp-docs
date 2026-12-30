@@ -15,24 +15,25 @@ def test_vector_core_dependency_is_pinned() -> None:
     vector_specs = [dep for dep in dependencies if dep.startswith("vector-core @ git+")]
 
     assert vector_specs == [
-        "vector-core @ git+https://github.com/michaelkrauty/vector-core.git@v2.0.3"
+        "vector-core @ git+https://github.com/michaelkrauty/vector-core.git@v3.0.0"
     ]
 
     uv_sources = pyproject.get("tool", {}).get("uv", {}).get("sources", {})
-    assert uv_sources.get("vector-core", {}).get("tag") == "v2.0.3"
+    assert uv_sources.get("vector-core", {}).get("tag") == "v3.0.0"
 
 
 def test_readme_install_example_uses_current_vector_core_pin() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
-    assert "vector-core.git@v2.0.3" in readme
+    assert "vector-core.git@v3.0.0" in readme
     assert "mcp-docs.git@v1.0.0" not in readme
 
 
-def test_changelog_starts_with_the_project_version() -> None:
+def test_latest_release_matches_the_project_version() -> None:
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
 
-    assert changelog.partition("## [")[2].startswith(f"{mcp_docs.__version__}] - ")
+    releases = changelog.replace("## [Unreleased]", "", 1)
+    assert releases.partition("## [")[2].startswith(f"{mcp_docs.__version__}] - ")
 
 
 def test_runtime_version_matches_project_metadata() -> None:

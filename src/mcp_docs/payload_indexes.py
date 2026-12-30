@@ -1,12 +1,12 @@
 """Payload indexes on the document collection."""
 
-from qdrant_client.models import (
+from vector_core import PayloadIndexSchema
+from vector_core.storage.models import (
     PayloadSchemaType,
     TextIndexParams,
     TextIndexType,
     TokenizerType,
 )
-from vector_core import PayloadIndexSchema
 
 # keyword_search matches whole words and phrases case-insensitively. Qdrant
 # only does that on a field with a full-text index: without one, text and

@@ -2,11 +2,12 @@
 
 import asyncio
 import threading
+from copy import deepcopy
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from qdrant_client.models import MatchAny
 from vector_core.embeddings.sparse import SparseVector
+from vector_core.storage.models import MatchAny
 
 from mcp_docs.indexing.indexer import SOURCE_LAYOUT_VERSION, DocumentIndexer
 from mcp_docs.models import ExtractedContent, ExtractionStatus
@@ -131,7 +132,7 @@ async def test_changed_registered_source_is_not_published_under_old_hash(
     monkeypatch,
 ):
     indexer, document, storage, _ = prepared(document_store, sample_text, monkeypatch)
-    before = {point_id: point.model_copy(deep=True) for point_id, point in storage.points.items()}
+    before = {point_id: deepcopy(point) for point_id, point in storage.points.items()}
     replacement = "changed source at the same registered path"
     if change_at == "before":
         sample_text.write_text(replacement)

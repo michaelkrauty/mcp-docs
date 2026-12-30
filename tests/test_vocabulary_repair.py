@@ -8,10 +8,10 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
-from qdrant_client.models import Record, SparseVector
 from vector_core import EmbeddingClient, GlobalVocabulary, QdrantStorage, sparse_to_qdrant
 from vector_core.storage import embedding_migration
 from vector_core.storage.embedding_fragments import FRAGMENT_KEY
+from vector_core.storage.models import Record, SparseVector
 
 from mcp_docs import cli, singletons
 from mcp_docs.indexing.indexer import DOCS_CODEBASE_ID, DocumentIndexer

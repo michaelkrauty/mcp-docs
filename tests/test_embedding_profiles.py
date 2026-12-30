@@ -3,7 +3,6 @@
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import PointStruct, SparseVector
 from vector_core import EmbeddingClient, QdrantStorage
 from vector_core.settings import clear_service_settings_cache
@@ -17,6 +16,7 @@ from mcp_docs.indexing import DocumentIndexer
 from mcp_docs.ops import indexing
 from mcp_docs.search import DocumentSearchEngine
 from mcp_docs.settings import settings
+from tests.memory import MemoryClient
 
 PROFILES = """
 active = "shared"
@@ -62,7 +62,7 @@ def profiles(tmp_path, monkeypatch):
 
 @pytest.fixture
 async def memory_storage(monkeypatch):
-    client = AsyncQdrantClient(location=":memory:")
+    client = MemoryClient()
 
     def create(**kwargs):
         storage = QdrantStorage(url="http://isolated.invalid", **kwargs)

@@ -9,13 +9,6 @@ from dataclasses import dataclass
 from typing import Any, Literal, cast
 from uuid import UUID
 
-from qdrant_client.models import (
-    FieldCondition,
-    Filter,
-    MatchAny,
-    MatchPhrase,
-    MatchValue,
-)
 from vector_core import (
     EmbeddingClient,
     HybridSearcher,
@@ -33,6 +26,13 @@ from vector_core.storage.embedding_fragments import (
     is_derived_fragment,
 )
 from vector_core.storage.embedding_migration import active_embedding_collection
+from vector_core.storage.models import (
+    FieldCondition,
+    Filter,
+    MatchAny,
+    MatchPhrase,
+    MatchValue,
+)
 
 from mcp_docs.embedding import EmbeddingCollection, embedding_operation
 from mcp_docs.models import DocumentNotFoundError

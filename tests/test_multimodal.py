@@ -271,16 +271,16 @@ def test_scanned_pdf_ocr_and_visual_selection(mode, store, tmp_path, monkeypatch
 
 @pytest.mark.usefixtures("embedding_generation")
 async def test_image_backfill_search_and_delete(store, image_path, tmp_path, monkeypatch):
-    from qdrant_client import AsyncQdrantClient
     from vector_core import HybridSearcher, QdrantStorage
 
     from mcp_docs.models import ExtractionStatus
     from mcp_docs.ops._common import Deps
     from mcp_docs.ops.documents import delete_document
     from mcp_docs.search.engine import DocumentSearchEngine
+    from tests.memory import MemoryClient
 
     storage = QdrantStorage(url="http://isolated.invalid", embedding_dim=2)
-    storage._client = AsyncQdrantClient(":memory:")
+    storage._client = MemoryClient()
     embedder = MagicMock(media_preprocessing={})
     embedder.supports_modality.return_value = True
     embedder.embed_multimodal_single_cached = AsyncMock(return_value=[1.0, 0.0])

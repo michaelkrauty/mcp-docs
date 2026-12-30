@@ -7,6 +7,7 @@ import pytest
 from PIL import Image
 from qdrant_client import QdrantClient, models
 from vector_core.search.rank_fusion import reciprocal_rank_fusion
+from vector_core.storage.models import Filter, encode
 
 from mcp_docs.ops._common import Deps
 from mcp_docs.ops.search import search_documents
@@ -49,7 +50,9 @@ async def test_text_filter_excludes_visual_but_keeps_legacy(engine):
             ),
         ],
     )
-    points, _ = client.scroll("test", scroll_filter=models.Filter(must=conditions))
+    points, _ = client.scroll(
+        "test", scroll_filter=models.Filter.model_validate_json(encode(Filter(must=conditions)))
+    )
     assert {point.id for point in points} == {1, 2}
     client.close()
 
