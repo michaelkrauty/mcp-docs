@@ -387,7 +387,7 @@ async def test_normal_indexing_bounds_serialized_writes_before_pruning(
     monkeypatch,
 ):
     from vector_core.storage import embedding_migration
-    from vector_core.storage.models import PointsList, encode
+    from vector_core.storage.models import encode
 
     from mcp_docs.settings import settings as docs_settings
 
@@ -411,7 +411,7 @@ async def test_normal_indexing_bounds_serialized_writes_before_pruning(
     actual_upsert, actual_delete = client.upsert, client.delete
 
     async def bounded_upsert(collection, points, **kwargs):
-        size = len(encode(PointsList(points=points)))
+        size = len(encode({"points": points}))
         assert size <= 10_000
         sizes.append(size)
         operations.append("write")

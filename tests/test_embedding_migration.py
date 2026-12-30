@@ -292,7 +292,7 @@ async def test_document_text_uses_persisted_content_without_source(kind):
 async def test_large_document_point_retains_one_copy_of_embedding_input(
     document_store, sample_text
 ):
-    from vector_core.storage.models import PointsList, encode
+    from vector_core.storage.models import encode
 
     doc = document_store.register(sample_text)
     storage, embedder, vocab = components()
@@ -303,7 +303,7 @@ async def test_large_document_point_retains_one_copy_of_embedding_input(
     assert payload["embedding_text_field"] == "content"
     assert "embedding_text" not in payload
     assert payload["content"] == content
-    encoded = encode(PointsList(points=[point]))
+    encoded = encode({"points": [point]})
     # A second copy of this source input would exceed the common 32 MiB limit.
     assert len(encoded) < 32 * 1024 * 1024
     assert 2 * len(json.dumps(content).encode()) > 32 * 1024 * 1024
