@@ -168,8 +168,8 @@ Results are the same as those of the CLI with `--json`, bounded unless `include_
 | Word (legacy) | `.doc` | RTF-disguised files only; true DOC requires conversion |
 | PowerPoint | `.pptx` | Slide text via MarkItDown + metadata via python-pptx |
 | PowerPoint (legacy) | `.ppt` | Best-effort via MarkItDown; may require conversion |
-| Excel | `.xlsx`, `.xls` | Markdown table per sheet; XLSX preserves text cells such as `00123` and `NA` |
-| CSV | `.csv` | Markdown table via the csv module, with encoding fallback (utf-8-sig, utf-8, cp1252, latin-1) for non-ASCII exports |
+| Excel | `.xlsx`, `.xls` | Markdown table or large-table profile per sheet; XLSX preserves text cells such as `00123` and `NA` |
+| CSV | `.csv` | Markdown table or large-table profile, with encoding fallback for UTF-8, UTF-16, Windows-1252 and Latin-1 |
 | EPUB | `.epub` | Metadata and local chapters in reading order; missing chapters are logged and skipped, external resources are not fetched |
 | XML | `.xml` | XML content extraction via MarkItDown |
 | Text | `.txt`, `.md` | Direct text / markdown with title extraction |
@@ -177,6 +177,10 @@ Results are the same as those of the CLI with `--json`, bounded unless `include_
 | HTML | `.html`, `.htm` | Markdown conversion via MarkItDown |
 | RTF | `.rtf` | Rich text via striprtf |
 | OpenDocument | `.odt` | Not supported; raises error advising conversion to DOCX |
+
+A CSV or sheet over `DOCS_TABLE_MAX_CHARS` is searchable by profile instead of by every row. The profile names the file and sheet, counts data rows and columns, and describes the first 64 columns. It includes empty counts, ranges for ISO dates and numbers, and up to four frequent text values with counts. Leading zeros, long digit strings and identifier headers such as `Account` keep codes as text. The first and last three rows show up to 12 columns. Long values are shortened and rare values can be absent, so open the original file for row lookups.
+
+`docs add`, `docs index`, `docs show` and `docs status` report `profiled_tables` and `coverage` when applicable. Changing the limit does not rewrite indexed files. Use `docs index ID` to extract one again.
 
 ## Document Status
 
@@ -261,6 +265,7 @@ max_workers = 2
 | `DOCS_VISUAL_MAX_PAGES` | `20` | Maximum leading PDF pages to index visually; `0` disables PDF visual pages |
 | `DOCS_VISUAL_DPI` | `110` | PDF visual rendering resolution, from 50 to 300 DPI |
 | `DOCS_SCANNED_PDF_MODE` | `both` | Process scanned PDFs with `ocr`, `visual`, or `both` |
+| `DOCS_TABLE_MAX_CHARS` | `1000000` | Maximum Markdown characters per CSV or Excel sheet before switching to a profile |
 | `DOCS_MAX_CHUNK_CHARS` | `80000` | Chunk size (~20k tokens) |
 | `DOCS_CHUNK_OVERLAP_CHARS` | `500` | Overlap between chunks |
 | `DOCS_MAX_WORKERS` | `2` | Background processing workers, and the most `index_documents` extractions run at once |

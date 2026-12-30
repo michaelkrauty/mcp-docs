@@ -67,6 +67,7 @@ from mcp_docs.models import (
     ExtractionStatus,
     IndexDeletionError,
     SourceChangedError,
+    table_coverage,
 )
 from mcp_docs.payload_indexes import DOCUMENT_PAYLOAD_INDEXES
 from mcp_docs.settings import settings
@@ -329,6 +330,7 @@ class DocumentIndexer(EmbeddingCollection):
         *,
         verify_source: bool = False,
         mark_indexed: bool = True,
+        profiled_tables: int | None = None,
     ) -> int:
         """
         Index a single document.
@@ -380,6 +382,9 @@ class DocumentIndexer(EmbeddingCollection):
                 points = await embed(current)
             await self._publish_document(document_id, points)
             if mark_indexed:
+                if profiled_tables is not None:
+                    current.profiled_tables = profiled_tables
+                    current.word_count = len(content.split())
                 self.document_store.mark_indexed(current)
         logger.info(f"Indexed document {document_id}: {len(points)} points")
 
@@ -512,6 +517,7 @@ class DocumentIndexer(EmbeddingCollection):
         logger.info(f"Indexing {len(docs_to_index)} documents")
         total_points = 0
         indexed_count = 0
+        profiles = 0
         errors: list[str] = []
         unavailable_sources: list[dict[str, str]] = []
         outage: CircuitBreakerOpenError | None = None
@@ -548,6 +554,7 @@ class DocumentIndexer(EmbeddingCollection):
                     pending.append((doc, self.document_store.start_indexing(doc)))
                     continue
                 self.document_store.mark_indexed(doc)
+                profiles += doc.profiled_tables
                 indexed_count += 1
             except CircuitBreakerOpenError as e:
                 # Every other document would wait out the same outage in turn.
@@ -564,6 +571,7 @@ class DocumentIndexer(EmbeddingCollection):
         logger.info(f"Indexed {indexed_count} documents with {total_points} points")
 
         return {
+            **table_coverage(profiles),
             "indexed": indexed_count,
             "points": total_points,
             "total": self.document_store.count(),
@@ -594,6 +602,9 @@ class DocumentIndexer(EmbeddingCollection):
                 error = "PDF requires an image-capable embedding profile"
                 self.document_store.revert_to_extracted(doc, error)
                 raise ExtractionError(error)
+        elif doc.doc_type in {DocumentType.CSV, DocumentType.XLSX}:
+            doc.word_count = extracted.word_count
+            doc.profiled_tables = extracted.profiled_tables
         elif doc.doc_type in {DocumentType.TXT, DocumentType.MD}:
             doc.word_count = extracted.word_count
             if doc.doc_type == DocumentType.MD and not doc.title:

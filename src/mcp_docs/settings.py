@@ -107,6 +107,7 @@ class DocsSettings(VectorCoreSettingsMixin, BaseSettings):
     scanned_pdf_mode: Literal["ocr", "visual", "both"] = "both"
 
     # Chunking thresholds
+    table_max_chars: Annotated[int, Field(ge=0)] = 1_000_000
     max_chunk_chars: int = 80000  # ~20k tokens
     chunk_overlap_chars: int = 500  # Overlap between chunks
 

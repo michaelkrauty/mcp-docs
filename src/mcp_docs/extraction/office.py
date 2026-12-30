@@ -1,12 +1,17 @@
 """Text and metadata extraction for Office documents."""
 
 import logging
-from contextlib import closing
+import sys
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import closing, suppress
+from functools import partial
 from pathlib import Path
+from typing import Any
 from zipfile import is_zipfile
 
 from mcp_docs.extraction.markitdown_extractor import extract_text_markitdown
-from mcp_docs.extraction.text import _markdown_table, extract_rtf
+from mcp_docs.extraction.tables import render_table
+from mcp_docs.extraction.text import extract_rtf
 from mcp_docs.models import ExtractedContent, ExtractionError
 
 logger = logging.getLogger(__name__)
@@ -301,23 +306,67 @@ def extract_ppt(path: Path) -> ExtractedContent:
         ) from e
 
 
-def _xlsx_to_markdown(path: Path) -> str:
+def _render_sheets(
+    path: Path, sheets: Iterable[tuple[str, Callable[[], Iterable[Iterable[str]]]]]
+) -> tuple[str, int]:
+    """Render each sheet by itself and count those that are too large to show in full."""
+    texts = []
+    profiles = 0
+    for title, cells in sheets:
+
+        def rows(cells: Callable[[], Iterable[Iterable[str]]] = cells) -> Iterator[list[str]]:
+            for values in cells():
+                row = list(values)
+                while row and not row[-1]:  # Cells with only formatting are stored too.
+                    row.pop()
+                yield row
+
+        text, profiled = render_table(path, rows, title)
+        profiles += profiled
+        texts.append(f"## {title}\n{text}".rstrip())
+    return "\n\n".join(texts), profiles
+
+
+def _xlsx_to_markdown(path: Path) -> tuple[str, int]:
     """Read stored cell values without inferring numbers or nulls from text."""
     from openpyxl import load_workbook
 
-    sheets = []
+    def cells(sheet: Any) -> Iterator[Iterable[str]]:
+        for values in sheet.values:
+            yield ("" if value is None else str(value) for value in values)
+
     with closing(load_workbook(path, read_only=True, data_only=True, keep_links=False)) as book:
         for sheet in book.worksheets:
             # Ignore stale dimensions and let the table renderer pad ragged rows.
             sheet.reset_dimensions()
-            rows = []
-            for values in sheet.values:
-                row = ["" if value is None else str(value) for value in values]
-                while row and not row[-1]:  # Cells with only formatting are stored too.
-                    row.pop()
-                rows.append(row)
-            sheets.append(f"## {sheet.title}\n{_markdown_table(rows)}".rstrip())
-    return "\n\n".join(sheets)
+        return _render_sheets(path, ((s.title, partial(cells, s)) for s in book.worksheets))
+
+
+def _xls_to_markdown(path: Path) -> tuple[str, int]:
+    """Read the old format, whose numbers and dates are all stored as floats."""
+    import xlrd
+
+    def text(kind: int, value: Any) -> str:
+        if kind == xlrd.XL_CELL_ERROR:
+            return str(xlrd.error_text_from_code.get(value, ""))
+        if kind == xlrd.XL_CELL_BOOLEAN:
+            return str(bool(value))
+        if kind == xlrd.XL_CELL_DATE:
+            with suppress(OverflowError, ValueError):
+                moment = xlrd.xldate_as_datetime(value, book.datemode)
+                return str(moment if value >= 1 else moment.time())
+        if isinstance(value, float) and value.is_integer():
+            return str(int(value))
+        return str(value)
+
+    def cells(name: str) -> Iterator[Iterable[str]]:
+        sheet = book.sheet_by_name(name)
+        for i in range(sheet.nrows):
+            yield map(text, sheet.row_types(i), sheet.row_values(i))
+
+    # Its warnings would otherwise end up in the output of the command.
+    with xlrd.open_workbook(str(path), logfile=sys.stderr, on_demand=True) as book:
+        return _render_sheets(path, ((name, partial(cells, name)) for name in book.sheet_names()))
 
 
 def extract_xlsx(path: Path) -> ExtractedContent:
@@ -334,18 +383,21 @@ def extract_xlsx(path: Path) -> ExtractedContent:
         ExtractionError: If extraction fails
     """
     try:
+        profiles = 0
         # MarkItDown detects other formats, such as CSV, behind a wrong suffix.
-        if path.suffix.lower() == ".xls" or not is_zipfile(path):
+        if _is_ole2(path):
+            text, profiles = _xls_to_markdown(path)
+        elif not is_zipfile(path):
             text = extract_text_markitdown(path)
         else:
-            text = _xlsx_to_markdown(path)
+            text, profiles = _xlsx_to_markdown(path)
         word_count = len(text.split()) if text else 0
         return ExtractedContent(
             text=text,
             title=None,
             page_count=None,
             word_count=word_count,
-            metadata={},
+            profiled_tables=profiles,
         )
     except Exception as e:
         raise ExtractionError(f"Failed to extract spreadsheet content: {e}") from e
