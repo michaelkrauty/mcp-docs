@@ -29,10 +29,13 @@ def test_readme_install_example_uses_current_vector_core_pin() -> None:
     assert "mcp-docs.git@v1.0.0" not in readme
 
 
-def test_changelog_starts_with_the_project_version() -> None:
+def test_latest_changelog_release_matches_the_project_version() -> None:
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-
-    assert changelog.partition("## [")[2].startswith(f"{mcp_docs.__version__}] - ")
+    headings = (line for line in changelog.splitlines() if line.startswith("## ["))
+    latest = next(headings)
+    if latest == "## [Unreleased]":
+        latest = next(headings)
+    assert latest.startswith(f"## [{mcp_docs.__version__}] - ")
 
 
 def test_runtime_version_matches_project_metadata() -> None:
