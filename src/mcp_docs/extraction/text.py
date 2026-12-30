@@ -4,7 +4,7 @@ import csv
 import io
 import logging
 import posixpath
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from xml.etree.ElementTree import Element
@@ -324,10 +324,9 @@ def extract_csv(path: Path) -> ExtractedContent:
         _widen_csv_field_limit(path.stat().st_size)
         encoding = _encoding(path)
 
-        def rows(visit: Callable[[list[str]], None]) -> None:
+        def rows() -> Iterator[list[str]]:
             with path.open(encoding=encoding, newline="") as stream:
-                for row in csv.reader(stream):
-                    visit(row)
+                yield from csv.reader(stream)
 
         text, profiled = render_table(path, rows)
         word_count = len(text.split()) if text else 0

@@ -1,8 +1,9 @@
 """Text and metadata extraction for Office documents."""
 
 import logging
-from collections.abc import Callable
-from contextlib import closing
+import sys
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import closing, suppress
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -305,94 +306,67 @@ def extract_ppt(path: Path) -> ExtractedContent:
         ) from e
 
 
-def _sheet_rows(sheet: Any, visit: Callable[[list[str]], None]) -> None:
-    for cells in sheet.values:
-        row = ["" if value is None else str(value) for value in cells]
-        while row and not row[-1]:  # Cells with only formatting are stored too.
-            row.pop()
-        visit(row)
+def _render_sheets(
+    path: Path, sheets: Iterable[tuple[str, Callable[[], Iterable[Iterable[str]]]]]
+) -> tuple[str, int]:
+    """Render each sheet by itself and count those that are too large to show in full."""
+    texts = []
+    profiles = 0
+    for title, cells in sheets:
+
+        def rows(cells: Callable[[], Iterable[Iterable[str]]] = cells) -> Iterator[list[str]]:
+            for values in cells():
+                row = list(values)
+                while row and not row[-1]:  # Cells with only formatting are stored too.
+                    row.pop()
+                yield row
+
+        text, profiled = render_table(path, rows, title)
+        profiles += profiled
+        texts.append(f"## {title}\n{text}".rstrip())
+    return "\n\n".join(texts), profiles
 
 
 def _xlsx_to_markdown(path: Path) -> tuple[str, int]:
     """Read stored cell values without inferring numbers or nulls from text."""
     from openpyxl import load_workbook
 
-    sheets = []
-    profiles = 0
+    def cells(sheet: Any) -> Iterator[Iterable[str]]:
+        for values in sheet.values:
+            yield ("" if value is None else str(value) for value in values)
+
     with closing(load_workbook(path, read_only=True, data_only=True, keep_links=False)) as book:
         for sheet in book.worksheets:
+            # Ignore stale dimensions and let the table renderer pad ragged rows.
             sheet.reset_dimensions()
-            text, profiled = render_table(path, partial(_sheet_rows, sheet), sheet.title)
-            profiles += profiled
-            sheets.append(f"## {sheet.title}\n{text}".rstrip())
-    return "\n\n".join(sheets), profiles
-
-
-def _xls_rows(book: Any, index: int, visit: Callable[[list[str]], None]) -> None:
-    """Consume BIFF cell records before xlrd builds its in-memory cell matrix."""
-    import xlrd
-    from xlrd.biffh import XL_WORKSHEET
-    from xlrd.sheet import Sheet
-
-    if not book.on_demand:  # xlrd reads pre-BIFF5 sheets at open time.
-        sheet = book.sheet_by_index(index)
-        for i in range(sheet.nrows):
-            visit([str(value) for value in sheet.row_values(i)])
-        return
-
-    # Mirror Book.get_sheet, but give this sheet a row sink instead of the
-    # default put_cell. Never change the reader class or other open books.
-    book._position = book._sh_abs_posn[index]
-    book.getbof(XL_WORKSHEET)
-    sheet = Sheet(book, book._position, book.sheet_names()[index], index)
-    row: list[str] = []
-    current = 0
-
-    def cell(r: int, c: int, kind: int | None, value: Any, xf: int) -> None:
-        nonlocal row, current
-        while current < r:
-            visit(row)
-            current += 1
-            row = []
-        if kind is None:
-            kind = sheet._xf_index_to_xl_type_map[xf]
-        if kind == xlrd.XL_CELL_DATE:
-            value = xlrd.xldate_as_datetime(value, book.datemode)
-        elif kind == xlrd.XL_CELL_NUMBER and value.is_integer():
-            value = int(value)
-        row.extend([""] * (c + 1 - len(row)))
-        row[c] = str(value)
-
-    sheet.put_cell = cell
-    sheet.read(book)
-    visit(row)
+        return _render_sheets(path, ((s.title, partial(cells, s)) for s in book.worksheets))
 
 
 def _xls_to_markdown(path: Path) -> tuple[str, int]:
+    """Read the old format, whose numbers and dates are all stored as floats."""
     import xlrd
 
-    sheets = []
-    profiles = 0
-    with xlrd.open_workbook(str(path), on_demand=True) as book:
+    def text(kind: int, value: Any) -> str:
+        if kind == xlrd.XL_CELL_ERROR:
+            return str(xlrd.error_text_from_code.get(value, ""))
+        if kind == xlrd.XL_CELL_BOOLEAN:
+            return str(bool(value))
+        if kind == xlrd.XL_CELL_DATE:
+            with suppress(OverflowError, ValueError):
+                moment = xlrd.xldate_as_datetime(value, book.datemode)
+                return str(moment if value >= 1 else moment.time())
+        if isinstance(value, float) and value.is_integer():
+            return str(int(value))
+        return str(value)
 
-        def legacy(index: int) -> str:
-            # Same conversion as MarkItDown's XLS converter, one small sheet at a time.
-            import pandas as pd
-            from markitdown.converters import HtmlConverter
+    def cells(name: str) -> Iterator[Iterable[str]]:
+        sheet = book.sheet_by_name(name)
+        for i in range(sheet.nrows):
+            yield map(text, sheet.row_types(i), sheet.row_values(i))
 
-            frame = pd.ExcelFile(book, engine="xlrd").parse(index)
-            if book.on_demand:
-                book.unload_sheet(index)
-            html = frame.to_html(index=False)
-            return str(HtmlConverter().convert_string(html).markdown.strip())
-
-        for i, name in enumerate(book.sheet_names()):
-            text, profiled = render_table(
-                path, partial(_xls_rows, book, i), name, partial(legacy, i)
-            )
-            profiles += profiled
-            sheets.append(f"## {name}\n{text}".rstrip())
-    return "\n\n".join(sheets), profiles
+    # Its warnings would otherwise end up in the output of the command.
+    with xlrd.open_workbook(str(path), logfile=sys.stderr, on_demand=True) as book:
+        return _render_sheets(path, ((name, partial(cells, name)) for name in book.sheet_names()))
 
 
 def extract_xlsx(path: Path) -> ExtractedContent:

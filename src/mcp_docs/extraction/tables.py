@@ -2,15 +2,16 @@
 
 import re
 from collections import Counter, deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime
 from decimal import Decimal
+from itertools import islice
 from pathlib import Path
 
 from mcp_docs.settings import settings
 
 Row = list[str]
-ReadRows = Callable[[Callable[[Row], None]], None]
+ReadRows = Callable[[], Iterable[Row]]
 _COLUMNS = 64
 _CANDIDATES = 64
 _SAMPLE = 3
@@ -42,18 +43,6 @@ def markdown(rows: list[list[str]]) -> str:
 
 def _clip(value: str, size: int) -> str:
     return value if len(value) <= size else value[: size - 3] + "..."
-
-
-def _xls_size(value: str) -> int:
-    """Allow for type inference and whitespace folding in the legacy converter."""
-    value = value.strip()
-    if value.isdigit():
-        return len(value.lstrip("0") or "0")
-    if _NUMBER.fullmatch(value):
-        return len(value.split(".", 1)[0]) if "e" not in value.lower() else 1
-    if value.endswith(" 00:00:00"):
-        return len(value) - 9
-    return len(" ".join(value.split()))
 
 
 class _Column:
@@ -116,9 +105,8 @@ class _Column:
 class _Table:
     """Track the exact Markdown length, including retroactive padding of ragged rows."""
 
-    def __init__(self, legacy: bool) -> None:
-        self.legacy = legacy
-        self.buffer: list[Row] | None = None if legacy else []
+    def __init__(self) -> None:
+        self.buffer: list[Row] | None = []
         self.columns: list[_Column] = []
         self.first: list[Row] = []
         self.last: deque[Row] = deque(maxlen=_SAMPLE)
@@ -130,11 +118,7 @@ class _Table:
             self.blanks += 1
             return
         self.width = self.widest
-        if self.legacy:
-            # The XLS converter can shorten numbers and dates. Estimate
-            # conservatively, then check its output near the limit.
-            self.chars += sum(map(_xls_size, row))
-        elif self.buffer is not None:
+        if self.buffer is not None:
             row = [value.strip() for value in row]
             self.chars += sum(len(_cell(value)) for value in row)
             if self.size(len(self.buffer) + self.blanks + 1) <= settings.table_max_chars:
@@ -171,25 +155,17 @@ class _Table:
         self.count += 1
 
     def profile(self, read: ReadRows, name: str) -> str:
-        recount = [
-            (i, c.counts) for i, c in enumerate(self.columns) if c.kind == "text" and c.recount
-        ]
-        if recount:
-            for _, counts in recount:
-                for key in counts:
-                    counts[key] = 0
-            header = True
-
-            def visit(row: Row) -> None:
-                nonlocal header
-                if header:
-                    header = False
-                    return
-                for i, counts in recount:
-                    if i < len(row) and (value := _clip(row[i].strip(), 96)) in counts:
-                        counts[value] += 1
-
-            read(visit)
+        recount = {
+            i: Counter(dict.fromkeys(column.counts, 0))
+            for i, column in enumerate(self.columns)
+            if column.kind == "text" and column.recount
+        }
+        for row in islice(read(), 1, None) if recount else ():
+            for i, counts in recount.items():
+                if i < len(row) and (value := _clip(row[i].strip(), 96)) in counts:
+                    counts[value] += 1
+        for i, counts in recount.items():
+            self.columns[i].counts = counts
         rows = self.count - 1
         lines = [
             f"Table profile: {name} ({rows} data rows, {self.width} columns)",
@@ -202,18 +178,14 @@ class _Table:
         return "\n".join(lines)
 
 
-def render_table(
-    path: Path, read: ReadRows, sheet: str = "", legacy: Callable[[], str] | None = None
-) -> tuple[str, bool]:
-    table = _Table(legacy is not None)
-    read(table.add)
-    if table.buffer is not None:
-        if table.buffer:
-            # A blank interior row can be the widest one.
-            table.buffer[0].extend([""] * (table.width - len(table.buffer[0])))
-        return markdown(table.buffer), False
-    if legacy and (not table.count or table.size(table.count) <= settings.table_max_chars):
-        text = legacy()
-        if len(text) <= settings.table_max_chars:
-            return text, False
-    return table.profile(read, f"{path.name} / {sheet}" if sheet else path.name), True
+def render_table(path: Path, read: ReadRows, sheet: str = "") -> tuple[str, bool]:
+    """Return the text for a table, and whether that is only a profile of it."""
+    table = _Table()
+    for row in read():
+        table.add(row)
+    if table.buffer is None:
+        return table.profile(read, f"{path.name} / {sheet}" if sheet else path.name), True
+    if table.buffer:
+        # A blank interior row can be the widest one.
+        table.buffer[0].extend([""] * (table.width - len(table.buffer[0])))
+    return markdown(table.buffer), False

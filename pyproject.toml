@@ -1,6 +1,6 @@
 [project]
 name = "mcp-docs"
-version = "3.3.1"
+version = "3.4.0"
 description = "CLI and MCP server for document management with vector search"
 readme = "README.md"
 authors = [
@@ -56,6 +56,7 @@ dev = [
     "hypothesis>=6.100.0",
     "mypy>=1.0.0",
     "ruff>=0.1.0",
+    "xlwt>=1.3.0",
 ]
 
 [project.scripts]

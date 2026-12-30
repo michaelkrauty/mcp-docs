@@ -1,10 +1,21 @@
 # Changelog
 
-## [Unreleased]
+## [3.4.0] - 2026-12-30
+
+Files that are already indexed keep their index and need no reindex.
 
 ### Added
 
-- CSV files and Excel sheets over `DOCS_TABLE_MAX_CHARS` (default 1,000,000) are indexed by a searchable profile with column statistics and sample rows. Indexing results, `docs show` and `docs status` report limited coverage. Already indexed files need no reindex.
+- CSV files and Excel sheets over `DOCS_TABLE_MAX_CHARS` (default 1,000,000 characters) are indexed by a searchable profile with column statistics and sample rows instead of every row, which could take days. Results of indexing, `docs show` and `docs status` say so in `profiled_tables` and `coverage`.
+
+### Changed
+
+- CSV files are read row by row, so that the size of a file no longer decides how much memory it takes.
+- Old Excel files (`.xls`) are read like new ones: empty cells stay empty instead of reading `NaN`, header cells without text are no longer called `Unnamed`, and numbers keep all their digits.
+
+### Fixed
+
+- Warnings about damaged `.xls` files no longer end up in the output of a command.
 
 ## [3.3.1] - 2026-12-29
 

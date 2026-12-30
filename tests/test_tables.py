@@ -1,8 +1,10 @@
 """Table budgets apply to rendered characters, independently for each sheet."""
 
+from datetime import datetime
 from pathlib import Path
 
 import pytest
+import xlwt
 from openpyxl import Workbook
 
 from mcp_docs.extraction.office import extract_xlsx
@@ -71,3 +73,41 @@ def test_sheet_budget(tmp_path, monkeypatch):
     assert "regions.xlsx / West (100 data rows, 2 columns)" in content.text
     assert "Montreal (100)" in content.text
     assert content.text.endswith("\n\n## East\n| Code |\n| --- |\n| 00123 |")
+
+
+def test_old_workbook(tmp_path, monkeypatch, capfd):
+    path = tmp_path / "stock.xls"
+    book = xlwt.Workbook()
+    sheet = book.add_sheet("Stock")
+    for i, name in enumerate(["Code", "Count", "Price", "Day", "Hour", "Open", "Note"]):
+        sheet.write(0, i, name)
+    sheet.write(1, 0, "00123")
+    sheet.write(1, 1, 7)
+    sheet.write(1, 2, 0.25)
+    sheet.write(1, 3, datetime(2026, 2, 3), xlwt.easyxf(num_format_str="YYYY-MM-DD"))
+    sheet.write(1, 4, 0.5, xlwt.easyxf(num_format_str="HH:MM"))
+    sheet.write(1, 5, True)
+    sheet.write(2, 0, "NA")
+    sheet.write(2, 1, 12345678901)
+    sheet.write(2, 6, "a|b")
+    log = book.add_sheet("Log")
+    for i in range(101):
+        log.write(i, 0, "Montreal" if i else "City")
+    book.save(str(path))
+    stock = (
+        "## Stock\n"
+        "| Code | Count | Price | Day | Hour | Open | Note |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        "| 00123 | 7 | 0.25 | 2026-02-03 00:00:00 | 12:00:00 | True |  |\n"
+        "| NA | 12345678901 |  |  |  |  | a\\|b |\n\n"
+        "## Log\n"
+    )
+    content = extract_xlsx(path)
+    assert content.text == stock + "| City |\n| --- |" + "\n| Montreal |" * 100
+    assert content.profiled_tables == 0
+    monkeypatch.setattr(settings, "table_max_chars", 250)
+    content = extract_xlsx(path)
+    profile = "Table profile: stock.xls / Log (100 data rows, 1 columns)"
+    assert content.text.startswith(stock + profile)
+    assert "Montreal (100)" in content.text and content.profiled_tables == 1
+    assert not capfd.readouterr().out
