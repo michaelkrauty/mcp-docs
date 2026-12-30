@@ -1,8 +1,10 @@
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from pypdf import PdfWriter
 from pypdf.errors import FileNotDecryptedError, PdfReadError
 
 from mcp_docs.indexing import visuals
@@ -56,10 +58,19 @@ def test_pdf_read_failure(monkeypatch, config, error):
         visuals.select_pdf_pages(Path("x"), doc(None))
 
 
-def test_encrypted_pdf(monkeypatch, config):
-    monkeypatch.setattr("pypdf.PdfReader", lambda _: SimpleNamespace(is_encrypted=True))
-    with pytest.raises(ValueError, match="encrypted PDF"):
-        visuals.select_pdf_pages(Path("x"), doc(None))
+@pytest.mark.parametrize(
+    "password,outcome",
+    [("", nullcontext()), ("secret", pytest.raises(ValueError, match="needs a password"))],
+)
+def test_encrypted_pdf(tmp_path, password, outcome):
+    """Without a user password, encryption only restricts printing or editing."""
+    path = tmp_path / "test.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(72, 72)
+    writer.encrypt(password, owner_password="owner")
+    writer.write(path)
+    with outcome:
+        assert visuals.pdf_page_count(path) == 1
 
 
 def test_batch_failure_closes_images_and_retries(monkeypatch, config):

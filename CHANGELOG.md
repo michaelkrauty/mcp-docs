@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.3.1] - 2026-12-29
+
+No reindex is required.
+
+### Fixed
+
+- PDFs that restrict printing or editing but open without a password are no longer refused as encrypted. `docs show ID --page N` shows their pages, and visual indexing includes them. `docs index --all --visuals` adds page images that earlier versions skipped.
+
 ## [3.3.0] - 2026-12-27
 
 This release uses vector-core 2.0.3. No reindex is required. To recover text missed by earlier XLSX or EPUB extraction, re-extract affected files from their originals.
