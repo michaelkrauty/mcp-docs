@@ -49,14 +49,15 @@ def normalize(source: bytes | Path) -> NormalizedImage:
 
 @contextmanager
 def _open_pdf(path: Path) -> Iterator[PdfReader]:
-    """Read a PDF, raising a ValueError if it is damaged or encrypted."""
+    """Read a PDF, raising a ValueError if it is damaged or needs a password."""
     from pypdf import PdfReader
     from pypdf.errors import PdfReadError
 
     try:
         reader = PdfReader(path)
-        if reader.is_encrypted:
-            raise ValueError(f"Cannot read encrypted PDF: {path}")
+        # Encryption that only restricts printing or editing opens with an empty password.
+        if reader.is_encrypted and not reader.decrypt(""):
+            raise ValueError(f"PDF needs a password: {path}")
         yield reader
     except PdfReadError as e:
         raise ValueError(f"Cannot read PDF {path}: {e}") from e
