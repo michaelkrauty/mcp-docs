@@ -4,10 +4,10 @@ from collections import Counter
 from collections.abc import AsyncIterator
 from itertools import batched
 
-from qdrant_client.models import FieldCondition, Filter, MatchAny, MatchValue, Record
 from vector_core import GlobalVocabulary, QdrantStorage
 from vector_core.storage import sparse_indices
 from vector_core.storage.embedding_fragments import FRAGMENT_KEY, is_derived_fragment
+from vector_core.storage.models import FieldCondition, Filter, MatchAny, MatchValue, Record
 
 DOCS_CODEBASE_ID = "docs"
 TEXT_POINT_TYPES = ["document", "doc_chunk"]

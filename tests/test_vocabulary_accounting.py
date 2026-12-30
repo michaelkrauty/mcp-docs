@@ -28,14 +28,13 @@ from qdrant_client.models import (
     FacetResponse,
     FacetValueHit,
     FieldCondition,
-    Filter,
     PointStruct,
-    Record,
 )
 from vector_core import GlobalVocabulary
 from vector_core.embeddings.tokenization import DEFAULT_STOP_TOKENS, former_tokens
 from vector_core.errors import EmbeddingUnavailableError
 from vector_core.storage.embedding_fragments import FRAGMENT_KEY, is_derived_fragment
+from vector_core.storage.models import Filter, Record
 
 from mcp_docs.indexing.indexer import (
     DOCS_CODEBASE_ID,
@@ -46,6 +45,7 @@ from mcp_docs.models import ExtractionStatus, IndexDeletionError
 from mcp_docs.ops._common import Deps
 from mcp_docs.ops.indexing import index_documents
 from mcp_docs.storage.database import DocumentStore
+from tests.memory import _sdk
 
 COLLECTION = "test_vocab_accounting"
 
@@ -102,7 +102,7 @@ class FakeStorage:
             for point in self.points.values()
             if scroll_filter is None
             or check_filter(
-                scroll_filter,
+                _sdk(scroll_filter),
                 point.payload or {},
                 point.id,
                 dict.fromkeys(point.vector, True) if isinstance(point.vector, dict) else {},

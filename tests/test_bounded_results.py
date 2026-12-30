@@ -8,7 +8,6 @@ from uuid import uuid4
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
-from qdrant_client.models import Filter, MatchPhrase, MatchValue
 from vector_core.embeddings.client import (
     EmbeddingInputRejectedError,
     EmbeddingInputTooLongError,
@@ -16,6 +15,7 @@ from vector_core.embeddings.client import (
 )
 from vector_core.embeddings.sparse import SparseVector
 from vector_core.errors import EmbeddingServiceError, EmbeddingUnavailableError
+from vector_core.storage.models import Filter, MatchPhrase, MatchValue
 
 from mcp_docs.indexing.chunker import DocumentChunker
 from mcp_docs.ops._common import Deps

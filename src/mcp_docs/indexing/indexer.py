@@ -10,17 +10,6 @@ from pathlib import Path
 from uuid import UUID
 
 import anyio
-from qdrant_client.models import (
-    FieldCondition,
-    Filter,
-    HasIdCondition,
-    MatchAny,
-    MatchValue,
-    PointIdsList,
-    PointStruct,
-    PointVectors,
-    WriteOrdering,
-)
 from vector_core import (
     EmbeddingClient,
     GlobalVocabulary,
@@ -42,6 +31,17 @@ from vector_core.storage.embedding_fragments import (
     fragment_point,
     is_derived_fragment,
     upsert_fragment_group,
+)
+from vector_core.storage.models import (
+    FieldCondition,
+    Filter,
+    HasIdCondition,
+    MatchAny,
+    MatchValue,
+    PointIdsList,
+    PointStruct,
+    PointVectors,
+    WriteOrdering,
 )
 from vector_core.utils.hashing import compute_file_hash
 

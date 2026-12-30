@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- Document commands use vector-core's lightweight Qdrant REST client. Status checks no longer load document extractors, and model schemas are built only when needed. Existing indexes need no rebuild.
+
 ## [3.4.0] - 2026-12-30
 
 Files that are already indexed keep their index and need no reindex.

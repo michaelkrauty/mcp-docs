@@ -49,6 +49,7 @@ media = ["vector-core[media]"]
 # interpreter and a different installed vector-core than the project pins.
 [dependency-groups]
 dev = [
+    "qdrant-client==1.16.2",
     "pytest>=8.0.0",
     "pytest-asyncio>=0.24.0",
     "pytest-mock>=3.12.0",

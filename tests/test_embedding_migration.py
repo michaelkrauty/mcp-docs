@@ -292,7 +292,7 @@ async def test_document_text_uses_persisted_content_without_source(kind):
 async def test_large_document_point_retains_one_copy_of_embedding_input(
     document_store, sample_text
 ):
-    from qdrant_client.http.models import PointsList
+    from vector_core.storage.models import PointsList, encode
 
     doc = document_store.register(sample_text)
     storage, embedder, vocab = components()
@@ -303,7 +303,7 @@ async def test_large_document_point_retains_one_copy_of_embedding_input(
     assert payload["embedding_text_field"] == "content"
     assert "embedding_text" not in payload
     assert payload["content"] == content
-    encoded = PointsList(points=[point]).model_dump_json().encode()
+    encoded = encode(PointsList(points=[point]))
     # A second copy of this source input would exceed the common 32 MiB limit.
     assert len(encoded) < 32 * 1024 * 1024
     assert 2 * len(json.dumps(content).encode()) > 32 * 1024 * 1024
@@ -394,7 +394,6 @@ async def test_docs_first_glossary_uses_full_definition(tmp_path, monkeypatch):
 async def test_real_migration_retains_unavailable_document_and_index_state(
     document_store, sample_text, tmp_path, monkeypatch
 ):
-    from qdrant_client import AsyncQdrantClient
     from qdrant_client.models import PointStruct, SparseVector
     from vector_core import EmbeddingClient, QdrantStorage
     from vector_core.settings import settings
@@ -403,13 +402,15 @@ async def test_real_migration_retains_unavailable_document_and_index_state(
         active_embedding_collection,
     )
 
+    from tests.memory import MemoryClient
+
     monkeypatch.setattr(settings, "cache_dir", tmp_path / "cache")
     doc = document_store.register(sample_text)
     document_store.update(doc.id, extraction_status=ExtractionStatus.INDEXED)
     before = document_store.read(doc.id)
     sample_text.unlink()
     storage = QdrantStorage(url="http://isolated.invalid", embedding_dim=2)
-    storage._client = AsyncQdrantClient(location=":memory:")
+    storage._client = MemoryClient()
     embedder = EmbeddingClient(model="replacement", dim=3)
     embedder.embed_single = AsyncMock(return_value=[1.0, 0.0, 0.0])
     embedder.embed_all = AsyncMock(

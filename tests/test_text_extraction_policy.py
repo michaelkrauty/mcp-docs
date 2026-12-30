@@ -1,6 +1,7 @@
 """Text extraction changes invalidate only their prior successful cache keys."""
 
 import hashlib
+from copy import deepcopy
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -77,7 +78,7 @@ async def test_incremental_text_repair_runs_once_without_reextracting_pdf(
     pdf_id = str(documents[-1].id)
     pdf_registration = documents[-1].model_dump()
     pdf_before = {
-        identifier: point.model_copy(deep=True)
+        identifier: deepcopy(point)
         for identifier, point in storage.points.items()
         if point.payload["document_id"] == pdf_id
     }

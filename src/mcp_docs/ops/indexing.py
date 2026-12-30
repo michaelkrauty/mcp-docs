@@ -389,8 +389,8 @@ async def _list_unindexed(storage: "QdrantStorage", expected: dict[str, bool]) -
     """
     if not expected:
         return []
-    from qdrant_client.models import FieldCondition, MatchAny, MatchValue
     from vector_core.storage.embedding_migration import active_embedding_collection
+    from vector_core.storage.models import FieldCondition, MatchAny, MatchValue
 
     from mcp_docs.indexing.vocabulary import without_chunks
 

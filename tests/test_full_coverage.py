@@ -7,7 +7,6 @@ from uuid import uuid4
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import Distance, SparseVectorParams, VectorParams
 from vector_core import HybridSearcher, QdrantStorage
 from vector_core.embeddings.sparse import SparseVector
@@ -17,6 +16,7 @@ from mcp_docs.indexing.chunker import DocumentChunker
 from mcp_docs.indexing.indexer import SOURCE_LAYOUT_VERSION, DocumentIndexer
 from mcp_docs.models import ExtractedContent, ExtractionStatus
 from mcp_docs.search.engine import DocumentSearchEngine, _content_fields
+from tests.memory import MemoryClient
 
 
 @given(st.text(min_size=1, max_size=1500), st.integers(min_value=1, max_value=100))
@@ -131,7 +131,7 @@ class PassageEmbedder:
 
 @pytest.mark.usefixtures("embedding_generation")
 async def test_dense_only_tail_retrieval_and_document_grouping(document_store, sample_text):
-    client = AsyncQdrantClient(":memory:")
+    client = MemoryClient()
     await client.create_collection(
         "coverage",
         vectors_config={"dense": VectorParams(size=2, distance=Distance.COSINE)},
@@ -254,7 +254,7 @@ async def test_source_layout_repair_once_and_missing_original_preservation(
     monkeypatch,
 ):
     storage = QdrantStorage(url="http://isolated.invalid", embedding_dim=2)
-    storage._client = AsyncQdrantClient(":memory:")
+    storage._client = MemoryClient()
     await storage.create_collection("coverage", dense_dim=2)
     vocab = MagicMock()
     vocab.tokenize.return_value = []
@@ -386,15 +386,15 @@ async def test_normal_indexing_bounds_serialized_writes_before_pruning(
     sample_text,
     monkeypatch,
 ):
-    from qdrant_client.models import PointsList
     from vector_core.storage import embedding_migration
+    from vector_core.storage.models import PointsList, encode
 
     from mcp_docs.settings import settings as docs_settings
 
     monkeypatch.setattr(embedding_migration, "_MAX_UPSERT_BYTES", 10_000)
     monkeypatch.setattr(docs_settings, "max_chunk_chars", 3000)
     monkeypatch.setattr(docs_settings, "chunk_overlap_chars", 0)
-    client = AsyncQdrantClient(":memory:")
+    client = MemoryClient()
     storage = QdrantStorage(url="http://isolated.invalid", embedding_dim=2)
     storage._client = client
     await storage.create_collection("coverage", dense_dim=2)
@@ -411,15 +411,7 @@ async def test_normal_indexing_bounds_serialized_writes_before_pruning(
     actual_upsert, actual_delete = client.upsert, client.delete
 
     async def bounded_upsert(collection, points, **kwargs):
-        size = len(
-            PointsList(points=points)
-            .model_dump_json(
-                by_alias=True,
-                exclude_none=True,
-                exclude_unset=True,
-            )
-            .encode()
-        )
+        size = len(encode(PointsList(points=points)))
         assert size <= 10_000
         sizes.append(size)
         operations.append("write")

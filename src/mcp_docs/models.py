@@ -4,7 +4,12 @@ from datetime import datetime
 from enum import Enum
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class _Model(BaseModel):
+    # A CLI process typically needs just one or two of these schemas.
+    model_config = ConfigDict(defer_build=True)
 
 
 class DocumentType(str, Enum):
@@ -118,7 +123,7 @@ def table_coverage(count: int) -> dict:
     }
 
 
-class Document(BaseModel):
+class Document(_Model):
     """
     Registered document with metadata.
 
@@ -165,7 +170,7 @@ class Document(BaseModel):
         )
 
 
-class DocumentSummary(BaseModel):
+class DocumentSummary(_Model):
     """Lightweight document summary for listings."""
 
     model_config = {"use_enum_values": True}
@@ -187,7 +192,7 @@ class DocumentSummary(BaseModel):
         return self.model_dump(mode="json")
 
 
-class DocumentChunk(BaseModel):
+class DocumentChunk(_Model):
     """A chunk of extracted document content for indexing."""
 
     document_id: UUID
@@ -200,7 +205,7 @@ class DocumentChunk(BaseModel):
     char_end: int
 
 
-class DocumentRoot(BaseModel):
+class DocumentRoot(_Model):
     """A root directory for document scanning."""
 
     path: str
@@ -216,7 +221,7 @@ class DocumentRoot(BaseModel):
         return {"id": self.path, **self.model_dump(mode="json")}
 
 
-class ExtractedContent(BaseModel):
+class ExtractedContent(_Model):
     """Result of document content extraction."""
 
     text: str

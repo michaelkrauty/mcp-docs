@@ -9,6 +9,7 @@ the loop thread instead of a worker thread.
 import asyncio
 import threading
 from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -152,7 +153,7 @@ async def test_index_document_tool_does_not_publish_text_from_a_changed_source(
     change, document_store, sample_text, monkeypatch
 ):
     indexer, document, storage, _ = prepared(document_store, sample_text, monkeypatch)
-    before = {point_id: point.model_copy(deep=True) for point_id, point in storage.points.items()}
+    before = {point_id: deepcopy(point) for point_id, point in storage.points.items()}
 
     def mutate():
         if change == "deleted":

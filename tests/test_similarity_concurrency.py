@@ -6,12 +6,12 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
-from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import Distance, SparseVector, SparseVectorParams, VectorParams
 from vector_core import HybridSearcher
 from vector_core.storage.embedding_fragments import fragment_point
 
 from mcp_docs.search.engine import DocumentSearchEngine
+from tests.memory import MemoryClient
 
 
 def source_points(start, count):
@@ -179,7 +179,7 @@ async def test_real_fragment_hit_offsets_are_composed_once_from_nonzero_parent()
     child = points[1].payload
     assert child["char_start"] == parent_start + 7
     assert child["char_end"] == len(original)
-    client = AsyncQdrantClient(":memory:")
+    client = MemoryClient()
     storage = MagicMock()
     storage.get_client = AsyncMock(return_value=client)
     storage._get_client = AsyncMock(return_value=client)
