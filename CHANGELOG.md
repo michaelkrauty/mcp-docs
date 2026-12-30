@@ -1,8 +1,16 @@
 # Changelog
 
-## [Unreleased]
+## [3.5.0] - 2026-12-30
 
-- Document commands use vector-core's lightweight Qdrant REST client. Status checks no longer load document extractors, and model schemas are built only when needed. Existing indexes need no rebuild.
+This release uses vector-core 3.0.0. Existing indexes need no rebuild.
+
+### Changed
+
+- Commands start faster, as they no longer load the Python SDK of Qdrant, nor the libraries for extracting text unless they need them. `docs status` takes 0.5 seconds of CPU time instead of 1.8.
+
+### Added
+
+- `document_priority` in an embedding profile, or `VECTOR_EMBEDDING_DOCUMENT_PRIORITY`, sends a priority with the embedding requests for documents, so that a server that supports it can answer searches first.
 
 ## [3.4.0] - 2026-12-30
 
