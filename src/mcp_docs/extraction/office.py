@@ -1,12 +1,16 @@
 """Text and metadata extraction for Office documents."""
 
 import logging
+from collections.abc import Callable
 from contextlib import closing
+from functools import partial
 from pathlib import Path
+from typing import Any
 from zipfile import is_zipfile
 
 from mcp_docs.extraction.markitdown_extractor import extract_text_markitdown
-from mcp_docs.extraction.text import _markdown_table, extract_rtf
+from mcp_docs.extraction.tables import render_table
+from mcp_docs.extraction.text import extract_rtf
 from mcp_docs.models import ExtractedContent, ExtractionError
 
 logger = logging.getLogger(__name__)
@@ -301,23 +305,94 @@ def extract_ppt(path: Path) -> ExtractedContent:
         ) from e
 
 
-def _xlsx_to_markdown(path: Path) -> str:
+def _sheet_rows(sheet: Any, visit: Callable[[list[str]], None]) -> None:
+    for cells in sheet.values:
+        row = ["" if value is None else str(value) for value in cells]
+        while row and not row[-1]:  # Cells with only formatting are stored too.
+            row.pop()
+        visit(row)
+
+
+def _xlsx_to_markdown(path: Path) -> tuple[str, int]:
     """Read stored cell values without inferring numbers or nulls from text."""
     from openpyxl import load_workbook
 
     sheets = []
+    profiles = 0
     with closing(load_workbook(path, read_only=True, data_only=True, keep_links=False)) as book:
         for sheet in book.worksheets:
-            # Ignore stale dimensions and let the table renderer pad ragged rows.
             sheet.reset_dimensions()
-            rows = []
-            for values in sheet.values:
-                row = ["" if value is None else str(value) for value in values]
-                while row and not row[-1]:  # Cells with only formatting are stored too.
-                    row.pop()
-                rows.append(row)
-            sheets.append(f"## {sheet.title}\n{_markdown_table(rows)}".rstrip())
-    return "\n\n".join(sheets)
+            text, profiled = render_table(path, partial(_sheet_rows, sheet), sheet.title)
+            profiles += profiled
+            sheets.append(f"## {sheet.title}\n{text}".rstrip())
+    return "\n\n".join(sheets), profiles
+
+
+def _xls_rows(book: Any, index: int, visit: Callable[[list[str]], None]) -> None:
+    """Consume BIFF cell records before xlrd builds its in-memory cell matrix."""
+    import xlrd
+    from xlrd.biffh import XL_WORKSHEET
+    from xlrd.sheet import Sheet
+
+    if not book.on_demand:  # xlrd reads pre-BIFF5 sheets at open time.
+        sheet = book.sheet_by_index(index)
+        for i in range(sheet.nrows):
+            visit([str(value) for value in sheet.row_values(i)])
+        return
+
+    # Mirror Book.get_sheet, but give this sheet a row sink instead of the
+    # default put_cell. Never change the reader class or other open books.
+    book._position = book._sh_abs_posn[index]
+    book.getbof(XL_WORKSHEET)
+    sheet = Sheet(book, book._position, book.sheet_names()[index], index)
+    row: list[str] = []
+    current = 0
+
+    def cell(r: int, c: int, kind: int | None, value: Any, xf: int) -> None:
+        nonlocal row, current
+        while current < r:
+            visit(row)
+            current += 1
+            row = []
+        if kind is None:
+            kind = sheet._xf_index_to_xl_type_map[xf]
+        if kind == xlrd.XL_CELL_DATE:
+            value = xlrd.xldate_as_datetime(value, book.datemode)
+        elif kind == xlrd.XL_CELL_NUMBER and value.is_integer():
+            value = int(value)
+        row.extend([""] * (c + 1 - len(row)))
+        row[c] = str(value)
+
+    sheet.put_cell = cell
+    sheet.read(book)
+    visit(row)
+
+
+def _xls_to_markdown(path: Path) -> tuple[str, int]:
+    import xlrd
+
+    sheets = []
+    profiles = 0
+    with xlrd.open_workbook(str(path), on_demand=True) as book:
+
+        def legacy(index: int) -> str:
+            # Same conversion as MarkItDown's XLS converter, one small sheet at a time.
+            import pandas as pd
+            from markitdown.converters import HtmlConverter
+
+            frame = pd.ExcelFile(book, engine="xlrd").parse(index)
+            if book.on_demand:
+                book.unload_sheet(index)
+            html = frame.to_html(index=False)
+            return str(HtmlConverter().convert_string(html).markdown.strip())
+
+        for i, name in enumerate(book.sheet_names()):
+            text, profiled = render_table(
+                path, partial(_xls_rows, book, i), name, partial(legacy, i)
+            )
+            profiles += profiled
+            sheets.append(f"## {name}\n{text}".rstrip())
+    return "\n\n".join(sheets), profiles
 
 
 def extract_xlsx(path: Path) -> ExtractedContent:
@@ -334,18 +409,21 @@ def extract_xlsx(path: Path) -> ExtractedContent:
         ExtractionError: If extraction fails
     """
     try:
+        profiles = 0
         # MarkItDown detects other formats, such as CSV, behind a wrong suffix.
-        if path.suffix.lower() == ".xls" or not is_zipfile(path):
+        if _is_ole2(path):
+            text, profiles = _xls_to_markdown(path)
+        elif not is_zipfile(path):
             text = extract_text_markitdown(path)
         else:
-            text = _xlsx_to_markdown(path)
+            text, profiles = _xlsx_to_markdown(path)
         word_count = len(text.split()) if text else 0
         return ExtractedContent(
             text=text,
             title=None,
             page_count=None,
             word_count=word_count,
-            metadata={},
+            profiled_tables=profiles,
         )
     except Exception as e:
         raise ExtractionError(f"Failed to extract spreadsheet content: {e}") from e

@@ -11,7 +11,13 @@ from typing import TYPE_CHECKING
 from vector_core.errors import CircuitBreakerOpenError, ErrorCode, error_response
 
 from mcp_docs.errors import error_code, error_message
-from mcp_docs.models import Document, DocumentType, ExtractionStatus, SourceChangedError
+from mcp_docs.models import (
+    Document,
+    DocumentType,
+    ExtractionStatus,
+    SourceChangedError,
+    table_coverage,
+)
 from mcp_docs.ops._common import DEFAULT_DEPS, Deps, is_error, resolve_document
 from mcp_docs.settings import settings
 
@@ -130,12 +136,16 @@ async def index_document(document_id: str, *, deps: Deps = DEFAULT_DEPS) -> dict
             expected_content_hash=document.content_hash,
             verify_source=True,
             mark_indexed=not required,
+            profiled_tables=extracted.profiled_tables
+            if document.doc_type in {DocumentType.CSV, DocumentType.XLSX}
+            else None,
         )
 
         result = {
             "success": True,
             "document_id": str(uuid),
             "points_indexed": points,
+            **table_coverage(extracted.profiled_tables),
             "status": "indexed",
         }
         if visual:
@@ -345,6 +355,7 @@ async def _status(deps: Deps, storage: "QdrantStorage") -> dict:
         "deleted_documents": store.count() - present,
         "queue": queue,
         "visuals": store.count_visuals(),
+        **table_coverage(store.count_profiled_tables()),
     }
     try:
         unindexed = await _list_unindexed(storage, store.list_indexed())

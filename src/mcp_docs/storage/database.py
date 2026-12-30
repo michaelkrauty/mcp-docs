@@ -148,6 +148,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
                 size_bytes INTEGER NOT NULL,
                 page_count INTEGER,
                 word_count INTEGER,
+                profiled_tables INTEGER NOT NULL DEFAULT 0,
                 document_root TEXT,
                 status TEXT NOT NULL DEFAULT 'active',
                 extraction_status TEXT NOT NULL DEFAULT 'queued',
@@ -205,19 +206,19 @@ class DocumentStore(ThreadSafeSQLiteStore):
             )
         """)
 
-        def needs_migration() -> bool:
-            columns = conn.execute("PRAGMA table_info(document_visuals)")
-            return not any(row[1] == "content_hash" for row in columns)
+        def missing(table: str, column: str) -> bool:
+            return not any(row[1] == column for row in conn.execute(f"PRAGMA table_info({table})"))
 
         # Concurrent openers of an older registry must not both migrate it.
-        if needs_migration():
-            with conn:
-                conn.execute("BEGIN IMMEDIATE")
-                if needs_migration():
-                    conn.execute(
-                        "ALTER TABLE document_visuals ADD COLUMN content_hash "
-                        "TEXT NOT NULL DEFAULT ''"
-                    )
+        for table, column, definition in (
+            ("document_visuals", "content_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("documents", "profiled_tables", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if missing(table, column):
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    if missing(table, column):
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
         # Indexes
         conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(content_hash)")
@@ -348,7 +349,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
             SELECT id, content_hash, path, filename, doc_type, title,
                    size_bytes, page_count, word_count, document_root,
                    status, extraction_status, extraction_error,
-                   indexed_at, last_verified, created_at
+                   indexed_at, last_verified, created_at, profiled_tables
             FROM documents WHERE {condition}
             """,
             params,
@@ -453,7 +454,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
             params.append(filename)
 
         if content_hash is not None:
-            updates.append("content_hash = ?")
+            updates.append("content_hash = ?, profiled_tables = 0")
             params.append(content_hash)
 
         if is_set(document_root):
@@ -641,6 +642,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
             attempt,
             ("content_hash", "path"),
             content_hash=content_hash,
+            profiled_tables=0,
             size_bytes=size_bytes,
         )
 
@@ -656,6 +658,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
             title=content.title,
             page_count=content.page_count,
             word_count=content.word_count,
+            profiled_tables=content.profiled_tables,
         )
 
     def complete_indexing(self, document: Document, attempt: str) -> Document:
@@ -705,13 +708,14 @@ class DocumentStore(ThreadSafeSQLiteStore):
             cursor = conn.execute(
                 "UPDATE documents SET extraction_status = 'indexed', extraction_error = NULL, "
                 "title = COALESCE(?, title), page_count = COALESCE(?, page_count), "
-                "word_count = COALESCE(?, word_count), indexed_at = ? "
+                "word_count = COALESCE(?, word_count), profiled_tables = ?, indexed_at = ? "
                 "WHERE id = ? AND content_hash = ? AND status != 'deleted' "
                 "AND extraction_status IN ('extracted', 'indexed')",
                 (
                     document.title,
                     document.page_count,
                     document.word_count,
+                    document.profiled_tables,
                     datetime.now(UTC).isoformat(),
                     str(document.id),
                     document.content_hash,
@@ -1179,6 +1183,7 @@ class DocumentStore(ThreadSafeSQLiteStore):
             indexed_at=datetime.fromisoformat(row[13]),
             last_verified=datetime.fromisoformat(row[14]) if row[14] else None,
             created_at=datetime.fromisoformat(row[15]),
+            profiled_tables=row[16],
             tags=tags,
         )
 
@@ -1323,6 +1328,13 @@ class DocumentStore(ThreadSafeSQLiteStore):
             "GROUP BY extraction_status"
         )
         return dict(rows)
+
+    def count_profiled_tables(self) -> int:
+        row = self._get_conn().execute(
+            "SELECT SUM(profiled_tables) FROM documents "
+            "WHERE status != 'deleted' AND extraction_status = 'indexed'"
+        ).fetchone()
+        return int(row[0] or 0)
 
     def list_indexed(self) -> dict[str, bool]:
         """Whether each document that should be in the index has text, by ID, the latest first."""

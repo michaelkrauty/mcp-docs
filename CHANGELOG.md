@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- CSV files and Excel sheets over `DOCS_TABLE_MAX_CHARS` (default 1,000,000) are indexed by a searchable profile with column statistics and sample rows. Indexing results, `docs show` and `docs status` report limited coverage. Already indexed files need no reindex.
+
 ## [3.3.1] - 2026-12-29
 
 No reindex is required.

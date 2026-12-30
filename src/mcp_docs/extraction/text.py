@@ -4,6 +4,7 @@ import csv
 import io
 import logging
 import posixpath
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from xml.etree.ElementTree import Element
@@ -14,6 +15,7 @@ from charset_normalizer.utils import is_multi_byte_encoding
 from striprtf.striprtf import rtf_to_text
 
 from mcp_docs.extraction.markitdown_extractor import extract_text_markitdown
+from mcp_docs.extraction.tables import markdown, render_table
 from mcp_docs.models import ExtractedContent, ExtractionError
 
 logger = logging.getLogger(__name__)
@@ -29,59 +31,49 @@ logger = logging.getLogger(__name__)
 _TEXT_ENCODINGS = ("utf-8-sig", "utf-8", "cp1252", "latin-1")
 
 
-def _read_text_with_encoding_fallback(path: Path) -> str:
-    """Read a text file robustly, regardless of encoding or locale.
-
-    A UTF-16/UTF-32 byte-order mark is honored first: those encodings (e.g.
-    Excel "Unicode Text" CSV exports) interleave NUL bytes that latin-1 below
-    would happily decode into gibberish, since latin-1 never raises. After that
-    the encodings in ``_TEXT_ENCODINGS`` are tried in order, with a lossy UTF-8
-    decode only as a last resort so extraction never hard-fails on encoding.
-    """
-    data = path.read_bytes()
-    # Check 4-byte UTF-32 BOMs before the 2-byte UTF-16 ones (a UTF-32LE BOM
-    # starts with the UTF-16LE BOM).
-    for bom, encoding in (
-        (b"\xff\xfe\x00\x00", "utf-32"),
-        (b"\x00\x00\xfe\xff", "utf-32"),
-        (b"\xff\xfe", "utf-16"),
-        (b"\xfe\xff", "utf-16"),
-    ):
-        if data.startswith(bom):
-            try:
-                return data.decode(encoding)
-            except UnicodeDecodeError:
+def _encodings(path: Path) -> Iterator[str]:
+    """Honor a BOM, then try BOM-less UTF-16 before the single-byte fallbacks."""
+    with path.open("rb") as stream:
+        prefix = stream.read(4)
+        for bom, encoding in (
+            (b"\xff\xfe\x00\x00", "utf-32"),
+            (b"\x00\x00\xfe\xff", "utf-32"),
+            (b"\xff\xfe", "utf-16"),
+            (b"\xfe\xff", "utf-16"),
+        ):
+            if prefix.startswith(bom):
+                yield encoding
                 break
-    # BOM-less UTF-16 (e.g. some Windows exports): a high density of NUL bytes
-    # is the signature — Latin/ASCII text in UTF-16 is ~half NULs. UTF-8 below
-    # would otherwise "succeed" (NUL is valid UTF-8) and return a string riddled
-    # with embedded NULs. Pick the endianness from NUL position (UTF-16LE
-    # Latin/ASCII has NULs at odd indices, UTF-16BE at even) and require a clean
-    # (NUL-free) decode, so UTF-16BE input is not mis-accepted as mojibake'd
-    # UTF-16LE. Limitation: BOM-less UTF-16 that is *predominantly* non-Latin
-    # (e.g. CJK) has few NUL bytes and falls below this threshold, so it is read
-    # via the single-byte fallback (best-effort) — there is no reliable
-    # deterministic signal for it, and heuristic detection misreads the far more
-    # common short Western files. Such files do not occur in this corpus.
-    if data and data.count(0) / len(data) > 0.25:
-        nul_odd = sum(1 for i in range(1, len(data), 2) if data[i] == 0)
-        nul_even = sum(1 for i in range(0, len(data), 2) if data[i] == 0)
-        candidates = (
-            ("utf-16-le", "utf-16-be") if nul_odd >= nul_even else ("utf-16-be", "utf-16-le")
-        )
-        for encoding in candidates:
-            try:
-                decoded = data.decode(encoding)
-            except UnicodeDecodeError:
-                continue
-            if "\x00" not in decoded:
-                return decoded
-    for encoding in _TEXT_ENCODINGS:
+        # Count NULs across the whole input, not just an ASCII-looking prefix.
+        stream.seek(0)
+        even = odd = size = 0
+        while block := stream.read(65536):
+            size += len(block)
+            if b"\0" in block:
+                even += block[::2].count(0)
+                odd += block[1::2].count(0)
+    if even + odd > size / 4:
+        yield from (("utf-16-le", "utf-16-be") if odd >= even else ("utf-16-be", "utf-16-le"))
+    yield from _TEXT_ENCODINGS
+
+
+def _encoding(path: Path) -> str:
+    for encoding in _encodings(path):
         try:
-            return data.decode(encoding)
+            with path.open(encoding=encoding, newline="") as stream:
+                while block := stream.read(65536):
+                    if encoding.startswith("utf-16-") and "\0" in block:
+                        break
+                else:
+                    return encoding
         except UnicodeDecodeError:
             continue
-    return data.decode("utf-8", errors="replace")
+    return "latin-1"
+
+
+def _read_text_with_encoding_fallback(path: Path) -> str:
+    with path.open(encoding=_encoding(path), newline="") as stream:
+        return stream.read()
 
 
 def _widen_csv_field_limit(needed: int) -> None:
@@ -90,7 +82,7 @@ def _widen_csv_field_limit(needed: int) -> None:
     ``csv.reader`` rejects a single field larger than ``field_size_limit`` (128
     KB by default) with ``csv.Error``. A CSV cell can legitimately be much
     larger (an embedded JSON blob, a long free-text field), so allow up to the
-    length of the already-in-memory input. The requested value is halved on
+    size of the input. The requested value is halved on
     ``OverflowError`` so it stays within the platform C long. Idempotent and
     cheap: a no-op when the current limit already suffices.
     """
@@ -116,29 +108,7 @@ def _csv_to_markdown_table(raw: str) -> str:
     # newlines embedded in quoted fields, instead of StringIO pre-translating
     # them (CR-only input otherwise raises "new-line character seen in
     # unquoted field").
-    return _markdown_table(list(csv.reader(io.StringIO(raw, newline=""))))
-
-
-def _markdown_table(rows: list[list[str]]) -> str:
-    """Render a table with the first row as headers, padding ragged rows."""
-    # Drop trailing fully-blank rows (common trailing-newline artifact).
-    while rows and not any(cell.strip() for cell in rows[-1]):
-        rows.pop()
-    if not rows:
-        return ""
-
-    width = max(len(row) for row in rows)
-
-    def _cell(value: str) -> str:
-        return value.replace("|", "\\|").replace("\r", " ").replace("\n", " ").strip()
-
-    def _row(cells: list[str]) -> str:
-        padded = list(cells) + [""] * (width - len(cells))
-        return "| " + " | ".join(_cell(c) for c in padded) + " |"
-
-    lines = [_row(rows[0]), "| " + " | ".join(["---"] * width) + " |"]
-    lines.extend(_row(row) for row in rows[1:])
-    return "\n".join(lines)
+    return markdown(list(csv.reader(io.StringIO(raw, newline=""))))
 
 
 def _read_plain_text(path: Path) -> str:
@@ -351,15 +321,22 @@ def extract_csv(path: Path) -> ExtractedContent:
         ExtractionError: If extraction fails
     """
     try:
-        raw = _read_text_with_encoding_fallback(path)
-        text = _csv_to_markdown_table(raw)
+        _widen_csv_field_limit(path.stat().st_size)
+        encoding = _encoding(path)
+
+        def rows(visit: Callable[[list[str]], None]) -> None:
+            with path.open(encoding=encoding, newline="") as stream:
+                for row in csv.reader(stream):
+                    visit(row)
+
+        text, profiled = render_table(path, rows)
         word_count = len(text.split()) if text else 0
         return ExtractedContent(
             text=text,
             title=None,
             page_count=None,
             word_count=word_count,
-            metadata={},
+            profiled_tables=int(profiled),
         )
     except Exception as e:
         raise ExtractionError(f"Failed to extract CSV content: {e}") from e

@@ -108,6 +108,16 @@ class SourceChangedError(ExtractionError):
     """A document's source or registration changed while it was being indexed."""
 
 
+def table_coverage(count: int) -> dict:
+    if not count:
+        return {}
+    return {
+        "profiled_tables": count,
+        "coverage": "Large tables are searchable by profile and sample rows only; "
+        "open the original file for all rows.",
+    }
+
+
 class Document(BaseModel):
     """
     Registered document with metadata.
@@ -127,6 +137,7 @@ class Document(BaseModel):
     size_bytes: int
     page_count: int | None
     word_count: int | None
+    profiled_tables: int = 0
     tags: list[str]
     document_root: str | None  # Root path this was scanned from
     status: DocumentStatus
@@ -149,7 +160,9 @@ class Document(BaseModel):
 
     def to_dict(self) -> dict:
         """Convert to dictionary for serialization (backward compatibility)."""
-        return self.model_dump(mode="json")
+        return self.model_dump(mode="json", exclude={"profiled_tables"}) | table_coverage(
+            self.profiled_tables
+        )
 
 
 class DocumentSummary(BaseModel):
@@ -210,6 +223,7 @@ class ExtractedContent(BaseModel):
     title: str | None
     page_count: int | None
     word_count: int
+    profiled_tables: int = 0
     metadata: dict = Field(default_factory=dict)
     # How the text was obtained, when it matters to visual indexing:
     # "text", "ocr", "visual_only", "empty" or "image". Empty means unknown.

@@ -1187,3 +1187,43 @@ def test_index_follows_the_files(steps) -> None:
             asyncio.run(run(world))
         finally:
             world.store.close()
+
+
+@pytest.mark.parametrize("route", ["single", "all", "scan", "server"])
+async def test_unfinished_table_replaces_old_full_text(world, monkeypatch, route):
+    from mcp_docs.settings import settings as config
+
+    path = world.write("sales.csv", "Region,Amount\n" + "West,1\n" * 200)
+    doc_id = UUID((await world.register(path.name))["id"])
+    await world.process()
+    original = world.index()
+    assert next(iter(original)).count("West") == 200
+    monkeypatch.setattr(config, "table_max_chars", 100)
+    await world.scan()
+    assert world.processor.queue.empty() and world.index() == original
+    # An interrupted publication left the previous full text in the index.
+    world.store.mark_unindexed(doc_id)
+    # Even if a registry retains the extraction, recovery must read the file.
+    with world.store._get_conn() as conn:
+        conn.execute("ALTER TABLE documents ADD COLUMN extracted_text TEXT")
+        conn.execute("UPDATE documents SET extracted_text = ?", (next(iter(original)),))
+    if route == "single":
+        result = await indexing.index_document(str(doc_id), deps=world.deps)
+        assert result["profiled_tables"] == 1
+    elif route == "all":
+        monkeypatch.setattr(world.indexer, "supports_images", AsyncMock(return_value=False))
+        result = await indexing.index_all_documents(deps=world.deps)
+        assert result["profiled_tables"] == 1
+    else:
+        if route == "scan":
+            await world.scan()
+        else:
+            await world.processor.recover()
+        await world.process()
+    assert "West (200)" in next(iter(world.index()))
+    shown = await documents.get_document(str(doc_id), deps=world.deps)
+    assert shown["profiled_tables"] == world.store.count_profiled_tables() == 1
+    assert "sample rows" in shown["coverage"]
+    monkeypatch.setattr(config, "table_max_chars", 10000)
+    await indexing.index_document(str(doc_id), deps=world.deps)
+    assert world.store.count_profiled_tables() == 0 and world.index() == original
