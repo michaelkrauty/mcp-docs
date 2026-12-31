@@ -1002,7 +1002,7 @@ wheels = [
 
 [[package]]
 name = "mcp-docs"
-version = "3.6.0"
+version = "3.7.0"
 source = { editable = "." }
 dependencies = [
     { name = "charset-normalizer" },
@@ -1063,7 +1063,7 @@ requires-dist = [
     { name = "pydantic-settings", specifier = "~=2.0" },
     { name = "pypdf", specifier = "~=5.0" },
     { name = "pypdfium2", specifier = ">=5.6,<6" },
-    { name = "python-docx", specifier = "~=1.0" },
+    { name = "python-docx", specifier = "~=1.2" },
     { name = "python-pptx", specifier = "~=1.0" },
     { name = "striprtf", specifier = "~=0.0.26" },
     { name = "vector-core", git = "https://github.com/michaelkrauty/vector-core?tag=v3.0.2" },

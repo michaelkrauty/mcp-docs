@@ -267,6 +267,58 @@ def test_unknown_type_keeps_content_conversion(
     assert path.read_bytes() == raw
 
 
+def test_word_file_with_headers_and_comments(temp_dir: Path) -> None:
+    from docx import Document
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+    from docx.shared import Inches
+
+    document = Document()
+    run = document.add_paragraph("The price is ").add_run("100 dollars")
+    document.add_comment(run, text="Is that right?\n\nI doubt it.", author="Jane Roe")
+    document.add_comment(run, text="", author="Nobody")
+    first = document.sections[0]
+    first.header.paragraphs[0].text = "Draft 7"
+    first.header._element.append(
+        parse_xml(
+            f"<w:p {nsdecls('w')}><w:r><w:t>Sent</w:t><w:tab/><w:t>by</w:t></w:r>"
+            "<w:r><w:pict><w:txbxContent><w:p><w:r><w:t>In a box</w:t></w:r></w:p>"
+            "</w:txbxContent></w:pict></w:r><w:ins><w:r><w:t> mail</w:t></w:r></w:ins>"
+            "<w:del><w:r><w:delText> or fax</w:delText></w:r></w:del></w:p>"
+        )
+    )
+    cell = first.footer.add_table(1, 2, Inches(4)).rows[0].cells[1]
+    cell.text = "Reference 4711"
+    first.first_page_header.paragraphs[0].text = "Not in use"
+    first.even_page_footer.paragraphs[0].text = "Not in use either"
+    second = document.add_section()
+    second.header.paragraphs[0].text = "Draft 7"
+    second.different_first_page_header_footer = True
+    second.first_page_header.paragraphs[0].text = "Confidential"
+    path = temp_dir / "offer.docx"
+    document.save(str(path))
+    content = extract_content(path)
+    assert content.text.split("\n\n") == [
+        "The price is 100 dollars",
+        "Draft 7",
+        "Sent\tby mail",
+        "In a box",
+        "Reference 4711",
+        "Confidential",
+        "Jane Roe: Is that right?\nI doubt it.",
+    ]
+    document.settings.odd_and_even_pages_header_footer = True
+    document.save(str(path))
+    assert "Not in use either" in extract_content(path).text
+
+
+def test_word_file_with_damaged_comments_keeps_its_text(
+    sample_docx: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("docx.document.Document.comments", property(lambda self: 1 / 0))
+    assert "test paragraph" in extract_content(sample_docx).text
+
+
 def test_pdf_text_is_that_of_markitdown_without_type_detection(
     temp_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

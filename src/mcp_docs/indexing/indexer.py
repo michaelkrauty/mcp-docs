@@ -80,6 +80,7 @@ from mcp_docs.storage.database import DocumentStore, DocumentVisual
 logger = logging.getLogger(__name__)
 
 SOURCE_LAYOUT_VERSION = 2
+WORD_LAYOUT_VERSION = 3  # Includes headers, footers and comments.
 # Someone may be waiting for a single document, or for the collection lock while
 # its summary is refreshed, so writing one gives up on an unavailable embedding
 # service after this many seconds. index_all() keeps the longer default, to
@@ -87,6 +88,10 @@ SOURCE_LAYOUT_VERSION = 2
 SINGLE_WRITE_RETRY_TIMEOUT = 30.0
 NO_SPARSE = SparseVector(indices=[], values=[])
 VISUAL_FILTER = FieldCondition(key="modality", match=MatchValue(value="visual"))
+
+
+def _source_layout(document: Document) -> int:
+    return WORD_LAYOUT_VERSION if document.doc_type == DocumentType.DOCX else SOURCE_LAYOUT_VERSION
 
 
 def _unavailable(document: Document) -> dict[str, str]:
@@ -387,6 +392,8 @@ class DocumentIndexer(EmbeddingCollection):
         verify_source: bool = False,
         mark_indexed: bool = True,
         profiled_tables: int | None = None,
+        word_count: int | None = None,
+        page_count: int | None = None,
         page_starts: list[int] | None = None,
         unread_pages: Sequence[int] = (),
         indexed_at: datetime | None = None,
@@ -405,6 +412,9 @@ class DocumentIndexer(EmbeddingCollection):
                 checked under the write lock.
             verify_source: Whether the file on disk must match it, too
             mark_indexed: Leave false when publishing required visuals next.
+            profiled_tables: Number of tables indexed by profile rather than in full
+            word_count: Word count from extraction, if known
+            page_count: Physical page count from extraction, if known
             page_starts: Where each page begins in ``content``, if it has pages
             unread_pages: Pages of a scan that OCR could not read for ``content``
             indexed_at: When the registration last changed, if ``content`` depends on that
@@ -448,7 +458,12 @@ class DocumentIndexer(EmbeddingCollection):
             if mark_indexed:
                 if profiled_tables is not None:
                     current.profiled_tables = profiled_tables
+                if word_count is not None:
+                    current.word_count = word_count
+                elif profiled_tables is not None:
                     current.word_count = len(content.split())
+                if page_count is not None:
+                    current.page_count = page_count
                 self.document_store.mark_indexed(current)
         logger.info(f"Indexed document {document_id}: {len(points)} points")
 
@@ -874,7 +889,7 @@ class DocumentIndexer(EmbeddingCollection):
         elif doc.doc_type in {DocumentType.CSV, DocumentType.XLSX}:
             doc.word_count = extracted.word_count
             doc.profiled_tables = extracted.profiled_tables
-        elif doc.doc_type in {DocumentType.TXT, DocumentType.MD}:
+        elif doc.doc_type in {DocumentType.TXT, DocumentType.MD, DocumentType.DOCX}:
             doc.word_count = extracted.word_count
             if doc.doc_type == DocumentType.MD and not doc.title:
                 doc.title = extracted.title
@@ -961,7 +976,7 @@ class DocumentIndexer(EmbeddingCollection):
                 document=document,
                 content=summary,
                 embedding=[],
-                source_layout=SOURCE_LAYOUT_VERSION,
+                source_layout=_source_layout(document),
             )
         ]
 
@@ -977,7 +992,7 @@ class DocumentIndexer(EmbeddingCollection):
                     section_title=chunk.section_title,
                     char_start=chunk.char_start,
                     char_end=chunk.char_end,
-                    source_layout=SOURCE_LAYOUT_VERSION,
+                    source_layout=_source_layout(document),
                 )
             )
         for point in canonical:
@@ -1030,7 +1045,7 @@ class DocumentIndexer(EmbeddingCollection):
             "doc_type": document.doc_type,  # Already string due to use_enum_values=True
             "title": document.title,
             "tags": document.tags,
-            "doc_hash": self._doc_hash(document),
+            "doc_hash": self._doc_hash(document, source_layout),
             "indexed_at": datetime.now(UTC).isoformat(),
         }
 
@@ -1056,7 +1071,7 @@ class DocumentIndexer(EmbeddingCollection):
             parts.append(f"Tags: {', '.join(document.tags)}")
         return " | ".join(parts)
 
-    def _doc_hash(self, document: Document) -> str:
+    def _doc_hash(self, document: Document, source_layout: int | None = None) -> str:
         """
         Generate truncated hash for incremental indexing cache key.
 
@@ -1068,8 +1083,10 @@ class DocumentIndexer(EmbeddingCollection):
         3. 64 bits provides sufficient collision resistance for ~10K documents
            (birthday paradox: sqrt(2^64) = 4B collisions before ~50% probability)
         """
+        # A tag change or rename replaces only the summary, not the body it describes.
+        layout = _source_layout(document) if source_layout is None else source_layout
         content = (
-            f"{SOURCE_LAYOUT_VERSION}:{document.id}:{document.content_hash}:"
+            f"{layout}:{document.id}:{document.content_hash}:"
             f"{document.title or ''}:{','.join(document.tags)}"
         )
         if document.doc_type in {DocumentType.TXT, DocumentType.MD}:
@@ -1085,7 +1102,10 @@ class DocumentIndexer(EmbeddingCollection):
         assert self.storage is not None
         conditions = [
             FieldCondition(key="type", match=MatchValue(value="document")),
-            FieldCondition(key="source_layout", match=MatchValue(value=SOURCE_LAYOUT_VERSION)),
+            FieldCondition(
+                key="source_layout",
+                match=MatchAny(any=[SOURCE_LAYOUT_VERSION, WORD_LAYOUT_VERSION]),
+            ),
         ]
         if document_id is not None:
             conditions.append(
