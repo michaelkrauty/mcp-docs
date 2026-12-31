@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 from vector_core.embeddings.media import MediaStore, NormalizedImage, normalize_image
 
 from mcp_docs.extraction.ocr import _page_runs, _pdf2image
-from mcp_docs.extraction.pdf import pdf_pages
+from mcp_docs.extraction.pdf import MIN_WORDS_PER_PAGE, pdf_pages
 from mcp_docs.models import Document, DocumentType
 from mcp_docs.settings import settings
 
@@ -28,7 +28,6 @@ logger = logging.getLogger(__name__)
 # Extraction methods that mean the PDF has no usable text layer.
 SCANNED_METHODS = frozenset({"ocr", "visual_only", "empty"})
 # Below this many words per page a PDF is mostly pictures.
-MIN_WORDS_PER_PAGE = 10
 RENDER_BATCH_PAGES = 20
 
 

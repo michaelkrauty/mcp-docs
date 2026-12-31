@@ -1066,10 +1066,10 @@ requires-dist = [
     { name = "python-docx", specifier = "~=1.0" },
     { name = "python-pptx", specifier = "~=1.0" },
     { name = "striprtf", specifier = "~=0.0.26" },
-    { name = "vector-core", git = "https://github.com/michaelkrauty/vector-core?tag=v3.0.1" },
-    { name = "vector-core", extras = ["media"], marker = "extra == 'media'", git = "https://github.com/michaelkrauty/vector-core?tag=v3.0.1" },
-    { name = "vector-core", extras = ["media"], marker = "extra == 'ocr'", git = "https://github.com/michaelkrauty/vector-core?tag=v3.0.1" },
-    { name = "vector-core", extras = ["tokenizer"], marker = "extra == 'tokenizer'", git = "https://github.com/michaelkrauty/vector-core?tag=v3.0.1" },
+    { name = "vector-core", git = "https://github.com/michaelkrauty/vector-core?tag=v3.0.2" },
+    { name = "vector-core", extras = ["media"], marker = "extra == 'media'", git = "https://github.com/michaelkrauty/vector-core?tag=v3.0.2" },
+    { name = "vector-core", extras = ["media"], marker = "extra == 'ocr'", git = "https://github.com/michaelkrauty/vector-core?tag=v3.0.2" },
+    { name = "vector-core", extras = ["tokenizer"], marker = "extra == 'tokenizer'", git = "https://github.com/michaelkrauty/vector-core?tag=v3.0.2" },
 ]
 provides-extras = ["tokenizer", "ocr", "media"]
 
@@ -2299,8 +2299,8 @@ wheels = [
 
 [[package]]
 name = "vector-core"
-version = "3.0.1"
-source = { git = "https://github.com/michaelkrauty/vector-core?tag=v3.0.1#8337d8f3e293f0fe03e5413c136748d1f0e1a429" }
+version = "3.0.2"
+source = { git = "https://github.com/michaelkrauty/vector-core?tag=v3.0.2#57f75ef1b1b5ae33ffedb6f1e70acccb8b4d0a46" }
 dependencies = [
     { name = "httpx" },
     { name = "pathspec" },

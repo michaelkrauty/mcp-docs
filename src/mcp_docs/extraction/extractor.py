@@ -12,7 +12,7 @@ from mcp_docs.extraction.office import (
     extract_pptx,
     extract_xlsx,
 )
-from mcp_docs.extraction.pdf import add_entries, extract_pdf
+from mcp_docs.extraction.pdf import add_entries, add_ocr, extract_pdf
 from mcp_docs.extraction.text import (
     extract_csv,
     extract_epub,
@@ -26,10 +26,6 @@ from mcp_docs.models import DocumentType, ExtractedContent, ExtractionError
 from mcp_docs.settings import settings
 
 logger = logging.getLogger(__name__)
-
-# Minimum words per page to consider extraction sufficient.
-# Below this threshold, the PDF is likely scanned/image-based and OCR is attempted.
-_MIN_WORDS_PER_PAGE = 10
 
 
 class ContentExtractor:
@@ -110,14 +106,14 @@ class ContentExtractor:
 
     def _extract_pdf(self, path: Path) -> ExtractedContent:
         """
-        Extract content from PDF with automatic OCR fallback.
+        Extract what is printed on the pages of a PDF, with OCR if it was scanned.
 
         Strategy:
-        1. Try markitdown (pdfplumber + pdfminer) — fast, local, no deps
-        2. If insufficient text extracted, attempt vision LLM OCR, or use what
-           it has read from the file before
-        3. If OCR unavailable/fails, return whatever markitdown got, unless
-           OCR pages are still being retried (IncompleteOCRError propagates)
+        1. Read the text in the file: fast, local, no deps
+        2. If there are few words, attempt vision LLM OCR, or use what it has
+           read from the file before
+        3. If OCR unavailable/fails, return the words there are, unless OCR
+           pages are still being retried (IncompleteOCRError propagates)
 
         Args:
             path: Path to the PDF file
@@ -125,11 +121,9 @@ class ContentExtractor:
         Returns:
             ExtractedContent
         """
-        # 1. Always try markitdown first
+        # 1. Always try the text in the file first
         result = extract_pdf(path)
-
-        # 2. Check if we got enough text
-        if _has_sufficient_text(result):
+        if not result.needs_ocr:
             result.extraction_method = "text"
             return result
 
@@ -143,13 +137,11 @@ class ContentExtractor:
         if visual and settings.scanned_pdf_mode == "visual":
             logger.info(f"Thin text for {path.name}; indexing page images instead of OCR")
             result.extraction_method = "visual_only"
+            result.needs_ocr = False
             return result
 
-        # 3. Insufficient text — likely scanned. Try OCR fallback.
-        logger.info(
-            f"Thin text extraction ({result.word_count} words from "
-            f"{result.page_count} pages) for {path.name}, attempting OCR fallback"
-        )
+        # 2. Insufficient text, likely scanned. Try OCR.
+        logger.info(f"Few words on {result.page_count} pages of {path.name}, attempting OCR")
 
         from mcp_docs.extraction.ocr import (
             _all_pages_failed,
@@ -157,73 +149,54 @@ class ContentExtractor:
             extract_scanned_pdf_sync,
         )
 
-        cached = None if settings.ocr_vision_url else cached_text(path)
-        if not settings.ocr_vision_url and cached is None:
-            if result.word_count > 0:
-                logger.warning(
-                    f"OCR not configured (DOCS_OCR_VISION_URL not set). "
-                    f"Returning thin extraction for {path.name}."
-                )
-                return result
-            if visual:
+        def without_ocr(problem: str) -> ExtractedContent:
+            """The few words there are, or none if page images are indexed."""
+            if not result.text.strip():
+                if not visual:
+                    raise ExtractionError(f"No text could be extracted from {path.name}{problem}")
                 result.extraction_method = "empty"
-                return result
-            raise ExtractionError(
-                f"No text could be extracted from {path.name}. "
-                "The PDF may be scanned/image-based. "
+            return result
+
+        ocr_result = None if settings.ocr_vision_url else cached_text(path)
+        if not settings.ocr_vision_url and ocr_result is None:
+            logger.warning(f"DOCS_OCR_VISION_URL is not set, so OCR cannot read {path.name}")
+            return without_ocr(
+                ". The PDF may be scanned/image-based. "
                 "Set DOCS_OCR_VISION_URL to an OpenAI-compatible vision endpoint "
                 "and install mcp-docs[ocr] to enable OCR for scanned PDFs."
             )
 
         try:
-            ocr_result = cached or extract_scanned_pdf_sync(path)
+            ocr_result = ocr_result or extract_scanned_pdf_sync(path)
         except IncompleteOCRError:
-            # Failed pages will be retried on the next attempt. Returning the
-            # thin markitdown text here would record it as the final content.
+            # Failed pages will be retried on the next attempt. Returning the few
+            # words of the file here would record them as the final content.
             raise
         except Exception as e:
             logger.warning(f"OCR fallback failed for {path.name}: {e}")
-            if result.word_count > 0:
-                return result
-            if visual:
-                result.extraction_method = "empty"
-                return result
-            raise ExtractionError(
-                f"No text could be extracted from {path.name} and OCR fallback failed: {e}. "
+            return without_ocr(
+                f" and OCR fallback failed: {e}. "
                 "The PDF may be scanned/image-based. Check that your vision endpoint "
                 f"({settings.ocr_vision_url}) is running and mcp-docs[ocr] is installed."
-            ) from e
+            )
 
         # Discard an OCR result whose every page failed. Each failed page is a
         # "[OCR failed for page N]" placeholder, so the result's word_count is
-        # non-zero and would otherwise beat a thin markitdown result and be
+        # non-zero and would otherwise beat the few words of the file and be
         # indexed as the document body. OCR ran without error here, so this is a
         # deliberate rejection, not a fallback failure.
         if _all_pages_failed(ocr_result):
             logger.warning(
                 f"OCR failed for every page of {path.name}; discarding placeholder result"
             )
-            if result.word_count > 0:
-                return result
-            if visual:
-                result.extraction_method = "empty"
-                return result
-            raise ExtractionError(
-                f"No text could be extracted from {path.name}: markitdown found "
-                "no usable text and OCR failed for every page. The PDF may be "
+            return without_ocr(
+                ": the file has no usable text and OCR failed for every page. The PDF may be "
                 "scanned/image-based; check that the vision endpoint "
                 f"({settings.ocr_vision_url}) is reachable and mcp-docs[ocr] is installed."
             )
 
         # Only use OCR result if it actually got more content
-        words = len(result.text.split())
-        if ocr_result.word_count > words:
-            logger.info(f"OCR extracted {ocr_result.word_count} words (vs {words} from the file)")
-            ocr_result.extraction_method = "ocr"
-            return ocr_result
-
-        logger.info("OCR didn't improve extraction, using markitdown result")
-        return result
+        return add_ocr(result, ocr_result)
 
 
 def _extract_image(path: Path) -> ExtractedContent:
@@ -249,14 +222,6 @@ def _extract_image(path: Path) -> ExtractedContent:
         metadata={"width": width, "height": height, "mime": mime},
         extraction_method="image",
     )
-
-
-def _has_sufficient_text(result: ExtractedContent) -> bool:
-    """Check if extraction result has enough text to be useful."""
-    if not result.page_count:
-        return bool(result.word_count)
-    words_per_page = result.word_count / result.page_count
-    return words_per_page >= _MIN_WORDS_PER_PAGE
 
 
 def extract_content(path: Path, doc_type: DocumentType | None = None) -> ExtractedContent:

@@ -138,7 +138,9 @@ def test_scanned_pdf_modes(tmp_path, monkeypatch, mode, modalities, expected):
     )
     monkeypatch.setattr(
         "mcp_docs.extraction.extractor.extract_pdf",
-        lambda path: ExtractedContent(text="", title=None, page_count=1, word_count=0),
+        lambda path: ExtractedContent(
+            text="", title=None, page_count=1, word_count=0, needs_ocr=True
+        ),
     )
     path = tmp_path / "scan.pdf"
     path.touch()
@@ -256,7 +258,7 @@ def test_scanned_pdf_ocr_and_visual_selection(mode, store, tmp_path, monkeypatch
     monkeypatch.setattr(visuals, "settings", config)
     monkeypatch.setattr(
         "mcp_docs.extraction.extractor.extract_pdf",
-        lambda _: ExtractedContent(text="", title=None, page_count=1, word_count=0),
+        lambda _: ExtractedContent(text="", title=None, page_count=1, word_count=0, needs_ocr=True),
     )
     ocr = MagicMock(
         return_value=ExtractedContent(text="words " * 20, title=None, page_count=1, word_count=20)

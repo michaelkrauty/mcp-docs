@@ -227,9 +227,11 @@ class ExtractedContent(_Model):
     page_count: int | None
     # Where each page begins in the text of a PDF, or empty if that cannot be told
     page_starts: list[int] | None = None
-    word_count: int  # Of a PDF, those that show whether it was scanned, see extract_pdf()
+    word_count: int  # Without what was entered on a PDF, as a scan can have that, too
     profiled_tables: int = 0
     metadata: dict = Field(default_factory=dict)
+    # Whether a PDF seems to be scanned, but OCR has not read it
+    needs_ocr: bool = False
     # How the text was obtained, when it matters to visual indexing:
     # "text", "ocr", "visual_only", "empty" or "image". Empty means unknown.
     extraction_method: str = ""

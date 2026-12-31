@@ -674,7 +674,7 @@ class TestIndexAllForceRebuild:
                 call_order.append("create")
                 return ["POINT"]
 
-            async def record_replace(_doc_id, _points, _page_starts) -> None:
+            async def record_replace(_document, _points, _page_starts, needs_ocr) -> None:
                 call_order.append("replace")
 
             fake_storage = MagicMock()

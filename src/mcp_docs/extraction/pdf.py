@@ -9,7 +9,7 @@ from collections import Counter
 from collections.abc import Callable, Set
 from contextlib import closing, suppress
 from io import BufferedReader, BytesIO
-from itertools import accumulate, pairwise
+from itertools import accumulate, pairwise, zip_longest
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 TEXT_VERSION = 1  # Raise it to have the text of indexed PDFs completed once more, see update_text()
+MIN_WORDS_PER_PAGE = 10  # A PDF with fewer is likely scanned, and OCR is attempted.
 PAGE_BREAK = "\n\n\f"
 # What pdfminer writes for the letters of a font that does not tell what they are
 UNDECODED = re.compile(r"\(cid:\d+\)")
@@ -43,8 +44,8 @@ def extract_pdf(path: Path) -> ExtractedContent:
         path: Path to the PDF file
 
     Returns:
-        ExtractedContent with text, title, page count, and the number of words that
-        MarkItDown has read, which tells whether the pages are scanned
+        ExtractedContent with text, title, page count, word count, and whether OCR may
+        find more
 
     Raises:
         ExtractionError: If extraction fails
@@ -55,7 +56,9 @@ def extract_pdf(path: Path) -> ExtractedContent:
         reader = PdfReader(path)
         printed = _printed_pages(path)
         text, page_starts = _convert(path, reader, _literals(printed))
-        word_count = len(text.split())
+        page_count = len(pdf_pages(reader))
+        # What only PDFium finds can be a form that the scan was printed on.
+        needs_ocr = len(text.split()) < MIN_WORDS_PER_PAGE * max(1, page_count)
         text, page_starts = _add_printed(text, page_starts, printed)
 
         # Get metadata
@@ -76,9 +79,10 @@ def extract_pdf(path: Path) -> ExtractedContent:
         return ExtractedContent(
             text=text,
             title=title if title else None,
-            page_count=len(pdf_pages(reader)),
+            page_count=page_count,
             page_starts=page_starts,
-            word_count=word_count,
+            word_count=len(text.split()),
+            needs_ocr=needs_ocr,
             metadata=meta,
         )
 
@@ -92,29 +96,47 @@ def add_entries(path: Path, text: str, page_starts: list[int]) -> tuple[str, lis
 
     try:
         entries = [_entries(page) for page in pdf_pages(PdfReader(path))]
+    except OSError:
+        raise
     except Exception as e:
         logger.warning(f"Cannot read what was entered in {path.name}: {e}")
         return text, page_starts
-    if not any(entries):
-        return text, page_starts
-
-    def add(page: str, lines: list[str]) -> str:
-        new = [line for line in lines if line not in page.split("\n")]
-        return "\n\n".join(filter(None, [page, "\n".join(new)]))
-
-    if not page_starts:
-        return add(text, [line for lines in entries for line in lines]), []
-    # OCR can end before the last page.
-    entries += [[]] * (len(page_starts) - len(entries))
-    beyond = [len(text)] * (len(entries) - len(page_starts))
-    return _edit(text, page_starts + beyond, lambda page, number: add(page, entries[number]))
+    return _append(text, page_starts, entries)
 
 
-def update_text(path: Path, text: str, page_count: int) -> tuple[str, list[int]] | None:
+def add_ocr(content: ExtractedContent, read: ExtractedContent) -> ExtractedContent:
+    """The text of a scan: what OCR has read, and the lines of the file with words it lacks.
+
+    If the file has nearly every word that OCR has read, its text is complete, and exact.
+    """
+    content.needs_ocr = False
+    if not lacks_words(content.text, read.text):
+        return content
+    starts = read.page_starts or []
+    if starts and content.page_starts:
+        pages = zip_longest(
+            _cut(read.text, starts), _cut(content.text, content.page_starts), fillvalue=""
+        )
+        lines = [_lines_beyond(page, printed) for page, printed in pages]
+        read.text, read.page_starts = _append(read.text, starts, lines)
+        read.word_count = len(read.text.split())
+    read.extraction_method = "ocr"
+    return read
+
+
+def update_text(
+    path: Path, text: str, page_count: int, page_starts: list[int] | None = None
+) -> tuple[str, list[int]] | None:
     """Complete the text that an earlier release indexed, and tell where its pages begin.
 
     The text stays as it is if that release has missed nothing. It may be from OCR,
     which may not be available now.
+
+    Args:
+        path: The PDF file
+        text: What is indexed of it
+        page_count: Its registered number of pages
+        page_starts: Where its pages begin in the text, if that release has told it
 
     Returns:
         The text and the beginnings, or None if the file has to be extracted again
@@ -128,15 +150,15 @@ def update_text(path: Path, text: str, page_count: int) -> tuple[str, list[int]]
     if len(text) - len(_decode(text, known)) > len(text) / 10:
         return None
     reader = PdfReader(path)
-    cached = cached_text(path)
-    if cached is not None and cached.text == text:
+    starts = page_starts or []
+    if not starts and (cached := cached_text(path)) is not None and cached.text == text:
         starts = cached.page_starts or []
-    else:
+    if not starts:
         starts = stored_page_starts(text, max(page_count, len(pdf_pages(reader))), known)
     if not starts and not text.startswith("--- Page "):  # Not from OCR
         # MarkItDown has found tables or lost pages.
         letters = _count_letters(_cut(*_convert(path, reader, known)))
-        starts = _page_starts(_decode(text, known, " "), letters)
+        starts = _page_starts(_decode(text, known, keep_length=True), letters)
         if not starts and page_count > 1:
             return None
         starts = starts or [0]  # OCR was limited to the first page.
@@ -149,7 +171,7 @@ def stored_page_starts(text: str, page_count: int, known: Set[str] = frozenset()
 
     if starts := merged_page_starts(text, page_count):
         return starts
-    text = _decode(text, known, " ")
+    text = _decode(text, known, keep_length=True)
     pages = text.split("\f")
     return _page_starts(text, _count_letters(pages)) if len(pages) == page_count else []
 
@@ -167,11 +189,16 @@ def _literals(printed: list[str]) -> set[str]:
     return set(UNDECODED.findall("\n".join(printed)))
 
 
-def _decode(text: str, known: Set[str], filler: str = "") -> str:
-    """Leave out undecoded letters, or have as many other characters in their place."""
-    return UNDECODED.sub(
-        lambda match: match[0] if match[0] in known else filler * len(match[0]), text
-    )
+def _decode(text: str, known: Set[str], *, keep_length: bool = False) -> str:
+    """Leave out undecoded letters, but keep apart what is on both sides of them."""
+
+    def replace(match: re.Match[str]) -> str:
+        if match[0] in known:
+            return match[0]
+        return " " * len(match[0]) if keep_length else "\0"
+
+    text = UNDECODED.sub(replace, text)
+    return re.sub(r"(?<=[^\s\0])\0+(?=[^\s\0])", " ", text).replace("\0", "")
 
 
 def _convert(path: Path, reader: PdfReader, known: Set[str]) -> tuple[str, list[int]]:
@@ -266,6 +293,22 @@ def _edit(
     return "".join(parts), list(accumulate(map(len, parts[:-1]), initial=0))
 
 
+def _append(text: str, page_starts: list[int], lines: list[list[str]]) -> tuple[str, list[int]]:
+    """Add lines to each page that has not got them, or to the end if the pages are unknown."""
+
+    def add(page: str, new: list[str]) -> str:
+        present = page.split("\n")
+        new = [line for line in new if line not in present]
+        return "\n\n".join(filter(None, [page, "\n".join(new)]))
+
+    if not page_starts:
+        return add(text, [line for page in lines for line in page]), []
+    # OCR can end before the last page.
+    lines = lines + [[]] * (len(page_starts) - len(lines))
+    beyond = [len(text)] * (len(lines) - len(page_starts))
+    return _edit(text, page_starts + beyond, lambda page, number: add(page, lines[number]))
+
+
 def _printed_pages(path: Path) -> list[str]:
     """What PDFium finds on each page. It reads more fonts than pdfminer, but no tables."""
     import pypdfium2
@@ -309,26 +352,46 @@ def _complete(page: str, other: str) -> str:
     # Some words always differ, as PDFium joins some as well.
     if count(missing) <= max(5, count(theirs) // 10, count(extra)):
         return page
-    letters = "".join(found)
-    bounds = set(accumulate(map(len, found), initial=0))
-    if all(_is_joined(word, letters, bounds) for word in extra):
+    if _are_joined(extra, found, missing):
         return other  # It has everything that the page has.
-    lines = [line for line in other.split("\n") if not ours.keys() >= set(_split(line))]
-    return "\n\n".join([page, "\n".join(lines)])
+    return "\n\n".join([page, "\n".join(_lines_beyond(page, other))])
 
 
-def _is_joined(word: str, letters: str, bounds: set[int]) -> bool:
-    """Whether a word consists of whole words that follow each other in a text."""
-    start = letters.find(word)
-    while start >= 0:
-        if start in bounds and start + len(word) in bounds:
-            return True
-        start = letters.find(word, start + 1)
-    return False
+def _lines_beyond(page: str, other: str) -> list[str]:
+    """The lines of another reading of a page with a word that this one lacks."""
+    words = set(_split(page))
+    return [line for line in other.split("\n") if not words.issuperset(_split(line))]
+
+
+def _are_joined(words: Counter[str], found: list[str], missing: Counter[str]) -> bool:
+    """Whether each of these words consists of others that follow each other, and are missing."""
+    letters = "".join(found)
+    places = {start: number for number, start in enumerate(accumulate(map(len, found), initial=0))}
+    missing = missing.copy()
+    for word in words.elements():
+        start = letters.find(word)
+        while start >= 0:
+            first, end = places.get(start), places.get(start + len(word))
+            if first is not None and end is not None:
+                parts = Counter(found[first:end])
+                if parts <= missing:
+                    missing -= parts
+                    break
+            start = letters.find(word, start + 1)
+        else:
+            return False
+    return True
+
+
+def lacks_words(text: str, former: str) -> bool:
+    """Whether a text lacks more than a tenth of the words that another one has."""
+    letters = "".join(_split(text))
+    words = _split(former)
+    return sum(word not in letters for word in words) * 10 > len(words)
 
 
 def _split(text: str) -> list[str]:
-    text = unicodedata.normalize("NFKC", UNDECODED.sub("", text)).casefold()
+    text = unicodedata.normalize("NFKC", UNDECODED.sub(" ", text)).casefold()
     return re.findall(r"[^\W_]+", text)
 
 
@@ -343,8 +406,8 @@ def _entries(page: PageObject) -> list[str]:
     for reference in annotations:
         try:
             annotation = reference.get_object()
-            kind = annotation.get("/Subtype")
-            if annotation.get("/F", 0) & _HIDDEN:
+            kind = _get(annotation, "/Subtype")
+            if _get(annotation, "/F", 0) & _HIDDEN:
                 continue
             if kind == "/Widget":
                 lines += _field(annotation).splitlines()
@@ -355,16 +418,21 @@ def _entries(page: PageObject) -> list[str]:
     return list(dict.fromkeys(filter(None, map(str.strip, lines))))
 
 
+def _get(dictionary: dict, key: str, default: Any = None) -> Any:
+    """An entry of a PDF dictionary, which its get() would return as a reference."""
+    return dictionary[key] if key in dictionary else default
+
+
 def _field(widget: DictionaryObject) -> str:
     """A form field with its label, or nothing if it is empty."""
     value = widget.get_inherited("/V")
     if widget.get_inherited("/FT") == "/Btn":
-        state = widget.get("/AS")
-        if value is None or "/T" not in widget:  # Without a name, it is one of several buttons.
-            value = value if value is not None and state not in {None, "/Off"} else state
+        siblings = [] if "/T" in widget else _get(_get(widget, "/Parent", {}), "/Kids", [])
+        if value is None or len(siblings) > 1:
+            value = _get(widget, "/AS")  # Whether it is the chosen one of several buttons
         value = "" if value in {None, "/Off"} else str(value).removeprefix("/")
     if isinstance(value, dict):  # A signature
-        date = re.match(r"D:(\d{4})(\d\d)(\d\d)", str(value.get("/M", "")))
+        date = re.match(r"D:(\d{4})(\d\d)(\d\d)", str(_get(value, "/M")))
         signed = f"Signed by {value['/Name']}" if "/Name" in value else "Signed"
         return f"{signed} on {'-'.join(date.groups())}" if date else signed
     if isinstance(value, list):

@@ -52,17 +52,12 @@ from mcp_docs.extraction.extractor import extract_content
 from mcp_docs.extraction.ocr import IncompleteOCRError
 from mcp_docs.extraction.pdf import (
     TEXT_VERSION,
-    UNDECODED,
+    lacks_words,
     stored_page_starts,
     update_text,
 )
 from mcp_docs.indexing.chunker import chunk_document
-from mcp_docs.indexing.visuals import (
-    MIN_WORDS_PER_PAGE,
-    media_store,
-    render_visuals,
-    visual_pages,
-)
+from mcp_docs.indexing.visuals import media_store, render_visuals, visual_pages
 from mcp_docs.indexing.vocabulary import (
     DOCS_CODEBASE_ID,
     TEXT_POINT_TYPES,
@@ -89,6 +84,7 @@ from mcp_docs.storage.database import DocumentStore, DocumentVisual
 logger = logging.getLogger(__name__)
 
 SOURCE_LAYOUT_VERSION = 2
+OLD_OVERLAP = 500  # How many characters passages of the first layout share at most
 # Someone may be waiting for a single document, or for the collection lock while
 # its summary is refreshed, so writing one gives up on an unavailable embedding
 # service after this many seconds. index_all() keeps the longer default, to
@@ -106,10 +102,26 @@ def _unavailable(document: Document) -> dict[str, str]:
     }
 
 
-def _count_words(payloads: Iterable[dict]) -> int:
-    """The words of passages, without letters that could not be decoded."""
-    texts = (p.get("content") or "" for p in payloads if p.get("type") == "doc_chunk")
-    return sum(len(UNDECODED.sub("", text).split()) for text in texts)
+def _is_complete(payload: dict[str, Any]) -> bool:
+    """Whether a point of a PDF is from this release, or was checked by it."""
+    return payload.get("pdf_text_version") == TEXT_VERSION
+
+
+def _join_passages(payloads: list[dict[str, Any]]) -> str | None:
+    """The text that a document's passages are from, or None if there is a gap."""
+    passages = [p for p in payloads if p["type"] == "doc_chunk" and not is_derived_fragment(p)]
+    text = ""
+    for number, payload in enumerate(sorted(passages, key=lambda p: p.get("chunk_index") or 0)):
+        content, start = payload.get("content") or "", payload.get("char_start")
+        if start is None:  # An early release has not recorded it, and left out whitespace.
+            sizes = range(min(OLD_OVERLAP, len(content)), 20, -1)
+            shared = next((size for size in sizes if text.endswith(content[:size])), 0)
+            text += "" if shared or not text else "\n\n"
+            start = len(text) - shared
+        if payload.get("chunk_index") != number or start > len(text):
+            return None
+        text += content[len(text) - start :]
+    return text
 
 
 def _same_metadata(first: Document, second: Document) -> bool:
@@ -359,6 +371,7 @@ class DocumentIndexer(EmbeddingCollection):
         mark_indexed: bool = True,
         profiled_tables: int | None = None,
         page_starts: list[int] | None = None,
+        needs_ocr: bool = False,
         indexed_at: datetime | None = None,
     ) -> int:
         """
@@ -376,6 +389,7 @@ class DocumentIndexer(EmbeddingCollection):
             verify_source: Whether the file on disk must match it, too
             mark_indexed: Leave false when publishing required visuals next.
             page_starts: Where each page begins in ``content``, if it has pages
+            needs_ocr: Whether ``content`` is only what can be read from a scan without OCR
             indexed_at: When the registration last changed, if ``content`` depends on that
 
         Returns:
@@ -413,7 +427,7 @@ class DocumentIndexer(EmbeddingCollection):
             if not _same_metadata(current, document):
                 # Renamed or tagged meanwhile. Its chunks are in the embedding cache now.
                 points = await embed(current)
-            await self._publish_document(current, points, page_starts)
+            await self._publish_document(current, points, page_starts, needs_ocr=needs_ocr)
             if mark_indexed:
                 if profiled_tables is not None:
                     current.profiled_tables = profiled_tables
@@ -438,7 +452,12 @@ class DocumentIndexer(EmbeddingCollection):
         return document
 
     async def _publish_document(
-        self, document: Document, points: list[PointStruct], page_starts: list[int] | None = None
+        self,
+        document: Document,
+        points: list[PointStruct],
+        page_starts: list[int] | None = None,
+        *,
+        needs_ocr: bool = False,
     ) -> None:
         """Replace a document's text points with new ones that lack only their sparse vectors.
 
@@ -448,9 +467,17 @@ class DocumentIndexer(EmbeddingCollection):
         canonical = [
             payload for point in points if not is_derived_fragment(payload := point.payload or {})
         ]
-        if document.doc_type == DocumentType.PDF:
-            enough = MIN_WORDS_PER_PAGE * (document.page_count or 1)
-            if _count_words(canonical) < enough <= await self._count_stored_words(document):
+        if needs_ocr:
+            new, former = (
+                "\n".join(
+                    payload.get("content") or ""
+                    for payload in payloads
+                    if (payload["type"], payload.get("content_hash"))
+                    == ("doc_chunk", document.content_hash)
+                )
+                for payloads in (canonical, await self._text_payloads(document.id))
+            )
+            if lacks_words(new, former):
                 raise ExtractionError("OCR is not available now, so its former text is kept")
         tokens = self._token_set(payload["content"] for payload in canonical)
         was_indexed, previous = await self._indexed_token_set(document.id)
@@ -463,20 +490,6 @@ class DocumentIndexer(EmbeddingCollection):
         )
         if page_starts is not None:
             await self._store_page_starts(document.id, page_starts, complete=True)
-
-    async def _count_stored_words(self, document: Document) -> int:
-        """How many words the passages have that are from this content of its file."""
-        assert self.storage is not None
-        payloads = await self.storage.scroll_points(
-            self.collection_name,
-            [
-                FieldCondition(key="document_id", match=MatchValue(value=str(document.id))),
-                FieldCondition(key="content_hash", match=MatchValue(value=document.content_hash)),
-            ],
-            payload_fields=["type", "content", FRAGMENT_KEY],
-            max_results=0,
-        )
-        return _count_words(p for p in payloads if not is_derived_fragment(p))
 
     async def _store_page_starts(
         self, document_id: UUID, page_starts: list[int], *, complete: bool
@@ -498,29 +511,31 @@ class DocumentIndexer(EmbeddingCollection):
             payload,
         )
 
-    async def _stored_text(self, document_id: UUID) -> str | None:
-        """The text that the passages of a document are from, or None if there is a gap."""
+    async def _text_payloads(self, document_id: UUID) -> list[dict[str, Any]]:
+        """The payloads of a document's passages and their fragments, or of its summary alone."""
         assert self.storage is not None
-        passages = []
+        found: dict[str, list[dict[str, Any]]] = {}
         async for record in self.storage.scroll_records(
             self.collection_name,
             [
                 FieldCondition(key="document_id", match=MatchValue(value=str(document_id))),
-                FieldCondition(key="type", match=MatchValue(value="doc_chunk")),
+                FieldCondition(key="type", match=MatchAny(any=TEXT_POINT_TYPES)),
             ],
-            payload_fields=["chunk_index", "char_start", "content", FRAGMENT_KEY],
+            payload_fields=[
+                "type",
+                "content",
+                "content_hash",
+                "chunk_index",
+                "char_start",
+                "page_starts",
+                "pdf_text_version",
+                FRAGMENT_KEY,
+            ],
             limit=64,
         ):
             payload = record.payload or {}
-            if not is_derived_fragment(payload):
-                place = payload.get("chunk_index"), payload.get("char_start")
-                passages.append((*place, payload.get("content") or ""))
-        text = ""
-        for number, (index, start, content) in enumerate(sorted(passages)):
-            if index != number or start is None or start > len(text):
-                return None
-            text += content[len(text) - start :]
-        return text
+            found.setdefault(payload["type"], []).append(payload)
+        return found.get("doc_chunk") or found.get("document") or []
 
     async def _upgrade_pdfs(self) -> dict[str, Any]:
         """Complete the PDFs that an older release indexed, and tell where their pages begin.
@@ -530,8 +545,7 @@ class DocumentIndexer(EmbeddingCollection):
         Returns:
             How many have got page numbers, what has failed, and which files were unavailable
         """
-        summaries: dict[str, set[str]] = {}
-        passages: dict[str, set[str]] = {}
+        complete: dict[str, dict[str, bool]] = {point_type: {} for point_type in TEXT_POINT_TYPES}
         async with self.collection_operation(write=False, embeds=False):
             assert self.storage is not None
             async for record in self.storage.scroll_records(
@@ -540,31 +554,21 @@ class DocumentIndexer(EmbeddingCollection):
                     FieldCondition(key="type", match=MatchAny(any=TEXT_POINT_TYPES)),
                     FieldCondition(key="doc_type", match=MatchValue(value="pdf")),
                 ],
-                payload_fields=["document_id", "type", "page_starts", "pdf_text_version"],
+                payload_fields=["document_id", "type", "pdf_text_version"],
             ):
                 payload = record.payload or {}
-                known = set()
-                if "page_starts" in payload:
-                    known.add("pages")
-                if payload.get("pdf_text_version") == TEXT_VERSION:
-                    known.add("text")
-                found = passages if payload.get("type") == "doc_chunk" else summaries
-                owner = str(payload.get("document_id"))
-                found[owner] = found.get(owner, known) & known
+                owner, found = str(payload.get("document_id")), complete[payload["type"]]
+                found[owner] = found.get(owner, True) and _is_complete(payload)
         # A change of tags replaces the summary, which therefore only counts without passages.
-        pending = {
-            owner: "pages" in known
-            for owner, known in (summaries | passages).items()
-            if "text" not in known
-        }
+        owners = complete["document"] | complete["doc_chunk"]
         report: dict[str, Any] = {"numbered": 0, "errors": [], "unavailable": []}
-        if not pending:
+        if all(owners.values()):
             return report
         for document in self.document_store.iter_all(extraction_status=ExtractionStatus.INDEXED):
-            if str(document.id) not in pending or document.status == DocumentStatus.DELETED:
+            if owners.get(str(document.id), True) or document.status == DocumentStatus.DELETED:
                 continue
             try:
-                done = await self._upgrade_pdf(document, numbered=pending[str(document.id)])
+                done = await self._upgrade_pdf(document)
             except Exception as e:
                 logger.warning(f"Cannot complete {document.filename}: {e}")
                 report["errors"].append(f"{document.filename}: {error_message(e)}")
@@ -576,11 +580,11 @@ class DocumentIndexer(EmbeddingCollection):
                     report["unavailable"].append(document)
         return report
 
-    async def _upgrade_pdf(self, document: Document, *, numbered: bool) -> str:
+    async def _upgrade_pdf(self, document: Document) -> str:
         """Do that for one PDF, once more if others have changed it meanwhile."""
         for _ in range(3):
             try:
-                return await self._upgrade_unchanged_pdf(document, numbered=numbered)
+                return await self._upgrade_unchanged_pdf(document)
             except SourceChangedError as e:
                 changed = e
             current = self.document_store.read(document.id)
@@ -594,28 +598,35 @@ class DocumentIndexer(EmbeddingCollection):
             document = current
         raise changed
 
-    async def _upgrade_unchanged_pdf(self, document: Document, *, numbered: bool) -> str:
+    async def _upgrade_unchanged_pdf(self, document: Document) -> str:
         """Returns "numbered" if its pages are known by now, or "unavailable" for its file."""
         async with self.collection_operation(write=False, embeds=False):
-            text = await self._stored_text(document.id)
+            stored = await self._text_payloads(document.id)
+        if all(map(_is_complete, stored)):
+            return ""  # Others have done it.
+        numbered = all("page_starts" in payload for payload in stored)
+        # Those without a version were found while the file was not there.
+        page_starts = next((p["page_starts"] for p in stored if "pdf_text_version" in p), None)
+        text = _join_passages(stored)
         path, page_count = Path(document.path), document.page_count or 0
         try:
             available = await asyncio.to_thread(compute_file_hash, path) == document.content_hash
         except OSError:
             available = False
-        if not available and (numbered or text is None):
-            return "unavailable"
         updated = None
-        if not available:  # Then only the text can tell something.
-            assert text is not None
-            updated = text, stored_page_starts(text, page_count)
-        elif text is not None:
-            updated = await asyncio.to_thread(update_text, path, text, page_count)
+        if available and text is not None:
+            updated = await asyncio.to_thread(update_text, path, text, page_count, page_starts)
+        elif not available:
+            if numbered or text is None:
+                return "unavailable"
+            updated = text, stored_page_starts(text, page_count)  # That needs no file.
         if updated is None:
-            self.document_store.revert_to_extracted(document, "Its text is outdated")
+            if not self.document_store.revert_to_extracted(document, "Its text is outdated"):
+                raise SourceChangedError("Document was changed meanwhile")
             return ""
         new_text, page_starts = updated
-        if new_text != text:
+        old_layout = any("char_start" not in p for p in stored if p["type"] == "doc_chunk")
+        if new_text != text or old_layout:
             await self.index_document(
                 document.id,
                 new_text,
@@ -740,7 +751,9 @@ class DocumentIndexer(EmbeddingCollection):
                     if not _same_metadata(current, known):
                         raise SourceChangedError("It was moved or tagged meanwhile; index it again")
                     await self._verify_registered_source(doc)
-                    await self._publish_document(doc, points, extracted.page_starts)
+                    await self._publish_document(
+                        doc, points, extracted.page_starts, needs_ocr=extracted.needs_ocr
+                    )
                     total_points += len(points)
                     logger.debug(f"Indexed {doc.filename}: {len(points)} points")
                     if doc.requires_visuals():

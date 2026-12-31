@@ -7,13 +7,14 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from vector_core import QdrantStorage
 from vector_core.embeddings.sparse import SparseVector
-from vector_core.storage.models import PointIdsList
+from vector_core.storage.models import Filter, PointIdsList
 
 from mcp_docs.extraction import extract_content, ocr
 from mcp_docs.extraction.markitdown_extractor import extract_text_markitdown
 from mcp_docs.extraction.ocr import _OCRProgress
-from mcp_docs.indexing.indexer import DocumentIndexer
-from mcp_docs.models import ExtractedContent, ExtractionStatus
+from mcp_docs.extraction.pdf import update_text
+from mcp_docs.indexing.indexer import DocumentIndexer, _join_passages
+from mcp_docs.models import ExtractedContent, ExtractionError, ExtractionStatus
 from mcp_docs.search.engine import DocumentSearchEngine, _content_fields
 from mcp_docs.settings import settings
 from tests.memory import MemoryClient
@@ -71,6 +72,10 @@ async def older(index, path, text: str, page_count: int):
     return store.read(document.id)
 
 
+async def stored_text(index, document) -> str | None:
+    return _join_passages(await index._text_payloads(document.id))
+
+
 async def test_index_all_numbers_pages_without_embedding(index, tmp_path):
     path = write_pdf(
         tmp_path / "a.pdf", *[prose(name) * 3 for name in ("Apple", "Pear", "stellar")]
@@ -100,7 +105,7 @@ async def test_index_all_adds_what_an_older_release_missed(index, tmp_path):
     document = await older(index, path, plain.text, 2)
     result = await index.index_all()
     assert result["page_numbers_added"] == 1
-    assert await index._stored_text(document.id) == content.text != plain.text
+    assert await stored_text(index, document) == content.text != plain.text
     points = await index.storage.scroll_points("pages", max_results=0)
     assert all(point["page_starts"] == content.page_starts for point in points)
     assert "page_numbers_added" not in await index.index_all()
@@ -112,7 +117,7 @@ async def test_index_all_reads_a_pdf_again_whose_pages_were_missing(index, tmp_p
     document = await older(index, path, extract_text_markitdown(path), 3)
     result = await index.index_all()
     assert (result["indexed"], result.get("page_numbers_added")) == (1, None)
-    assert await index._stored_text(document.id) == extract_content(path).text
+    assert await stored_text(index, document) == extract_content(path).text
     assert (await index.index_all())["skipped"] is True
 
 
@@ -120,9 +125,9 @@ async def test_a_pdf_without_text_gets_what_can_be_read_now(index, tmp_path):
     """Only its summary and images were in the index."""
     path = annotate(write_pdf(tmp_path / "a.pdf", []), 1, comment("Seen by nobody"))
     document = await older(index, path, "", 1)
-    assert await index._stored_text(document.id) == ""
+    assert await stored_text(index, document) == ""
     assert (await index.index_all())["page_numbers_added"] == 1
-    assert await index._stored_text(document.id) == "Seen by nobody"
+    assert await stored_text(index, document) == "Seen by nobody"
     assert (await index.index_all())["skipped"] is True
 
 
@@ -144,7 +149,7 @@ async def test_a_pdf_that_is_gone_or_changed_is_completed_later(index, tmp_path,
     index.embedder.embed_all.assert_not_awaited()
     path.write_bytes(data)
     assert "unavailable_sources" not in await index.index_all()
-    assert await index._stored_text(document.id) == extract_content(path).text
+    assert await stored_text(index, document) == extract_content(path).text
 
 
 @pytest.mark.parametrize("stage", ["update_text", "update_payload"])
@@ -171,22 +176,46 @@ async def test_an_interrupted_upgrade_keeps_text_from_ocr(index, tmp_path, monke
     """What could be extracted now is only the comment and a stamp."""
     path = annotate(write_pdf(tmp_path / "a.pdf", [(50, 700, "Received")]), 1, comment("Late"))
     document = await older(index, path, SCAN, 1)
-    index.global_vocab.tokenize.side_effect = str.split
-    index.global_vocab.registered_tokens.side_effect = lambda text, indices: set(text.split())
     with monkeypatch.context() as patched:
         patched.setattr(
             index.storage, "update_payload", AsyncMock(side_effect=TimeoutError("late"))
         )
         errors = (await index.index_all())["errors"]
     assert len(errors) == 2 and "former text is kept" in errors[1]
-    assert await index._stored_text(document.id) == SCAN
+    assert await stored_text(index, document) == SCAN
     assert "former text is kept" in (await index.index_all())["errors"][0]
-    assert await index._stored_text(document.id) == SCAN
+    assert await stored_text(index, document) == SCAN
     # With OCR, or its cache, it is completed.
     result = _OCRProgress(1, pages={1: SCAN}).to_result(exhausted=False)
     monkeypatch.setattr(ocr, "_load_from_cache", lambda key: result)
     assert (await index.index_all())["indexed"] == 1
-    assert await index._stored_text(document.id) == f"{SCAN}\n\nLate"
+    assert await stored_text(index, document) == f"{SCAN}\n\nReceived\n\nLate"
+
+
+@pytest.mark.parametrize("overlap", [0, 60])
+async def test_passages_without_offsets_need_no_ocr(index, tmp_path, monkeypatch, overlap):
+    """The first releases have not recorded where passages begin, and left out whitespace."""
+    lines = [" ".join(f"word{n}" for n in range(start, start + 9)) for start in range(0, 180, 9)]
+    pages = ["\n\n".join(lines[:10]), "\n\n".join(lines[10:])]
+    text = "\n\n".join(f"--- Page {n} ---\n\n{page}" for n, page in enumerate(pages, 1))
+    path = annotate(write_pdf(tmp_path / "a.pdf", [], []), 2, comment("Late"))
+    monkeypatch.setattr(settings, "max_chunk_chars", 300)
+    monkeypatch.setattr(settings, "chunk_overlap_chars", overlap)
+    document = await older(index, path, text, 2)
+    client = await index.storage.get_client()
+    for record in (await client.scroll("pages", limit=99))[0]:
+        if record.payload["type"] == "doc_chunk":
+            payload = {"content": record.payload["content"].strip()}
+            await client.set_payload("pages", payload, points=[record.id])
+    await client.delete_payload("pages", ["char_start", "char_end", "source_layout"], Filter())
+    monkeypatch.setattr(settings, "max_chunk_chars", 1000)
+    result = await index.index_all()
+    assert (result["page_numbers_added"], result["indexed"], result.get("errors")) == (1, 0, None)
+    stored = await stored_text(index, document)
+    assert stored == f"{text}\n\nLate"
+    points = await index.storage.scroll_points("pages", max_results=0)
+    starts = [0, stored.index("--- Page 2")]
+    assert all((p["page_starts"], p["source_layout"]) == (starts, 2) for p in points)
 
 
 async def test_text_with_a_gap_is_extracted_again(index, tmp_path, monkeypatch):
@@ -199,50 +228,75 @@ async def test_text_with_a_gap_is_extracted_again(index, tmp_path, monkeypatch):
     places = await engine._chunk_places(document.id)
     assert len(places) > 3
     await client.delete("pages", points_selector=PointIdsList(points=[places[1][0]]))
-    assert await index._stored_text(document.id) is None
+    assert await stored_text(index, document) is None
     assert (await index.index_all())["indexed"] == 1
-    assert await index._stored_text(document.id) == content.text
+    assert await stored_text(index, document) == content.text
 
 
-async def test_a_pdf_that_is_moved_meanwhile_is_completed(index, tmp_path, monkeypatch):
-    path = annotate(write_pdf(tmp_path / "a.pdf", prose("Apple")), 1, comment("Seen by nobody"))
-    document = await older(index, path, prose("Apple")[0][2], 1)
+@pytest.mark.parametrize("damaged", [False, True])
+async def test_a_pdf_that_is_moved_meanwhile_is_completed(index, tmp_path, monkeypatch, damaged):
+    path = write_pdf(tmp_path / "a.pdf", prose("Apple"), prose("Banana"), prose("Cherry"))
+    text = extract_content(path).text
+    if damaged:  # It has to be extracted again.
+        hide_page(path, 2)
+        text = extract_text_markitdown(path)
+    else:
+        annotate(path, 2, comment("Banana split"))
+    document = await older(index, path, text, 3)
     moved = tmp_path / "b.pdf"
-    build = index._build_points
 
-    async def move(*args, **kwargs):
+    def move(*args):
         if path.exists():
             path.rename(moved)
             index.document_store.update(document.id, path=str(moved), filename="b.pdf")
-        return await build(*args, **kwargs)
+            return update_text(moved, *args[1:])
+        return update_text(*args)
 
-    monkeypatch.setattr(index, "_build_points", move)
+    monkeypatch.setattr("mcp_docs.indexing.indexer.update_text", move)
     result = await index.index_all()
-    assert (result["page_numbers_added"], result.get("errors")) == (1, None)
-    assert "Seen by nobody" in await index._stored_text(document.id)
+    assert not result.get("errors")
+    assert result["indexed" if damaged else "page_numbers_added"] == 1
+    assert await stored_text(index, document) == extract_content(moved).text
     points = await index.storage.scroll_points("pages", max_results=0)
     assert {point["filename"] for point in points} == {"b.pdf"}
 
 
 async def test_page_numbers_of_others_are_not_replaced(index, tmp_path, monkeypatch):
-    """The text alone tells less than its extraction, for example if OCR has read a header."""
+    """The text alone can tell less than its extraction, such as OCR text that quotes a header."""
     path = write_pdf(tmp_path / "a.pdf", prose("Apple"), prose("Banana"))
     content = extract_content(path)
-    document = await older(index, path, content.text, 2)
-    read = index._stored_text
+    await older(index, path, content.text, 2)
+    read = index._text_payloads
 
     async def meanwhile(document_id):
-        text = await read(document_id)
-        monkeypatch.setattr(index, "_stored_text", read)
-        await index.index_document(document_id, text, page_starts=[0, 7])
-        return text
+        payloads = await read(document_id)
+        monkeypatch.setattr(index, "_text_payloads", read)
+        await index.index_document(document_id, content.text, page_starts=[0, 7])
+        return payloads
 
-    monkeypatch.setattr(index, "_stored_text", meanwhile)
-    # The second attempt sees the others' numbers, and finds that nothing is missing.
-    assert not (await index.index_all()).get("errors")
+    monkeypatch.setattr(index, "_text_payloads", meanwhile)
+    result = await index.index_all()
+    assert (result.get("page_numbers_added"), result.get("errors")) == (None, None)
     points = await index.storage.scroll_points("pages", max_results=0)
-    assert all(point["pdf_text_version"] for point in points)
-    assert index.document_store.read(document.id).extraction_status == "indexed"
+    assert all(point["page_starts"] == [0, 7] for point in points)
+
+
+async def test_only_a_loss_of_words_is_refused_without_ocr(index, tmp_path, monkeypatch):
+    path = write_pdf(tmp_path / "a.pdf", [(50, 700, "Received")])
+    monkeypatch.setattr(settings, "max_chunk_chars", 20)
+    document = await older(index, path, SCAN, 1)
+    # Other settings divide the same text into other passages.
+    monkeypatch.setattr(settings, "max_chunk_chars", 1000)
+    await index.index_document(document.id, f"{SCAN} and a comment", needs_ocr=True)
+    late = "Received, with a comment that is longer than everything that OCR has read from the scan"
+    with pytest.raises(ExtractionError, match="former text is kept"):
+        await index.index_document(document.id, late, needs_ocr=True)
+    assert await stored_text(index, document) == f"{SCAN} and a comment"
+    # Nobody asks for OCR if only page images are wanted, and it may have read another file.
+    await index.index_document(document.id, late)
+    index.document_store.update(document.id, content_hash="changed")
+    await index.index_document(document.id, "Received", needs_ocr=True)
+    assert await stored_text(index, document) == "Received"
 
 
 class Turns:
@@ -318,4 +372,4 @@ async def test_index_all_leaves_a_document_to_the_queue(index, tmp_path, monkeyp
         turns.proceed.set()
         assert (await other)["indexed"] == 0
         store.complete_indexing(extracted, attempt)
-    assert await index._stored_text(document.id) == SCAN
+    assert await stored_text(index, document) == SCAN

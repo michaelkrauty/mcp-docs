@@ -919,7 +919,9 @@ def test_without_a_cache_an_outage_is_no_result(vision, monkeypatch, failed):
 
 
 def test_extractor_does_not_settle_for_thin_text_while_pages_can_be_retried(monkeypatch):
-    thin = ExtractedContent(text="a little text", title=None, page_count=3, word_count=3)
+    thin = ExtractedContent(
+        text="a little text", title=None, page_count=3, word_count=3, needs_ocr=True
+    )
     monkeypatch.setattr(extractor_mod, "extract_pdf", lambda path: thin)
     monkeypatch.setattr(extractor_mod.settings, "ocr_vision_url", "http://vision.invalid")
 

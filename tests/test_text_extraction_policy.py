@@ -93,7 +93,7 @@ async def test_incremental_text_repair_runs_once_without_reextracting_pdf(
     extraction = MagicMock(side_effect=extract)
     monkeypatch.setattr("mcp_docs.indexing.indexer.extract_content", extraction)
     monkeypatch.setattr(
-        "mcp_docs.indexing.indexer.update_text", lambda path, text, page_count: (text, [0])
+        "mcp_docs.indexing.indexer.update_text", lambda path, text, *known: (text, [0])
     )
     result = await indexer.index_all(force=False)
     assert result["indexed"] == 2

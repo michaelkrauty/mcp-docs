@@ -43,7 +43,7 @@ class TestAllPagesFailedOcr:
         """An all-failed OCR result over an empty markitdown extraction is
         treated as unextractable, not indexed as placeholder text."""
         empty = ExtractedContent(
-            text="", title=None, page_count=2, word_count=0, metadata={}
+            text="", title=None, page_count=2, word_count=0, needs_ocr=True
         )
         monkeypatch.setattr(extractor_mod, "extract_pdf", lambda p: empty)
         monkeypatch.setattr(
@@ -60,7 +60,7 @@ class TestAllPagesFailedOcr:
         """When markitdown got some (thin) text, an all-failed OCR result is
         discarded in its favor rather than overwriting it with placeholders."""
         thin = ExtractedContent(
-            text="a little text", title=None, page_count=2, word_count=3, metadata={}
+            text="a little text", title=None, page_count=2, word_count=3, needs_ocr=True
         )
         monkeypatch.setattr(extractor_mod, "extract_pdf", lambda p: thin)
         monkeypatch.setattr(
