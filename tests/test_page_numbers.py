@@ -297,14 +297,17 @@ async def test_only_a_loss_of_words_is_refused_without_ocr(index, tmp_path, monk
     assert await stored_text(index, document) == "Received"
 
 
-@pytest.mark.parametrize("unread", [{"attempts": {2: 9}}, {"page_count": 1}])
+@pytest.mark.parametrize(
+    "unread", [{"attempts": {2: 9}}, {"page_count": 1}, {"pages": {1: "Approved by Elia", 2: ""}}]
+)
 async def test_a_page_that_ocr_cannot_read_again_keeps_its_text(
     index, tmp_path, monkeypatch, unread
 ):
     path = write_pdf(tmp_path / "a.pdf", [(50, 700, "Approved")], [])
     read = _OCRProgress(2, pages={1: "Approved by Ella", 2: "Signed by Jane"})
     document = await older(index, path, read.to_result(exhausted=False).content.text, 2)
-    # OCR has read the first page in another way, and has failed for the second or left it out.
+    # OCR has read the first page in another way. It has failed for the second one, left it
+    # out, or found nothing there.
     progress = _OCRProgress(**{"page_count": 2, "pages": {1: "Approved by Elia"}} | unread)
     result = progress.to_result(exhausted=True)
     monkeypatch.setattr(ocr, "_load_from_cache", lambda key: result)

@@ -115,16 +115,15 @@ def add_ocr(content: ExtractedContent, read: ExtractedContent) -> ExtractedConte
     """
     from mcp_docs.extraction.ocr import split_page_header
 
-    # OCR can fail for a page, or end before the last one.
-    missed = {*read.metadata.get("ocr_failed_pages", ())}
-    unread = [n for n in content.unread_pages if n in missed or n > (read.page_count or 0)]
-    content.unread_pages = read.unread_pages = unread
     starts, printed = read.page_starts or [], cut_pages(content.text, content.page_starts or [])
     if not starts or not printed:
         starts, printed = [0], [content.text]
     printed = [page.strip("\n\f") for page in printed] + [""] * (len(starts) - len(printed))
     starts = starts + [len(read.text)] * (len(printed) - len(starts))
     pages = [split_page_header(page.rstrip("\n\f")) for page in cut_pages(read.text, starts)]
+    # OCR can fail for a page, find nothing there, or end before the last one.
+    unread = [number for number, (_, body) in enumerate(pages, 1) if not body.strip()]
+    content.unread_pages = read.unread_pages = unread
     joined = [join(own, body) for own, (_, body) in zip(printed, pages, strict=True)]
     if joined == printed:
         return content
@@ -316,12 +315,12 @@ def _edit(
 def _append(text: str, page_starts: list[int], lines: list[list[str]]) -> tuple[str, list[int]]:
     """Add lines to each page that has not got them, or to the end if the pages are unknown."""
 
-    def key(line: str) -> str:  # OCR can have read a label and its value without the colon.
-        return re.sub(r"[\s:]", "", line)
+    def words(line: str) -> tuple[str, ...]:  # OCR can have read a label without the colon.
+        return tuple(re.split(r"[\s:]+", line.strip()))
 
     def add(page: str, new: list[str]) -> str:
-        present = {key(line) for line in page.split("\n")}
-        new = [line for line in new if key(line) not in present]
+        present = {words(line) for line in page.split("\n")}
+        new = [line for line in new if words(line) not in present]
         return "\n\n".join(filter(None, [page, "\n".join(new)]))
 
     if not page_starts:

@@ -406,11 +406,11 @@ def test_scan_with_a_comment(tmp_path, monkeypatch, pages):
 
 def test_an_entry_that_ocr_has_read_is_not_repeated(tmp_path, monkeypatch):
     path = write_pdf(tmp_path / "form.pdf", [(50, 700, "Recipient")])
-    annotate(path, 1, field("Recipient", "Jane Roe"), field("Paid", "yes"))
-    read = "Recipient Jane Roe\nPaid"
+    annotate(path, 1, field("Recipient", "Jane Roe"), field("Sender", "John Doe"))
+    read = "Recipient Jane Roe\nSender: JohnDoe"
     monkeypatch.setattr(ocr, "_load_from_cache", lambda key: ocr_result(read))
-    assert extract_content(path).text == f"{read}\n\nPaid: yes"
-    assert update_text(path, read, 1) == (f"{read}\n\nPaid: yes", [0])
+    assert extract_content(path).text == f"{read}\n\nSender: John Doe"
+    assert update_text(path, read, 1) == (f"{read}\n\nSender: John Doe", [0])
 
 
 @pytest.mark.parametrize("second", ["", "Second"])
@@ -487,7 +487,7 @@ def test_ocr_and_the_file_complete_each_other(scanned, second):
     assert first.endswith(f"Received\n{LABELS}\n\nWritten by hand")
     assert last.endswith("Last page\n\nand more" if "and more" in second else "Last page")
     assert (content.extraction_method, content.page_count) == ("ocr", 2)
-    assert content.unread_pages == ([] if second else [2])
+    assert content.unread_pages == ([] if any(second) else [2])
 
 
 def test_undecoded_letters_do_not_make_a_scan_a_text(scanned, monkeypatch):
