@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.5.1] - 2026-12-30
+
+This release uses vector-core 3.0.1. Existing indexes need no rebuild.
+
+### Changed
+
+- Commands need about 30% less CPU time, such as `docs search` 0.45 instead of 0.65 seconds on a busy machine, as Python does not look for garbage all the time in a process that ends soon.
+
 ## [3.5.0] - 2026-12-30
 
 This release uses vector-core 3.0.0. Existing indexes need no rebuild.
