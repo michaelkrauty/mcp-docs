@@ -19,7 +19,7 @@ from mcp_docs.search.engine import DocumentSearchEngine, _content_fields
 from mcp_docs.settings import settings
 from tests.memory import MemoryClient
 from tests.test_full_coverage import PassageEmbedder, canonical_payload
-from tests.test_pdf import annotate, comment, hide_page, prose, write_pdf
+from tests.test_pdf import annotate, comment, field, hide_page, prose, write_pdf
 
 pytestmark = pytest.mark.usefixtures("embedding_generation")
 
@@ -129,6 +129,19 @@ async def test_a_pdf_without_text_gets_what_can_be_read_now(index, tmp_path):
     assert (await index.index_all())["page_numbers_added"] == 1
     assert await stored_text(index, document) == "Seen by nobody"
     assert (await index.index_all())["skipped"] is True
+
+
+async def test_a_scan_with_form_fields_is_indexed_without_ocr(index, tmp_path):
+    """Neither OCR nor page images are available."""
+    path = write_pdf(tmp_path / "a.pdf", [], [])
+    with pytest.raises(ExtractionError, match="No text could be extracted"):
+        extract_content(path)
+    document = index.document_store.register(annotate(path, 2, field("Name", "Jane Roe")))
+    index.document_store.update(document.id, extraction_status=ExtractionStatus.EXTRACTED)
+    assert (await index.index_all())["indexed"] == 1
+    payloads = await index._text_payloads(document.id)
+    assert [(p["content"], p["page_starts"]) for p in payloads] == [("Name: Jane Roe", [0, 0])]
+    assert index.document_store.read(document.id).word_count == 3
 
 
 @pytest.mark.parametrize("gone", [True, False])

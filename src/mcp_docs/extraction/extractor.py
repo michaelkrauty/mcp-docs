@@ -152,9 +152,12 @@ class ContentExtractor:
         def without_ocr(problem: str) -> ExtractedContent:
             """The few words there are, or none if page images are indexed."""
             if not result.text.strip():
-                if not visual:
+                if visual:
+                    result.extraction_method = "empty"
+                elif entries := add_entries(path, "", [])[0]:
+                    result.word_count = len(entries.split())  # Nothing else can be found.
+                else:
                     raise ExtractionError(f"No text could be extracted from {path.name}{problem}")
-                result.extraction_method = "empty"
             return result
 
         ocr_result = None if settings.ocr_vision_url else cached_text(path)
