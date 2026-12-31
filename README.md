@@ -63,9 +63,11 @@ docs status --json
 | `docs status` | Show embedding, queue and visual status, and documents missing from the index |
 | `docs mcp`, `docs skill` | Start the MCP server, print the bundled guide |
 
+PDFs that were indexed by a version before 3.6.0 get their page numbers from `docs index --all`. It reads these files once more, and embeds the text of those of which that version missed something, such as the values of form fields.
+
 A `TARGET` is a document ID or the path of a registered file. `ls` also answers to `list`. Run `docs COMMAND --help` for options. Move, rename or delete files with ordinary shell tools, then run `docs root scan`: moved and renamed files are matched by content hash and keep their document ID and tags.
 
-Search and `grep` results show an excerpt of up to 800 characters around the match, with the length of the whole passage in `content_chars`. `--full` prints whole passages, which can hold 80,000 characters each. To read the text around a result, run `docs show ID --from CHAR` with a number somewhat below its `char_start`. It prints up to 8,000 characters. While `truncated` is true, continue at `char_end`. `docs show TARGET --chunks` prints the beginnings of the first 10 chunks; page through the rest with `--chunk-offset` and `--chunk-limit`, and add `--full` for their complete text.
+Search and `grep` results show an excerpt of up to 800 characters around the match, with the length of the whole passage in `content_chars`. In a passage from a PDF whose pages can be told apart, `page_number` is the page of the match, or of the first word if only the meaning matches. `docs show ID --page N` saves an image of it. `--full` prints whole passages, which can hold 80,000 characters each. To read the text around a result, run `docs show ID --from CHAR` with a number somewhat below its `char_start`. It prints up to 8,000 characters. While `truncated` is true, continue at `char_end`. `docs show TARGET --chunks` prints the beginnings of the first 10 chunks; page through the rest with `--chunk-offset` and `--chunk-limit`, and add `--full` for their complete text.
 
 If the embedding service is unavailable or refuses a query, text queries can still rank passages by their indexed keywords. The CLI reports the fallback on stderr. JSON and MCP results describe it in `notes`. This requires a published index and a nonzero sparse weight. Image queries and `--modality visual` still require the embedding service. `grep`, `show`, `--similar` and `rm` never do once there is an index.
 
@@ -162,7 +164,7 @@ Results are the same as those of the CLI with `--json`, bounded unless `include_
 
 | Format | Extensions | Notes |
 |--------|------------|-------|
-| PDF | `.pdf` | Text extraction, optional OCR and selective page image indexing |
+| PDF | `.pdf` | Text, tables, form fields and comments, with optional OCR and selective page image indexing |
 | Image | `.png`, `.jpg`, `.jpeg`, `.webp` | Visual indexing with an image-capable profile |
 | Word | `.docx` | Full text via MarkItDown + metadata via python-docx |
 | Word (legacy) | `.doc` | RTF-disguised files only; true DOC requires conversion |
@@ -347,10 +349,11 @@ Requires vector-core components:
 - SourceIntegrityManager (marking fact sources deleted)
 
 External libraries:
-- pypdf (PDF extraction)
+- pypdf (PDF metadata, form fields and comments)
+- pdfplumber and pypdfium2 (PDF pages, and text that markitdown misses)
 - python-docx (DOCX metadata)
 - python-pptx (PPTX metadata)
 - openpyxl (XLSX cell values)
-- markitdown (text conversion for DOCX, PPTX, XLS, EPUB chapters, XML, HTML, TXT)
+- markitdown (text conversion for PDF, DOCX, PPTX, XLS, EPUB chapters, XML, HTML, TXT)
 - Python standard-library csv module (CSV tables, with encoding fallback across utf-8-sig, utf-8, cp1252, and latin-1)
 - striprtf (RTF extraction)

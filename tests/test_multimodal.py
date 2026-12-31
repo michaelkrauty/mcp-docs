@@ -140,11 +140,13 @@ def test_scanned_pdf_modes(tmp_path, monkeypatch, mode, modalities, expected):
         "mcp_docs.extraction.extractor.extract_pdf",
         lambda path: ExtractedContent(text="", title=None, page_count=1, word_count=0),
     )
+    path = tmp_path / "scan.pdf"
+    path.touch()
     if expected == "error":
         with pytest.raises(ExtractionError):
-            ContentExtractor()._extract_pdf(tmp_path / "scan.pdf")
+            ContentExtractor()._extract_pdf(path)
     else:
-        assert ContentExtractor()._extract_pdf(tmp_path / "scan.pdf").extraction_method == expected
+        assert ContentExtractor()._extract_pdf(path).extraction_method == expected
 
 
 @pytest.mark.usefixtures("embedding_generation")

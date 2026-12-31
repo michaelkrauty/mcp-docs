@@ -881,18 +881,20 @@ class DocumentStore(ThreadSafeSQLiteStore):
         return int(cursor.rowcount)
 
     def revert_to_extracted(self, document: Document, error: str) -> bool:
-        """Take an indexed document back to extracted, unless it has got other content."""
+        """Take an indexed document back to extracted, unless others have changed it meanwhile."""
         conn = self._get_conn()
         with conn:
             cursor = conn.execute(
                 "UPDATE documents SET extraction_status = 'extracted', extraction_error = ?, "
                 "indexed_at = ? "
-                "WHERE id = ? AND content_hash = ? AND extraction_status = 'indexed'",
+                "WHERE id = ? AND content_hash = ? AND indexed_at = ? "
+                "AND extraction_status = 'indexed'",
                 (
                     error,
                     datetime.now(UTC).isoformat(),
                     str(document.id),
                     document.content_hash,
+                    document.indexed_at.isoformat(),
                 ),
             )
         return bool(cursor.rowcount)

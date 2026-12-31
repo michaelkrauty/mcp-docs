@@ -140,8 +140,9 @@ def test_revert_to_extracted_guards_hash_and_status(tmp_path):
     store = DocumentStore(tmp_path / "db.sqlite")
     source = tmp_path / "a.pdf"
     source.write_bytes(b"pdf")
-    doc = store.register(source)
-    store.update(doc.id, extraction_status=ExtractionStatus.INDEXED)
+    former = store.register(source)
+    doc = store.update(former.id, extraction_status=ExtractionStatus.INDEXED)
+    assert not store.revert_to_extracted(former, "boom")  # Others have indexed it since.
     former = doc.model_copy(update={"content_hash": "former"})
     assert not store.revert_to_extracted(former, "boom")
     assert store.revert_to_extracted(doc, "boom")

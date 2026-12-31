@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import re
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, Literal, cast
@@ -140,6 +140,14 @@ def _excerpt(text: str, match: int | None = None) -> tuple[int, int]:
     return start, start + len(text[start:end].rstrip())
 
 
+def _page_number(page_starts: list[int] | None, start: int, text: str) -> int | None:
+    """The page of the first word of a text that starts at this offset in a document."""
+    if not page_starts:
+        return None
+    word = re.search(r"[^\W_]", text)
+    return bisect_right(page_starts, start + (word.start() if word else 0)) or 1
+
+
 def _content_fields(payload: dict, query: str | None = None, full: bool = False) -> dict:
     """What a result shows of a point's passage, and where that lies in the document.
 
@@ -148,7 +156,7 @@ def _content_fields(payload: dict, query: str | None = None, full: bool = False)
     passage = payload.get("content") or _caption(payload)
     match = _match_start(passage, query) if query else None
     start, end = _excerpt(passage, match)
-    fields: dict[str, Any] = {}
+    fields: dict[str, Any] = {"page_number": payload.get("page_number")}
     marker = fragment_marker(payload)
     if marker and marker["count"] > 1:
         # A canonical sparse vector describes the complete retained source, whereas
@@ -168,6 +176,10 @@ def _content_fields(payload: dict, query: str | None = None, full: bool = False)
     if isinstance(payload.get("char_start"), int):
         fields["char_start"] = payload["char_start"] + start
         fields["char_end"] = payload["char_start"] + end
+        shown = start if match is None else match
+        fields["page_number"] = _page_number(
+            payload.get("page_starts"), payload["char_start"] + shown, passage[shown:]
+        )
     fields["content_chars"] = len(passage)
     fields["truncated"] = end - start < len(passage)
     fields["content"] = passage[start:end]
@@ -237,7 +249,6 @@ class SearchResult:
             chunk_index=payload.get("chunk_index"),
             section_title=payload.get("section_title"),
             modality=payload.get("modality"),
-            page_number=payload.get("page_number"),
             media_sha256=payload.get("media_sha256"),
             **_content_fields(payload, query, full),
         )
@@ -571,9 +582,7 @@ class DocumentSearchEngine(EmbeddingCollection):
             ):
                 score *= SUMMARY_WEIGHT
             try:
-                search_results.append(
-                    SearchResult.from_payload(result.payload, score, query, full)
-                )
+                search_results.append(SearchResult.from_payload(result.payload, score, query, full))
             except ValueError as e:
                 logger.warning(f"Skipping an unreadable search result {result.id}: {e}")
         if passages:
@@ -834,7 +843,7 @@ class DocumentSearchEngine(EmbeddingCollection):
                 FieldCondition(key="type", match=MatchValue(value="doc_chunk")),
                 FieldCondition(key="document_id", match=MatchValue(value=str(document_id))),
             ],
-            payload_fields=["chunk_index", "char_start", "char_end", FRAGMENT_KEY],
+            payload_fields=["chunk_index", "char_start", "char_end", "page_starts", FRAGMENT_KEY],
         ):
             payload = record.payload or {}
             if not is_derived_fragment(payload):
@@ -842,7 +851,7 @@ class DocumentSearchEngine(EmbeddingCollection):
         return sorted(places, key=lambda place: place[1].get("chunk_index") or 0)
 
     @embedding_operation(embeds=False)
-    async def read_text(self, document_id: UUID, start: int) -> tuple[int, str, int]:
+    async def read_text(self, document_id: UUID, start: int) -> tuple[int, str, int, int | None]:
         """
         Read a document's indexed text from a character on.
 
@@ -851,8 +860,8 @@ class DocumentSearchEngine(EmbeddingCollection):
             start: Offset in the document, as in the ``char_start`` of a search result
 
         Returns:
-            Where the text begins, up to READ_CHARS characters of it, and how many the
-            document has
+            Where the text begins, up to READ_CHARS characters of it, how many the
+            document has, and the page if it is a PDF
         """
         places = await self._chunk_places(document_id)
         payloads: dict[int | str, dict] = {}
@@ -884,7 +893,8 @@ class DocumentSearchEngine(EmbeddingCollection):
                 break
             content = payloads.get(point_id, {}).get("content") or ""
             text += content[position - first :]  # Chunks overlap.
-        return start, text[: _cut(text, READ_CHARS)], total
+        page = _page_number(places[0][1].get("page_starts"), start, text) if text else None
+        return start, text[: _cut(text, READ_CHARS)], total, page
 
     @embedding_operation(embeds=False)
     async def get_document_chunks(
@@ -909,7 +919,10 @@ class DocumentSearchEngine(EmbeddingCollection):
         places = await self._chunk_places(document_id)
         page = [point_id for point_id, _ in places[offset : offset + limit]]
         payloads = await self._payloads(page)
-        shown = "chunk_index section_title char_start char_end content_chars truncated content"
+        shown = (
+            "chunk_index section_title char_start char_end page_number content_chars "
+            "truncated content"
+        )
         chunks = []
         for payload in (payloads[point_id] for point_id in page if point_id in payloads):
             chunk = {**payload, **_content_fields(payload, full=include_full_content)}

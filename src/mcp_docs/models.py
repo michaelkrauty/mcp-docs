@@ -198,8 +198,6 @@ class DocumentChunk(_Model):
     document_id: UUID
     chunk_index: int
     content: str
-    page_start: int | None
-    page_end: int | None
     section_title: str | None
     char_start: int
     char_end: int
@@ -227,7 +225,9 @@ class ExtractedContent(_Model):
     text: str
     title: str | None
     page_count: int | None
-    word_count: int
+    # Where each page begins in the text of a PDF, or empty if that cannot be told
+    page_starts: list[int] | None = None
+    word_count: int  # Of a PDF, those that show whether it was scanned, see extract_pdf()
     profiled_tables: int = 0
     metadata: dict = Field(default_factory=dict)
     # How the text was obtained, when it matters to visual indexing:

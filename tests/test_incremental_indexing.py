@@ -144,7 +144,7 @@ Third paragraph providing additional content for verification purposes."""
         doc_id = uuid4()
         text = "Test content."
 
-        result = chunker.chunk(doc_id, text, page_count=3)
+        result = chunker.chunk(doc_id, text)
 
         chunk = result.chunks[0]
         assert chunk.document_id == doc_id

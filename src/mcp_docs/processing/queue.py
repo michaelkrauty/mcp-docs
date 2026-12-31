@@ -480,6 +480,7 @@ class DocumentProcessor:
                 expected_content_hash=document.content_hash,
                 verify_source=verify_source,
                 mark_indexed=False,
+                page_starts=content.page_starts,
             )
             logger.debug(f"Indexed document {document.id}: {points} points")
             await self._index_visuals(indexer, extracted, content.extraction_method)

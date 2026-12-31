@@ -12,7 +12,7 @@ from mcp_docs.extraction.office import (
     extract_pptx,
     extract_xlsx,
 )
-from mcp_docs.extraction.pdf import extract_pdf
+from mcp_docs.extraction.pdf import add_entries, extract_pdf
 from mcp_docs.extraction.text import (
     extract_csv,
     extract_epub,
@@ -65,7 +65,11 @@ class ContentExtractor:
 
         # Route to appropriate extractor
         if doc_type == DocumentType.PDF:
-            return self._extract_pdf(path)
+            content = self._extract_pdf(path)
+            content.text, content.page_starts = add_entries(
+                path, content.text, content.page_starts or []
+            )
+            return content
         elif doc_type == DocumentType.DOCX:
             return extract_docx(path)
         elif doc_type == DocumentType.DOC:
@@ -110,7 +114,8 @@ class ContentExtractor:
 
         Strategy:
         1. Try markitdown (pdfplumber + pdfminer) — fast, local, no deps
-        2. If insufficient text extracted, attempt vision LLM OCR
+        2. If insufficient text extracted, attempt vision LLM OCR, or use what
+           it has read from the file before
         3. If OCR unavailable/fails, return whatever markitdown got, unless
            OCR pages are still being retried (IncompleteOCRError propagates)
 
@@ -146,7 +151,14 @@ class ContentExtractor:
             f"{result.page_count} pages) for {path.name}, attempting OCR fallback"
         )
 
-        if not settings.ocr_vision_url:
+        from mcp_docs.extraction.ocr import (
+            _all_pages_failed,
+            cached_text,
+            extract_scanned_pdf_sync,
+        )
+
+        cached = None if settings.ocr_vision_url else cached_text(path)
+        if not settings.ocr_vision_url and cached is None:
             if result.word_count > 0:
                 logger.warning(
                     f"OCR not configured (DOCS_OCR_VISION_URL not set). "
@@ -164,12 +176,7 @@ class ContentExtractor:
             )
 
         try:
-            from mcp_docs.extraction.ocr import (
-                _all_pages_failed,
-                extract_scanned_pdf_sync,
-            )
-
-            ocr_result = extract_scanned_pdf_sync(path)
+            ocr_result = cached or extract_scanned_pdf_sync(path)
         except IncompleteOCRError:
             # Failed pages will be retried on the next attempt. Returning the
             # thin markitdown text here would record it as the final content.
@@ -209,11 +216,9 @@ class ContentExtractor:
             )
 
         # Only use OCR result if it actually got more content
-        if ocr_result.word_count > result.word_count:
-            logger.info(
-                f"OCR extracted {ocr_result.word_count} words "
-                f"(vs {result.word_count} from markitdown)"
-            )
+        words = len(result.text.split())
+        if ocr_result.word_count > words:
+            logger.info(f"OCR extracted {ocr_result.word_count} words (vs {words} from the file)")
             ocr_result.extraction_method = "ocr"
             return ocr_result
 

@@ -132,7 +132,8 @@ async def get_document_page_image(
 
     Args:
         document_id: Document ID or file path
-        page: Page number from 1. A standalone image has one page.
+        page: Page number from 1, as in the page_number of a search result. A
+            standalone image has one page.
     """
     result = await ops.get_document_page_image(document_id, page)
     if "data_base64" not in result:

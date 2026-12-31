@@ -25,9 +25,9 @@ async def search_documents(
     """
     Search documents by meaning and keywords, by image, or by similarity.
 
-    Each result shows an excerpt of its passage around the best match.
-    content_chars is the length of the whole passage. Read on with get_document
-    and a start_char.
+    Each result shows an excerpt of its passage around the best match, and its
+    page_number if that is known. content_chars is the length of the whole
+    passage. Read on with get_document and a start_char.
 
     Args:
         query: What to look for. Optional with image_path, not allowed with
