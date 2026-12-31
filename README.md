@@ -63,7 +63,7 @@ docs status --json
 | `docs status` | Show embedding, queue and visual status, and documents missing from the index |
 | `docs mcp`, `docs skill` | Start the MCP server, print the bundled guide |
 
-PDFs that were indexed by a version before 3.6.0 get their page numbers from `docs index --all`. It reads these files once more, and embeds the text of those of which that version missed something, such as the values of form fields. Scans that a version before 1.5.0 indexed need OCR for that.
+PDFs that were indexed by a version before 3.6.0 get their page numbers from `docs index --all`. It reads these files once more, and embeds the text of those of which that version missed something, such as the values of form fields. Files that a version before 1.5.0 indexed are extracted and embedded again, for which scans need OCR.
 
 A `TARGET` is a document ID or the path of a registered file. `ls` also answers to `list`. Run `docs COMMAND --help` for options. Move, rename or delete files with ordinary shell tools, then run `docs root scan`: moved and renamed files are matched by content hash and keep their document ID and tags.
 

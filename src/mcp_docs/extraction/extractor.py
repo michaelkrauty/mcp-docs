@@ -123,7 +123,7 @@ class ContentExtractor:
         """
         # 1. Always try the text in the file first
         result = extract_pdf(path)
-        if not result.needs_ocr:
+        if not result.unread_pages:
             result.extraction_method = "text"
             return result
 
@@ -137,7 +137,7 @@ class ContentExtractor:
         if visual and settings.scanned_pdf_mode == "visual":
             logger.info(f"Thin text for {path.name}; indexing page images instead of OCR")
             result.extraction_method = "visual_only"
-            result.needs_ocr = False
+            result.unread_pages = []
             return result
 
         # 2. Insufficient text, likely scanned. Try OCR.

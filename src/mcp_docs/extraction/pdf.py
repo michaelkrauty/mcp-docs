@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from collections.abc import Callable, Set
 from contextlib import closing, suppress
 from io import BufferedReader, BytesIO
@@ -13,7 +14,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 from mcp_docs.extraction.markitdown_extractor import extract_pdf_text_markitdown
-from mcp_docs.extraction.readings import UNDECODED, complete, merge
+from mcp_docs.extraction.readings import UNDECODED, complete, join
 from mcp_docs.models import ExtractedContent, ExtractionError
 
 if TYPE_CHECKING:
@@ -25,6 +26,8 @@ logger = logging.getLogger(__name__)
 TEXT_VERSION = 1  # Raise it to have the text of indexed PDFs completed once more, see update_text()
 MIN_WORDS_PER_PAGE = 10  # A PDF with fewer is likely scanned, and OCR is attempted.
 PAGE_BREAK = "\n\n\f"
+# Single characters for two or three letters, which hide a word from a search for it
+LIGATURES = {code: unicodedata.normalize("NFKC", chr(code)) for code in range(0xFB00, 0xFB07)}
 _PDFIUM = Lock()  # Two threads must not use PDFium at once.
 _HIDDEN = 0b100010  # Flags of annotations that are not shown
 
@@ -41,8 +44,8 @@ def extract_pdf(path: Path) -> ExtractedContent:
         path: Path to the PDF file
 
     Returns:
-        ExtractedContent with text, title, page count, word count, and whether OCR may
-        find more
+        ExtractedContent with text, title, page count, word count, and the pages if OCR
+        may find more on them
 
     Raises:
         ExtractionError: If extraction fails
@@ -57,7 +60,7 @@ def extract_pdf(path: Path) -> ExtractedContent:
         text, letters = _convert(path, reader, known)
         # What only PDFium finds can be a form that the scan was printed on.
         words = UNDECODED.sub("", text).split()
-        needs_ocr = len(words) < MIN_WORDS_PER_PAGE * max(1, page_count)
+        scanned = len(words) < MIN_WORDS_PER_PAGE * max(1, page_count)
         text = _decode(text, known)
         text, page_starts = _add_printed(text, _page_starts(text, letters), printed)
 
@@ -82,7 +85,7 @@ def extract_pdf(path: Path) -> ExtractedContent:
             page_count=page_count,
             page_starts=page_starts,
             word_count=len(text.split()),
-            needs_ocr=needs_ocr,
+            unread_pages=list(range(1, max(1, page_count) + 1)) if scanned else [],
             metadata=meta,
         )
 
@@ -105,28 +108,31 @@ def add_entries(path: Path, text: str, page_starts: list[int]) -> tuple[str, lis
 
 
 def add_ocr(content: ExtractedContent, read: ExtractedContent) -> ExtractedContent:
-    """Every word that a scan has in the file or that OCR has read, page by page.
+    """The text of a scan as the file has it, and as OCR has read it, page by page.
 
-    The text in the file is exact, so it stays as it is if OCR has found nothing else.
+    Either one is enough where it has every word of the other. That of the file comes
+    first, as it is exact.
     """
     from mcp_docs.extraction.ocr import split_page_header
 
-    content.needs_ocr = False
-    starts, printed = read.page_starts or [], _cut(content.text, content.page_starts or [])
+    # OCR can fail for a page, or end before the last one.
+    missed = {*read.metadata.get("ocr_failed_pages", ())}
+    unread = [n for n in content.unread_pages if n in missed or n > (read.page_count or 0)]
+    content.unread_pages = read.unread_pages = unread
+    starts, printed = read.page_starts or [], cut_pages(content.text, content.page_starts or [])
     if not starts or not printed:
         starts, printed = [0], [content.text]
     printed = [page.strip("\n\f") for page in printed] + [""] * (len(starts) - len(printed))
-    # OCR can end before the last page.
     starts = starts + [len(read.text)] * (len(printed) - len(starts))
-    pages = [split_page_header(page.rstrip("\n\f")) for page in _cut(read.text, starts)]
-    merged = [merge(own, body) for own, (_, body) in zip(printed, pages, strict=True)]
-    if merged == printed:
+    pages = [split_page_header(page.rstrip("\n\f")) for page in cut_pages(read.text, starts)]
+    joined = [join(own, body) for own, (_, body) in zip(printed, pages, strict=True)]
+    if joined == printed:
         return content
     heads = [head for head, _ in pages]
     read.text, starts = _edit(
         read.text,
         starts,
-        lambda page, number: "\n\n".join(filter(None, [heads[number], merged[number]])),
+        lambda page, number: "\n\n".join(filter(None, [heads[number], joined[number]])),
     )
     read.page_starts = starts if read.page_starts and content.page_starts else []
     read.page_count = content.page_count
@@ -162,6 +168,8 @@ def update_text(
         return None
     reader = PdfReader(path)
     starts = page_starts or []
+    if not starts:
+        text = text.translate(LIGATURES)
     if not starts and (cached := cached_text(path)) is not None and cached.text == text:
         starts = cached.page_starts or []
     if not starts:
@@ -252,7 +260,8 @@ def _convert_file(
         except Exception as e:
             logger.debug(f"Cannot tell the pages apart: {e}")
             pages = []
-    return text, _count_letters([_decode(page, known) for page in pages])
+    pages = [_decode(page.translate(LIGATURES), known) for page in pages]
+    return text.translate(LIGATURES), _count_letters(pages)
 
 
 def _count_letters(pages: list[str]) -> list[int]:
@@ -279,7 +288,8 @@ def _page_starts(text: str, letters: list[int]) -> list[int]:
     return starts
 
 
-def _cut(text: str, page_starts: list[int]) -> list[str]:
+def cut_pages(text: str, page_starts: list[int]) -> list[str]:
+    """The pages of a text, given where each of them begins."""
     return [text[start:end] for start, end in pairwise([*page_starts, len(text)])]
 
 
@@ -289,7 +299,7 @@ def _edit(
     """Change pages of a text, and keep them apart. Everything else stays as it is."""
     parts: list[str] = []
     end = "\n"  # The last character so far
-    for number, page in enumerate(_cut(text, page_starts)):
+    for number, page in enumerate(cut_pages(text, page_starts)):
         content = page.rstrip("\n\f")
         changed = change(content, number)
         part = changed + page[len(content) :]
@@ -306,9 +316,12 @@ def _edit(
 def _append(text: str, page_starts: list[int], lines: list[list[str]]) -> tuple[str, list[int]]:
     """Add lines to each page that has not got them, or to the end if the pages are unknown."""
 
+    def key(line: str) -> str:  # OCR can have read a label and its value without the colon.
+        return re.sub(r"[\s:]", "", line)
+
     def add(page: str, new: list[str]) -> str:
-        present = page.split("\n")
-        new = [line for line in new if line not in present]
+        present = {key(line) for line in page.split("\n")}
+        new = [line for line in new if key(line) not in present]
         return "\n\n".join(filter(None, [page, "\n".join(new)]))
 
     if not page_starts:
@@ -331,6 +344,7 @@ def _printed_pages(path: Path) -> list[str]:
                     text = content.get_text_bounded()
                 # The special character stands for a hyphen at the end of a line.
                 text = text.replace("\ufffe", "").replace("\r\n", "\n").strip("\n")
+                text = text.translate(LIGATURES)
                 # Control characters come from fonts that it cannot decode either.
                 undecoded = len(re.findall(r"[\x00-\x08\x0e-\x1f]", text)) > len(text) / 50
                 pages.append("" if undecoded else text)

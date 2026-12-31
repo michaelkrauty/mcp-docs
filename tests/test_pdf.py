@@ -112,7 +112,7 @@ def table(name: str) -> Words:
 def pages_of(content) -> list[str]:
     """The text of each page, as told by the beginnings."""
     assert content.page_starts
-    return [page.strip() for page in pdf._cut(content.text, content.page_starts)]
+    return [page.strip() for page in pdf.cut_pages(content.text, content.page_starts)]
 
 
 def hide_page(path: Path, number: int) -> None:
@@ -223,12 +223,11 @@ def test_words_that_only_pdfium_finds_are_added(tmp_path, monkeypatch):
     printed = pdf._printed_pages(path)
     assert len(printed) == 3 and "Banana line 0" in printed[1]
     printed[0] = printed[0].replace("Apple line", "Appleline")  # Not a missing word
-    added = "\n".join([*(f"Only pdfium{i} found it" for i in range(30)), "12"])
-    printed[1] = f"Banana line 1\nBananaline 2\n{added}"
+    printed[1] = "\n".join(["Banana line 1", *(f"Only pdfium{i} found it" for i in range(30))])
     monkeypatch.setattr(pdf, "_printed_pages", lambda path: printed)
     content = extract_content(path)
     first, second, third = pages_of(plain)
-    assert pages_of(content) == [first, f"{second}\n\n{added}", third]
+    assert pages_of(content) == [first, f"{second}\n\n{printed[1]}", third]
 
 
 @pytest.mark.parametrize(
@@ -279,6 +278,17 @@ def test_text_that_looks_like_undecoded_letters(tmp_path):
     assert content.text == extract_text_markitdown(path)
     assert pages_of(content)[1] == "(cid:12345)"
     assert update_text(path, content.text, 3) == (content.text, content.page_starts)
+
+
+def test_ligatures_do_not_hide_a_word(tmp_path):
+    path = write_pdf(
+        tmp_path / "a.pdf", prose("Apple"), [(50, 700, r"Con\256rmation of a \257ight")]
+    )
+    older = extract_text_markitdown(path)
+    assert "Con\ufb01rmation of a \ufb02ight" in older
+    content = extract_pdf(path)
+    assert pages_of(content)[1] == "Confirmation of a flight"
+    assert update_text(path, older, 2) == (content.text, content.page_starts)
 
 
 def test_what_was_entered_on_a_page_follows_its_text(tmp_path):
@@ -394,6 +404,15 @@ def test_scan_with_a_comment(tmp_path, monkeypatch, pages):
     assert update_text(path, older, len(pages)) == (content.text, content.page_starts)
 
 
+def test_an_entry_that_ocr_has_read_is_not_repeated(tmp_path, monkeypatch):
+    path = write_pdf(tmp_path / "form.pdf", [(50, 700, "Recipient")])
+    annotate(path, 1, field("Recipient", "Jane Roe"), field("Paid", "yes"))
+    read = "Recipient Jane Roe\nPaid"
+    monkeypatch.setattr(ocr, "_load_from_cache", lambda key: ocr_result(read))
+    assert extract_content(path).text == f"{read}\n\nPaid: yes"
+    assert update_text(path, read, 1) == (f"{read}\n\nPaid: yes", [0])
+
+
 @pytest.mark.parametrize("second", ["", "Second"])
 def test_ocr_text_that_quotes_a_page_header(tmp_path, monkeypatch, second):
     entry = ocr_result("Example:\n\n--- Page 2 ---\n\nQuotation", second, "Last")
@@ -450,14 +469,14 @@ LABELS = "\n".join(f"label{number}" for number in range(20))
 def test_text_that_only_pdfium_reads_is_enough_without_ocr(scanned):
     content = scanned([f"Received\n{LABELS}", LABELS], None)
     assert pages_of(content) == [f"Received\n{LABELS}", LABELS]
-    assert (content.word_count, content.needs_ocr) == (41, True)
+    assert (content.word_count, content.unread_pages) == (41, [1, 2])
 
 
 def test_exact_text_is_better_than_ocr_that_adds_nothing(scanned):
     printed = [f"Received\n{LABELS}", LABELS]
     content = scanned(printed, [f"Received {LABELS}".replace("\n", " "), LABELS])
     assert pages_of(content) == printed
-    assert (content.extraction_method, content.needs_ocr) == ("", False)
+    assert (content.extraction_method, content.unread_pages) == ("", [])
 
 
 @pytest.mark.parametrize("second", [["and more"], [""], []])
@@ -467,8 +486,8 @@ def test_ocr_and_the_file_complete_each_other(scanned, second):
     first, last = pages_of(content)
     assert first.endswith(f"Received\n{LABELS}\n\nWritten by hand")
     assert last.endswith("Last page\n\nand more" if "and more" in second else "Last page")
-    assert (content.extraction_method, content.needs_ocr) == ("ocr", False)
-    assert content.page_count == 2
+    assert (content.extraction_method, content.page_count) == ("ocr", 2)
+    assert content.unread_pages == ([] if second else [2])
 
 
 def test_undecoded_letters_do_not_make_a_scan_a_text(scanned, monkeypatch):

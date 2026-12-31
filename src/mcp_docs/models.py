@@ -230,8 +230,8 @@ class ExtractedContent(_Model):
     word_count: int  # Without what was entered on a PDF, as a scan can have that, too
     profiled_tables: int = 0
     metadata: dict = Field(default_factory=dict)
-    # Whether a PDF seems to be scanned, but OCR has not read it
-    needs_ocr: bool = False
+    # Pages of a PDF that seems to be scanned, but that OCR has not read
+    unread_pages: list[int] = Field(default_factory=list)
     # How the text was obtained, when it matters to visual indexing:
     # "text", "ocr", "visual_only", "empty" or "image". Empty means unknown.
     extraction_method: str = ""

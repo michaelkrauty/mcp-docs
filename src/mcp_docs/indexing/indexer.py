@@ -3,7 +3,7 @@
 import asyncio
 import hashlib
 import logging
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -50,7 +50,7 @@ from mcp_docs.embedding import EmbeddingCollection, embedding_operation
 from mcp_docs.errors import error_message
 from mcp_docs.extraction.extractor import extract_content
 from mcp_docs.extraction.ocr import IncompleteOCRError, without_page_headers
-from mcp_docs.extraction.pdf import TEXT_VERSION, stored_page_starts, update_text
+from mcp_docs.extraction.pdf import TEXT_VERSION, cut_pages, stored_page_starts, update_text
 from mcp_docs.extraction.readings import compare
 from mcp_docs.indexing.chunker import chunk_document
 from mcp_docs.indexing.visuals import media_store, render_visuals, visual_pages
@@ -102,21 +102,44 @@ def _is_complete(payload: dict[str, Any]) -> bool:
     return payload.get("pdf_text_version") == TEXT_VERSION
 
 
-def _join_passages(payloads: list[dict[str, Any]], *, gaps: bool = False) -> str | None:
-    """The text that a document's passages are from. With gaps it is None, unless allowed."""
+def _passages(payloads: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A document's passages in order, without the fragments of long ones."""
     passages = [p for p in payloads if p["type"] == "doc_chunk" and not is_derived_fragment(p)]
+    return sorted(passages, key=lambda p: p.get("chunk_index") or 0)
+
+
+def _join_passages(payloads: list[dict[str, Any]]) -> str | None:
+    """The text that a document's passages are from, or None if a part of it is missing.
+
+    That is so for all passages without offsets, as their release left out some text.
+    """
     text = ""
-    end = 0  # Where in the document it ends so far
-    for number, payload in enumerate(sorted(passages, key=lambda p: p.get("chunk_index") or 0)):
-        content, start = payload.get("content") or "", payload.get("char_start")
-        if start is None or start > end or payload.get("chunk_index") != number:
-            if not gaps:  # Without offsets, it is from a release that has left out some text.
-                return None
-            start = end if start is None else start
-            text += "\n"
-        text += content[max(0, end - start) :]
-        end = max(end, start + len(content))
+    for number, payload in enumerate(_passages(payloads)):
+        start = payload.get("char_start")
+        if start is None or start > len(text) or payload.get("chunk_index") != number:
+            return None
+        text += (payload.get("content") or "")[len(text) - start :]
     return text
+
+
+def _loses_words(
+    text: str, page_starts: list[int], former: list[dict[str, Any]], unread: Sequence[int]
+) -> bool:
+    """Whether a scan lacks words of its former passages on pages that OCR has not read now."""
+    before = _join_passages(former)
+    starts: list[int] = []
+    if before is not None:
+        starts = former[0].get("page_starts") or stored_page_starts(before, len(page_starts))
+    if page_starts and len(starts) == len(page_starts):
+        pages, before_pages = cut_pages(text, page_starts), cut_pages(before or "", starts)
+        pairs = [(pages[number - 1], before_pages[number - 1]) for number in unread]
+    elif len(unread) < len(page_starts):
+        return False  # It may only have read the other pages in another way.
+    elif before is None:  # Passages can overlap, so each of them is looked for on its own.
+        pairs = [(text, payload.get("content") or "") for payload in _passages(former)]
+    else:
+        pairs = [(text, before)]
+    return any(compare(*map(without_page_headers, pair))[1] for pair in pairs)
 
 
 def _same_metadata(first: Document, second: Document) -> bool:
@@ -366,7 +389,7 @@ class DocumentIndexer(EmbeddingCollection):
         mark_indexed: bool = True,
         profiled_tables: int | None = None,
         page_starts: list[int] | None = None,
-        needs_ocr: bool = False,
+        unread_pages: Sequence[int] = (),
         indexed_at: datetime | None = None,
     ) -> int:
         """
@@ -384,7 +407,7 @@ class DocumentIndexer(EmbeddingCollection):
             verify_source: Whether the file on disk must match it, too
             mark_indexed: Leave false when publishing required visuals next.
             page_starts: Where each page begins in ``content``, if it has pages
-            needs_ocr: Whether ``content`` is only what can be read from a scan without OCR
+            unread_pages: Pages of a scan that OCR could not read for ``content``
             indexed_at: When the registration last changed, if ``content`` depends on that
 
         Returns:
@@ -422,7 +445,7 @@ class DocumentIndexer(EmbeddingCollection):
             if not _same_metadata(current, document):
                 # Renamed or tagged meanwhile. Its chunks are in the embedding cache now.
                 points = await embed(current)
-            await self._publish_document(current, points, page_starts, needs_ocr=needs_ocr)
+            await self._publish_document(current, points, page_starts, unread_pages=unread_pages)
             if mark_indexed:
                 if profiled_tables is not None:
                     current.profiled_tables = profiled_tables
@@ -452,7 +475,7 @@ class DocumentIndexer(EmbeddingCollection):
         points: list[PointStruct],
         page_starts: list[int] | None = None,
         *,
-        needs_ocr: bool = False,
+        unread_pages: Sequence[int] = (),
     ) -> None:
         """Replace a document's text points with new ones that lack only their sparse vectors.
 
@@ -462,12 +485,12 @@ class DocumentIndexer(EmbeddingCollection):
         canonical = [
             payload for point in points if not is_derived_fragment(payload := point.payload or {})
         ]
-        if needs_ocr:
+        if unread_pages:
             stored = await self._text_payloads(document.id)
             former = [p for p in stored if p.get("content_hash") == document.content_hash]
-            texts = (_join_passages(p, gaps=True) or "" for p in (canonical, former))
-            if compare(*map(without_page_headers, texts))[1]:
-                raise ExtractionError("OCR is not available now, so its former text is kept")
+            text = _join_passages(canonical) or ""
+            if former and _loses_words(text, page_starts or [], former, unread_pages):
+                raise ExtractionError("OCR could not read every page, so the former text is kept")
         tokens = self._token_set(payload["content"] for payload in canonical)
         was_indexed, previous = await self._indexed_token_set(document.id)
         await self._write_counted(
@@ -740,7 +763,7 @@ class DocumentIndexer(EmbeddingCollection):
                         raise SourceChangedError("It was moved or tagged meanwhile; index it again")
                     await self._verify_registered_source(doc)
                     await self._publish_document(
-                        doc, points, extracted.page_starts, needs_ocr=extracted.needs_ocr
+                        doc, points, extracted.page_starts, unread_pages=extracted.unread_pages
                     )
                     total_points += len(points)
                     logger.debug(f"Indexed {doc.filename}: {len(points)} points")

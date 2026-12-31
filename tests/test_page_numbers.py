@@ -189,24 +189,30 @@ async def test_an_interrupted_upgrade_keeps_text_from_ocr(index, tmp_path, monke
     result = _OCRProgress(1, pages={1: SCAN}).to_result(exhausted=False)
     monkeypatch.setattr(ocr, "_load_from_cache", lambda key: result)
     assert (await index.index_all())["indexed"] == 1
-    assert await stored_text(index, document) == f"{SCAN}\n\nReceived\n\nLate"
+    assert await stored_text(index, document) == f"Received\n\n{SCAN}\n\nLate"
 
 
-@pytest.mark.parametrize("scan", [False, True])
-async def test_passages_without_offsets_are_extracted_again(index, tmp_path, monkeypatch, scan):
+@pytest.mark.parametrize("more", ["", " and stamped"])
+async def test_passages_without_offsets_are_extracted_again(index, tmp_path, monkeypatch, more):
     """The first releases have not recorded where passages begin, and left out some text."""
-    path = write_pdf(tmp_path / "a.pdf", [(50, 700, "Received")] if scan else prose("Apple"))
-    document = await older(index, path, SCAN if scan else "Apple line 0", 1)
+    lines = [f"Item {number} was delivered" for number in range(8)]
+    path = write_pdf(tmp_path / "a.pdf", *([(50, 700, line)] for line in lines))
+    text = extract_content(path).text
+    monkeypatch.setattr(settings, "max_chunk_chars", 90)
+    monkeypatch.setattr(settings, "chunk_overlap_chars", 30)
+    document = await older(index, path, text.replace(lines[4], lines[4] + more), 8)
     client = await index.storage.get_client()
     await client.delete_payload("pages", ["char_start", "char_end", "source_layout"], Filter())
+    former = [payload["content"] for payload in await index._text_payloads(document.id)]
+    assert len(former) > 2 and sum(map(len, former)) > len(text) + 30
     result = await index.index_all()
-    if scan:  # Its text is from OCR, which is not available now.
+    if more:  # It is from OCR, which is not available now.
         assert result["indexed"] == 0 and "former text is kept" in result["errors"][0]
         payloads = await index._text_payloads(document.id)
-        assert [payload["content"] for payload in payloads] == [SCAN]
+        assert [payload["content"] for payload in payloads] == former
     else:
         assert result["indexed"] == 1
-        assert await stored_text(index, document) == extract_content(path).text
+        assert await stored_text(index, document) == text
 
 
 async def test_text_with_a_gap_is_extracted_again(index, tmp_path, monkeypatch):
@@ -279,16 +285,39 @@ async def test_only_a_loss_of_words_is_refused_without_ocr(index, tmp_path, monk
     document = await older(index, path, SCAN, 1)
     # Other settings divide the same text into other passages.
     monkeypatch.setattr(settings, "max_chunk_chars", 1000)
-    await index.index_document(document.id, f"{SCAN} and a comment", needs_ocr=True)
+    await index.index_document(document.id, f"{SCAN} and a comment", unread_pages=[1])
     late = "Received, with a comment that is longer than everything that OCR has read from the scan"
     with pytest.raises(ExtractionError, match="former text is kept"):
-        await index.index_document(document.id, late, needs_ocr=True)
+        await index.index_document(document.id, late, unread_pages=[1])
     assert await stored_text(index, document) == f"{SCAN} and a comment"
     # Nobody asks for OCR if only page images are wanted, and it may have read another file.
     await index.index_document(document.id, late)
     index.document_store.update(document.id, content_hash="changed")
-    await index.index_document(document.id, "Received", needs_ocr=True)
+    await index.index_document(document.id, "Received", unread_pages=[1])
     assert await stored_text(index, document) == "Received"
+
+
+@pytest.mark.parametrize("unread", [{"attempts": {2: 9}}, {"page_count": 1}])
+async def test_a_page_that_ocr_cannot_read_again_keeps_its_text(
+    index, tmp_path, monkeypatch, unread
+):
+    path = write_pdf(tmp_path / "a.pdf", [(50, 700, "Approved")], [])
+    read = _OCRProgress(2, pages={1: "Approved by Ella", 2: "Signed by Jane"})
+    document = await older(index, path, read.to_result(exhausted=False).content.text, 2)
+    # OCR has read the first page in another way, and has failed for the second or left it out.
+    progress = _OCRProgress(**{"page_count": 2, "pages": {1: "Approved by Elia"}} | unread)
+    result = progress.to_result(exhausted=True)
+    monkeypatch.setattr(ocr, "_load_from_cache", lambda key: result)
+    assert "former text is kept" in (await index.index_all(force=True))["errors"][0]
+    assert "Signed by Jane" in await stored_text(index, document)
+    # The first page is no reason, not even if the pages of the former text are unknown.
+    client = await index.storage.get_client()
+    for text, unknown in (("", []), ("Signed by Jane", ["char_start"])):
+        read.pages[2] = text
+        await older(index, path, read.to_result(exhausted=False).content.text, 2)
+        await client.delete_payload("pages", unknown, Filter())
+        assert (await index.index_all(force=True))["indexed"] == 1
+        assert "Approved by Elia" in await stored_text(index, document)
 
 
 async def test_every_word_from_ocr_counts_but_not_its_page_headers(index, tmp_path):
@@ -296,8 +325,8 @@ async def test_every_word_from_ocr_counts_but_not_its_page_headers(index, tmp_pa
     path = write_pdf(tmp_path / "a.pdf", [(50, 700, "Parcel")], [])
     document = await older(index, path, read.content.text, 2)
     with pytest.raises(ExtractionError, match="former text is kept"):
-        await index.index_document(document.id, "Parcel", needs_ocr=True)
-    await index.index_document(document.id, "Parcel\n\nAP489102", needs_ocr=True)
+        await index.index_document(document.id, "Parcel", unread_pages=[1])
+    await index.index_document(document.id, "Parcel\n\nAP489102", unread_pages=[1])
     assert await stored_text(index, document) == "Parcel\n\nAP489102"
 
 
