@@ -4,17 +4,16 @@ from __future__ import annotations
 
 import logging
 import re
-import unicodedata
-from collections import Counter
 from collections.abc import Callable, Set
 from contextlib import closing, suppress
 from io import BufferedReader, BytesIO
-from itertools import accumulate, pairwise, zip_longest
+from itertools import accumulate, pairwise
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 from mcp_docs.extraction.markitdown_extractor import extract_pdf_text_markitdown
+from mcp_docs.extraction.readings import UNDECODED, complete, merge
 from mcp_docs.models import ExtractedContent, ExtractionError
 
 if TYPE_CHECKING:
@@ -26,8 +25,6 @@ logger = logging.getLogger(__name__)
 TEXT_VERSION = 1  # Raise it to have the text of indexed PDFs completed once more, see update_text()
 MIN_WORDS_PER_PAGE = 10  # A PDF with fewer is likely scanned, and OCR is attempted.
 PAGE_BREAK = "\n\n\f"
-# What pdfminer writes for the letters of a font that does not tell what they are
-UNDECODED = re.compile(r"\(cid:\d+\)")
 _PDFIUM = Lock()  # Two threads must not use PDFium at once.
 _HIDDEN = 0b100010  # Flags of annotations that are not shown
 
@@ -54,12 +51,15 @@ def extract_pdf(path: Path) -> ExtractedContent:
 
     try:
         reader = PdfReader(path)
-        printed = _printed_pages(path)
-        text, page_starts = _convert(path, reader, _literals(printed))
         page_count = len(pdf_pages(reader))
+        printed = _printed_pages(path)
+        known = _literals(printed)
+        text, letters = _convert(path, reader, known)
         # What only PDFium finds can be a form that the scan was printed on.
-        needs_ocr = len(text.split()) < MIN_WORDS_PER_PAGE * max(1, page_count)
-        text, page_starts = _add_printed(text, page_starts, printed)
+        words = UNDECODED.sub("", text).split()
+        needs_ocr = len(words) < MIN_WORDS_PER_PAGE * max(1, page_count)
+        text = _decode(text, known)
+        text, page_starts = _add_printed(text, _page_starts(text, letters), printed)
 
         # Get metadata
         metadata: dict[str, Any] = dict(reader.metadata) if reader.metadata else {}
@@ -105,21 +105,32 @@ def add_entries(path: Path, text: str, page_starts: list[int]) -> tuple[str, lis
 
 
 def add_ocr(content: ExtractedContent, read: ExtractedContent) -> ExtractedContent:
-    """The text of a scan: what OCR has read, and the lines of the file with words it lacks.
+    """Every word that a scan has in the file or that OCR has read, page by page.
 
-    If the file has nearly every word that OCR has read, its text is complete, and exact.
+    The text in the file is exact, so it stays as it is if OCR has found nothing else.
     """
+    from mcp_docs.extraction.ocr import split_page_header
+
     content.needs_ocr = False
-    if not lacks_words(content.text, read.text):
+    starts, printed = read.page_starts or [], _cut(content.text, content.page_starts or [])
+    if not starts or not printed:
+        starts, printed = [0], [content.text]
+    printed = [page.strip("\n\f") for page in printed] + [""] * (len(starts) - len(printed))
+    # OCR can end before the last page.
+    starts = starts + [len(read.text)] * (len(printed) - len(starts))
+    pages = [split_page_header(page.rstrip("\n\f")) for page in _cut(read.text, starts)]
+    merged = [merge(own, body) for own, (_, body) in zip(printed, pages, strict=True)]
+    if merged == printed:
         return content
-    starts = read.page_starts or []
-    if starts and content.page_starts:
-        pages = zip_longest(
-            _cut(read.text, starts), _cut(content.text, content.page_starts), fillvalue=""
-        )
-        lines = [_lines_beyond(page, printed) for page, printed in pages]
-        read.text, read.page_starts = _append(read.text, starts, lines)
-        read.word_count = len(read.text.split())
+    heads = [head for head, _ in pages]
+    read.text, starts = _edit(
+        read.text,
+        starts,
+        lambda page, number: "\n\n".join(filter(None, [heads[number], merged[number]])),
+    )
+    read.page_starts = starts if read.page_starts and content.page_starts else []
+    read.page_count = content.page_count
+    read.word_count = len(read.text.split())
     read.extraction_method = "ocr"
     return read
 
@@ -157,7 +168,7 @@ def update_text(
         starts = stored_page_starts(text, max(page_count, len(pdf_pages(reader))), known)
     if not starts and not text.startswith("--- Page "):  # Not from OCR
         # MarkItDown has found tables or lost pages.
-        letters = _count_letters(_cut(*_convert(path, reader, known)))
+        letters = _convert(path, reader, known)[1]
         starts = _page_starts(_decode(text, known, keep_length=True), letters)
         if not starts and page_count > 1:
             return None
@@ -202,7 +213,7 @@ def _decode(text: str, known: Set[str], *, keep_length: bool = False) -> str:
 
 
 def _convert(path: Path, reader: PdfReader, known: Set[str]) -> tuple[str, list[int]]:
-    """MarkItDown's text of a PDF, and where in it each page begins, if that can be told."""
+    """MarkItDown's text of a PDF, and how many letters and digits each page has, if known."""
     from pypdf import PdfWriter
 
     page_count = len(pdf_pages(reader))
@@ -221,13 +232,12 @@ def _convert(path: Path, reader: PdfReader, known: Set[str]) -> tuple[str, list[
                 text, letters = repaired
         except Exception as e:
             logger.warning(f"Cannot repair {path.name}: {e}")
-    return text, _page_starts(text, letters) if len(letters) == page_count else []
+    return text, letters if len(letters) == page_count else []
 
 
 def _convert_file(
     file: BufferedReader | BytesIO, page_count: int, known: Set[str]
 ) -> tuple[str, list[int]]:
-    """MarkItDown's text of a PDF, and how many letters and digits are from each page."""
     import pdfplumber
 
     text, pages = extract_pdf_text_markitdown(file)
@@ -242,7 +252,7 @@ def _convert_file(
         except Exception as e:
             logger.debug(f"Cannot tell the pages apart: {e}")
             pages = []
-    return _decode(text, known), _count_letters([_decode(page, known) for page in pages])
+    return text, _count_letters([_decode(page, known) for page in pages])
 
 
 def _count_letters(pages: list[str]) -> list[int]:
@@ -333,71 +343,9 @@ def _printed_pages(path: Path) -> list[str]:
 def _add_printed(text: str, page_starts: list[int], printed: list[str]) -> tuple[str, list[int]]:
     """Add the words that only PDFium has found on a page."""
     if page_starts and len(page_starts) == len(printed):
-        return _edit(text, page_starts, lambda page, number: _complete(page, printed[number]))
-    complete = _complete(text, "\n".join(printed))
-    return complete, page_starts if complete == text else []
-
-
-def _complete(page: str, other: str) -> str:
-    """A page with the words that only another reading of it has or tells apart."""
-    if not page.strip():
-        return other
-    ours, found = Counter(_split(page)), _split(other)
-    theirs = Counter(found)
-    missing, extra = theirs - ours, ours - theirs
-
-    def count(words: Counter[str]) -> int:
-        return sum(number for word, number in words.items() if len(word) > 2)
-
-    # Some words always differ, as PDFium joins some as well.
-    if count(missing) <= max(5, count(theirs) // 10, count(extra)):
-        return page
-    if _are_joined(extra, found, missing):
-        return other  # It has everything that the page has.
-    lines = _lines_beyond(page, other)
-    return "\n\n".join([page, "\n".join(lines)]) if lines else page
-
-
-def _lines_beyond(page: str, other: str) -> list[str]:
-    """The lines of another reading of a page with a word that this one lacks."""
-    words = set(_split(page))
-    return [line for line in other.split("\n") if not words.issuperset(_split(line))]
-
-
-def _are_joined(words: Counter[str], found: list[str], missing: Counter[str]) -> bool:
-    """Whether each of these words consists of others that follow each other, and are missing."""
-    letters = "".join(found)
-    places = {start: number for number, start in enumerate(accumulate(map(len, found), initial=0))}
-    missing = missing.copy()
-    for word in words.elements():
-        start = letters.find(word)
-        while start >= 0:
-            first, end = places.get(start), places.get(start + len(word))
-            if first is not None and end is not None:
-                parts = Counter(found[first:end])
-                if parts <= missing:
-                    missing -= parts
-                    break
-            start = letters.find(word, start + 1)
-        else:
-            return False
-    return True
-
-
-def lacks_words(text: str, former: str) -> bool:
-    """Whether a text lacks more than a tenth of the words that another one has.
-
-    It can have them within others, as readers join some.
-    """
-    letters = "".join(_split(text))
-    words = Counter(_split(former))
-    lacking = sum(max(0, number - letters.count(word)) for word, number in words.items())
-    return lacking * 10 > words.total()
-
-
-def _split(text: str) -> list[str]:
-    text = unicodedata.normalize("NFKC", UNDECODED.sub(" ", text)).casefold()
-    return re.findall(r"[^\W_]+", text)
+        return _edit(text, page_starts, lambda page, number: complete(page, printed[number]))
+    whole = complete(text, "\n".join(printed))
+    return whole, page_starts if whole == text else []
 
 
 def _entries(page: PageObject) -> list[str]:

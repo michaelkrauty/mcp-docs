@@ -223,8 +223,8 @@ def test_words_that_only_pdfium_finds_are_added(tmp_path, monkeypatch):
     printed = pdf._printed_pages(path)
     assert len(printed) == 3 and "Banana line 0" in printed[1]
     printed[0] = printed[0].replace("Apple line", "Appleline")  # Not a missing word
-    added = "\n".join(["Bananaline 1", *(f"Only pdfium{i} found it" for i in range(30)), "12"])
-    printed[1] = f"Banana line 1\n{added}"
+    added = "\n".join([*(f"Only pdfium{i} found it" for i in range(30)), "12"])
+    printed[1] = f"Banana line 1\nBananaline 2\n{added}"
     monkeypatch.setattr(pdf, "_printed_pages", lambda path: printed)
     content = extract_content(path)
     first, second, third = pages_of(plain)
@@ -244,23 +244,6 @@ def test_words_that_pdfium_joins_stay_apart(tmp_path, words):
     text = extract_pdf(path).text
     assert "12 35 16 32 44" in text or "Routing number 556123" in text
     assert "INCOME" in text or "ACCOUNTS" not in text
-
-
-def test_a_page_is_only_replaced_by_one_with_all_of_its_words():
-    page = "Shippingauthorizationapprovaldatetimeaccount ID:123456\n\n123 456"
-    other = "Shipping\nauthorization\napproval\ndate\ntime\naccount\nID:12\n34\n56\n123456"
-    assert pdf._complete(page, other).startswith(f"{page}\n\nShipping\nauthorization")
-    assert pdf._complete(page.replace("123 456", ""), other) == other
-    # Nor may it lack a repetition.
-    page = "Important clause. Important clause."
-    other = "Important clause. The supplier delivers every item before the agreed date in writing."
-    assert pdf._complete(page, other) == f"{page}\n\n{other}"
-    page, other = "onetwo onetwo", "one two three four five six seven eight nine ten"
-    assert pdf._complete(page, other) == f"{page}\n\n{other}"
-    assert pdf._complete(page, f"one two {other}") == f"one two {other}"
-    # Without a new word there is nothing to add.
-    page, other = "one two three four and more", "one two three four " * 5
-    assert pdf._complete(page, other) == page
 
 
 def test_undecoded_letters_are_left_out(tmp_path, monkeypatch):
@@ -430,14 +413,16 @@ def test_ocr_text_that_quotes_a_page_header(tmp_path, monkeypatch, second):
 
 
 def test_finished_ocr_is_used_without_an_endpoint(tmp_path, monkeypatch):
-    path = write_pdf(tmp_path / "scan.pdf", [(50, 700, "Receipt")])
-    assert extract_content(path).text.strip() == "Receipt"
-    monkeypatch.setattr(ocr, "_load_from_cache", lambda key: ocr_result("Receipt for two chairs"))
+    label = "Put this label on the outside of the parcel"
+    path = write_pdf(tmp_path / "scan.pdf", [(50, 700, label)])
+    assert extract_content(path).text.strip() == label
+    # A single number can be all that matters.
+    monkeypatch.setattr(ocr, "_load_from_cache", lambda key: ocr_result(f"{label}\nAP489102"))
     content = extract_content(path)
-    assert (content.text, content.extraction_method) == ("Receipt for two chairs", "ocr")
+    assert (content.text, content.extraction_method) == (f"{label}\nAP489102", "ocr")
     failed = ocr._OCRProgress(1, attempts={1: 9}).to_result(exhausted=True)
     monkeypatch.setattr(ocr, "_load_from_cache", lambda key: failed)
-    assert extract_content(path).text.strip() == "Receipt"
+    assert extract_content(path).text.strip() == label
 
 
 @pytest.fixture
@@ -468,26 +453,34 @@ def test_text_that_only_pdfium_reads_is_enough_without_ocr(scanned):
     assert (content.word_count, content.needs_ocr) == (41, True)
 
 
-def test_repeated_words_count():
-    once, twice = "Approved payment.", "Approved payment. Approved payment."
-    assert pdf.lacks_words(once, twice) and not pdf.lacks_words(twice, once)
-    assert not pdf.lacks_words("Approvedpayment. Approvedpayment.", twice)
-
-
 def test_exact_text_is_better_than_ocr_that_adds_nothing(scanned):
-    content = scanned([f"Received\n{LABELS}", LABELS], [f"Rece1ved {LABELS}", LABELS])
-    assert pages_of(content) == [f"Received\n{LABELS}", LABELS]
+    printed = [f"Received\n{LABELS}", LABELS]
+    content = scanned(printed, [f"Received {LABELS}".replace("\n", " "), LABELS])
+    assert pages_of(content) == printed
     assert (content.extraction_method, content.needs_ocr) == ("", False)
 
 
 @pytest.mark.parametrize("second", [["and more"], [""], []])
-def test_ocr_keeps_the_words_that_only_the_file_has(scanned, second):
-    """It can leave out what is printed on a form, or end before the last page."""
-    content = scanned([f"Received\n{LABELS}", "Last page"], ["What was written there", *second])
+def test_ocr_and_the_file_complete_each_other(scanned, second):
+    """OCR can leave out what is printed on a form, or end before the last page."""
+    content = scanned([f"Received\n{LABELS}", "Last page"], ["Written by hand", *second])
     first, last = pages_of(content)
-    assert first.endswith(f"What was written there\n\nReceived\n{LABELS}")
-    assert last.endswith("and more\n\nLast page" if "and more" in second else "Last page")
+    assert first.endswith(f"Received\n{LABELS}\n\nWritten by hand")
+    assert last.endswith("Last page\n\nand more" if "and more" in second else "Last page")
     assert (content.extraction_method, content.needs_ocr) == ("ocr", False)
+    assert content.page_count == 2
+
+
+def test_undecoded_letters_do_not_make_a_scan_a_text(scanned, monkeypatch):
+    """What takes their place separates words, which are one too few for two pages here."""
+    garbled = LABELS.replace("label1\n", "label1(cid:4):") + "\n\n\f"
+    monkeypatch.setattr(
+        pdf, "extract_pdf_text_markitdown", lambda file: (garbled, garbled.split("\f"))
+    )
+    content = scanned([], ["Forty chairs", ""])
+    words = LABELS.replace("label1\n", "label1 :")
+    assert pages_of(content)[0].endswith(f"{words}\n\nForty chairs")
+    assert content.extraction_method == "ocr"
 
 
 def test_ocr_text_tells_where_pages_begin():

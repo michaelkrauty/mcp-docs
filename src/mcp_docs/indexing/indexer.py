@@ -49,13 +49,9 @@ from vector_core.utils.hashing import compute_file_hash
 from mcp_docs.embedding import EmbeddingCollection, embedding_operation
 from mcp_docs.errors import error_message
 from mcp_docs.extraction.extractor import extract_content
-from mcp_docs.extraction.ocr import IncompleteOCRError
-from mcp_docs.extraction.pdf import (
-    TEXT_VERSION,
-    lacks_words,
-    stored_page_starts,
-    update_text,
-)
+from mcp_docs.extraction.ocr import IncompleteOCRError, without_page_headers
+from mcp_docs.extraction.pdf import TEXT_VERSION, stored_page_starts, update_text
+from mcp_docs.extraction.readings import compare
 from mcp_docs.indexing.chunker import chunk_document
 from mcp_docs.indexing.visuals import media_store, render_visuals, visual_pages
 from mcp_docs.indexing.vocabulary import (
@@ -84,7 +80,6 @@ from mcp_docs.storage.database import DocumentStore, DocumentVisual
 logger = logging.getLogger(__name__)
 
 SOURCE_LAYOUT_VERSION = 2
-OLD_OVERLAP = 500  # How many characters passages of the first layout share at most
 # Someone may be waiting for a single document, or for the collection lock while
 # its summary is refreshed, so writing one gives up on an unavailable embedding
 # service after this many seconds. index_all() keeps the longer default, to
@@ -108,19 +103,17 @@ def _is_complete(payload: dict[str, Any]) -> bool:
 
 
 def _join_passages(payloads: list[dict[str, Any]], *, gaps: bool = False) -> str | None:
-    """The text that a document's passages are from. With a gap it is None, unless allowed."""
+    """The text that a document's passages are from. With gaps it is None, unless allowed."""
     passages = [p for p in payloads if p["type"] == "doc_chunk" and not is_derived_fragment(p)]
     text = ""
     end = 0  # Where in the document it ends so far
     for number, payload in enumerate(sorted(passages, key=lambda p: p.get("chunk_index") or 0)):
         content, start = payload.get("content") or "", payload.get("char_start")
-        if start is None:  # An early release has not recorded it, and left out whitespace.
-            sizes = range(min(OLD_OVERLAP, len(content)), 20, -1)
-            shared = next((size for size in sizes if text.endswith(content[:size])), 0)
-            content = content if shared or not text else f"\n\n{content}"
-            start = end - shared
-        if not gaps and (payload.get("chunk_index") != number or start > end):
-            return None
+        if start is None or start > end or payload.get("chunk_index") != number:
+            if not gaps:  # Without offsets, it is from a release that has left out some text.
+                return None
+            start = end if start is None else start
+            text += "\n"
         text += content[max(0, end - start) :]
         end = max(end, start + len(content))
     return text
@@ -472,7 +465,8 @@ class DocumentIndexer(EmbeddingCollection):
         if needs_ocr:
             stored = await self._text_payloads(document.id)
             former = [p for p in stored if p.get("content_hash") == document.content_hash]
-            if lacks_words(*(_join_passages(p, gaps=True) or "" for p in (canonical, former))):
+            texts = (_join_passages(p, gaps=True) or "" for p in (canonical, former))
+            if compare(*map(without_page_headers, texts))[1]:
                 raise ExtractionError("OCR is not available now, so its former text is kept")
         tokens = self._token_set(payload["content"] for payload in canonical)
         was_indexed, previous = await self._indexed_token_set(document.id)
@@ -620,8 +614,7 @@ class DocumentIndexer(EmbeddingCollection):
                 raise SourceChangedError("Document was changed meanwhile")
             return ""
         new_text, page_starts = updated
-        old_layout = any("char_start" not in p for p in stored if p["type"] == "doc_chunk")
-        if new_text != text or old_layout:
+        if new_text != text:
             await self.index_document(
                 document.id,
                 new_text,

@@ -192,30 +192,21 @@ async def test_an_interrupted_upgrade_keeps_text_from_ocr(index, tmp_path, monke
     assert await stored_text(index, document) == f"{SCAN}\n\nReceived\n\nLate"
 
 
-@pytest.mark.parametrize("overlap", [0, 60])
-async def test_passages_without_offsets_need_no_ocr(index, tmp_path, monkeypatch, overlap):
-    """The first releases have not recorded where passages begin, and left out whitespace."""
-    lines = [" ".join(f"word{n}" for n in range(start, start + 9)) for start in range(0, 180, 9)]
-    pages = ["\n\n".join(lines[:10]), "\n\n".join(lines[10:])]
-    text = "\n\n".join(f"--- Page {n} ---\n\n{page}" for n, page in enumerate(pages, 1))
-    path = annotate(write_pdf(tmp_path / "a.pdf", [], []), 2, comment("Late"))
-    monkeypatch.setattr(settings, "max_chunk_chars", 300)
-    monkeypatch.setattr(settings, "chunk_overlap_chars", overlap)
-    document = await older(index, path, text, 2)
+@pytest.mark.parametrize("scan", [False, True])
+async def test_passages_without_offsets_are_extracted_again(index, tmp_path, monkeypatch, scan):
+    """The first releases have not recorded where passages begin, and left out some text."""
+    path = write_pdf(tmp_path / "a.pdf", [(50, 700, "Received")] if scan else prose("Apple"))
+    document = await older(index, path, SCAN if scan else "Apple line 0", 1)
     client = await index.storage.get_client()
-    for record in (await client.scroll("pages", limit=99))[0]:
-        if record.payload["type"] == "doc_chunk":
-            payload = {"content": record.payload["content"].strip()}
-            await client.set_payload("pages", payload, points=[record.id])
     await client.delete_payload("pages", ["char_start", "char_end", "source_layout"], Filter())
-    monkeypatch.setattr(settings, "max_chunk_chars", 1000)
     result = await index.index_all()
-    assert (result["page_numbers_added"], result["indexed"], result.get("errors")) == (1, 0, None)
-    stored = await stored_text(index, document)
-    assert stored == f"{text}\n\nLate"
-    points = await index.storage.scroll_points("pages", max_results=0)
-    starts = [0, stored.index("--- Page 2")]
-    assert all((p["page_starts"], p["source_layout"]) == (starts, 2) for p in points)
+    if scan:  # Its text is from OCR, which is not available now.
+        assert result["indexed"] == 0 and "former text is kept" in result["errors"][0]
+        payloads = await index._text_payloads(document.id)
+        assert [payload["content"] for payload in payloads] == [SCAN]
+    else:
+        assert result["indexed"] == 1
+        assert await stored_text(index, document) == extract_content(path).text
 
 
 async def test_text_with_a_gap_is_extracted_again(index, tmp_path, monkeypatch):
@@ -298,6 +289,16 @@ async def test_only_a_loss_of_words_is_refused_without_ocr(index, tmp_path, monk
     index.document_store.update(document.id, content_hash="changed")
     await index.index_document(document.id, "Received", needs_ocr=True)
     assert await stored_text(index, document) == "Received"
+
+
+async def test_every_word_from_ocr_counts_but_not_its_page_headers(index, tmp_path):
+    read = _OCRProgress(2, pages={1: "Parcel AP489102"}, attempts={2: 9}).to_result(exhausted=True)
+    path = write_pdf(tmp_path / "a.pdf", [(50, 700, "Parcel")], [])
+    document = await older(index, path, read.content.text, 2)
+    with pytest.raises(ExtractionError, match="former text is kept"):
+        await index.index_document(document.id, "Parcel", needs_ocr=True)
+    await index.index_document(document.id, "Parcel\n\nAP489102", needs_ocr=True)
+    assert await stored_text(index, document) == "Parcel\n\nAP489102"
 
 
 class Turns:

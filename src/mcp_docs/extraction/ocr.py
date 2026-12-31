@@ -422,6 +422,20 @@ def _remove_progress(cache_key: str) -> None:
 
 
 _PAGE_HEADER = re.compile(r"^--- Page (\d+) ---\n\n", re.MULTILINE)
+# What was not read: the headers, and the placeholders of failed pages
+_ADDED_LINES = re.compile(r"^(?:--- Page \d+ ---|\[OCR failed for page \d+\])$", re.MULTILINE)
+
+
+def split_page_header(page: str) -> tuple[str, str]:
+    """What this module has added to a page, and what OCR has read there."""
+    match = re.match(r"(?:--- Page \d+ ---\n\n)?(?:\[OCR failed for page \d+\]\Z)?", page)
+    end = match.end() if match else 0
+    return page[:end].strip(), page[end:]
+
+
+def without_page_headers(text: str) -> str:
+    """A text without the lines that this module adds to what OCR has read."""
+    return _ADDED_LINES.sub("", text)
 
 
 def _page_headers(

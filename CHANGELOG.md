@@ -2,7 +2,7 @@
 
 ## [3.6.0] - 2026-12-31
 
-This release uses vector-core 3.0.2. Files that are already indexed keep their index. Run `docs index --all` once, which reads all PDFs again. It gives them page numbers, and embeds only the text of those of which something was missing. PDFs whose file is not there at the moment are listed and completed in a later run.
+This release uses vector-core 3.0.2. Files that are already indexed keep their index. Run `docs index --all` once, which reads all PDFs again. It gives them page numbers, and embeds only the text of those of which something was missing. PDFs whose file is not there at the moment are listed and completed in a later run. Those that a version before 1.5.0 indexed are extracted again, and scans among them need OCR for that.
 
 ### Added
 
@@ -12,14 +12,14 @@ This release uses vector-core 3.0.2. Files that are already indexed keep their i
 ### Changed
 
 - `docs index --all` locks the index only to choose the documents and to write each of them. Other commands that write had to wait until the whole run was over.
-- The text of a scan is what OCR has read, along with words that only the file has, such as those of a form that it was printed on. If the file has all of that text, it is used instead, as it is exact.
+- The text of a scan has every word that OCR has read on a page or that is in the file, such as the labels of a form that was filled in by hand. Before, it was the longer one of the two. If OCR finds nothing else, the text of the file is used as it is.
 - What OCR has read from a file is used again without a vision endpoint, too.
 
 ### Fixed
 
 - PDFs with a damaged table of references lost pages without any notice, up to ten of twelve, because the library that reads the text does not find them. Such files are now repaired in memory before they are read.
 - Pages of which MarkItDown misses many words or runs them together get them from PDFium. Letters that neither can decode are left out, so that a file without other text goes to OCR if that is configured.
-- A scan no longer loses what OCR has read from it if it is indexed again while OCR is not available. The upgrade of an index from an early release does not repeat OCR either.
+- A scan no longer loses what OCR has read from it if it is indexed again while OCR is not available. It keeps its former text then, and is reported.
 
 ## [3.5.1] - 2026-12-30
 

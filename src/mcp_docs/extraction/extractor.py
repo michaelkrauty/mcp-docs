@@ -195,7 +195,6 @@ class ContentExtractor:
                 f"({settings.ocr_vision_url}) is reachable and mcp-docs[ocr] is installed."
             )
 
-        # Only use OCR result if it actually got more content
         return add_ocr(result, ocr_result)
 
 
