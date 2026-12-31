@@ -8,6 +8,7 @@ import pytest
 from vector_core.embeddings.sparse import SparseVector
 
 from mcp_docs.extraction import extract_content
+from mcp_docs.extraction.pdf import TEXT_VERSION
 from mcp_docs.indexing.indexer import SOURCE_LAYOUT_VERSION, DocumentIndexer
 from mcp_docs.models import DocumentType, ExtractionStatus
 
@@ -68,6 +69,8 @@ async def test_incremental_text_repair_runs_once_without_reextracting_pdf(
                 "old normalized body",
                 [0.1] * 4,
                 chunk_index=0,
+                char_start=0,
+                char_end=19,
                 source_layout=2,
             ),
         ]
@@ -89,6 +92,9 @@ async def test_incremental_text_repair_runs_once_without_reextracting_pdf(
 
     extraction = MagicMock(side_effect=extract)
     monkeypatch.setattr("mcp_docs.indexing.indexer.extract_content", extraction)
+    monkeypatch.setattr(
+        "mcp_docs.indexing.indexer.update_text", lambda path, text, *known: (text, [0])
+    )
     result = await indexer.index_all(force=False)
     assert result["indexed"] == 2
     assert not result["errors"]
@@ -101,6 +107,8 @@ async def test_incremental_text_repair_runs_once_without_reextracting_pdf(
         assert point.payload["source_layout"] == 2
         if point.payload["type"] == "doc_chunk" and point.payload["document_id"] != pdf_id:
             assert point.payload["content"] == sources[point.payload["document_id"]]
+    for point in pdf_before.values():
+        point.payload |= {"page_starts": [0], "pdf_text_version": TEXT_VERSION}
     assert {identifier: storage.points[identifier] for identifier in pdf_before} == pdf_before
     current = [document_store.read(doc.id) for doc in documents]
     assert current[0].title == "Custom title"

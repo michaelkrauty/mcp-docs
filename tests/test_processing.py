@@ -67,7 +67,7 @@ def fake_indexer(store, **methods):
     """An indexer that only records what is indexed."""
     indexer = MagicMock(**methods)
 
-    async def index(document_id, text, *, expected_content_hash, verify_source, mark_indexed):
+    async def index(document_id, text, *, expected_content_hash, mark_indexed, **kwargs):
         assert store.read(document_id).content_hash == expected_content_hash and not mark_indexed
         return 1
 

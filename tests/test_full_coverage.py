@@ -348,6 +348,7 @@ async def test_same_content_current_document_cannot_hide_legacy_document(
     legacy = legacy.model_copy(update={"extraction_status": ExtractionStatus.INDEXED})
     store = MagicMock()
     store.iter_all.return_value = iter([original, legacy])
+    store.read.side_effect = {original.id: original, legacy.id: legacy}.get
     store.count.return_value = 2
     storage = FakeStorage()
     vocab = MagicMock()

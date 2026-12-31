@@ -193,7 +193,7 @@ async def get_document(
     result = document.to_dict()
     if start_char is not None:
         engine = await deps.search_engine()
-        start, text, total = await engine.read_text(document.id, max(0, start_char))
+        start, text, total, page = await engine.read_text(document.id, max(0, start_char))
         end = start + len(text)
         # An image has no body text in the index.
         expected = document.word_count and document.doc_type != DocumentType.IMAGE
@@ -207,6 +207,7 @@ async def get_document(
             "total_chars": total,
             "char_start": start,
             "char_end": end,
+            **({"page_number": page} if page else {}),
             "truncated": end < total,
             "content": text,
         }

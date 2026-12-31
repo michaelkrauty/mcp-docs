@@ -198,8 +198,6 @@ class DocumentChunk(_Model):
     document_id: UUID
     chunk_index: int
     content: str
-    page_start: int | None
-    page_end: int | None
     section_title: str | None
     char_start: int
     char_end: int
@@ -227,9 +225,13 @@ class ExtractedContent(_Model):
     text: str
     title: str | None
     page_count: int | None
-    word_count: int
+    # Where each page begins in the text of a PDF, or empty if that cannot be told
+    page_starts: list[int] | None = None
+    word_count: int  # Without what was entered on a PDF, as a scan can have that, too
     profiled_tables: int = 0
     metadata: dict = Field(default_factory=dict)
+    # Pages of a PDF that seems to be scanned, but that OCR has not read
+    unread_pages: list[int] = Field(default_factory=list)
     # How the text was obtained, when it matters to visual indexing:
     # "text", "ocr", "visual_only", "empty" or "image". Empty means unknown.
     extraction_method: str = ""

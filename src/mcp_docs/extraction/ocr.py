@@ -9,6 +9,7 @@ import math
 import os
 import re
 import tempfile
+from bisect import bisect_left
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -141,7 +142,12 @@ class _OCRResult:
     content: ExtractedContent
     # Cache bookkeeping, not per-page rendering settings or document metadata.
     page_limit: int | None
-    page_starts: list[int] | None
+    page_starts: list[int] | None  # Of the pages that have text
+
+    def __post_init__(self) -> None:
+        self.content.page_starts = merged_page_starts(
+            self.content.text, self.content.page_count or 0, self.page_starts
+        )
 
     def covers(self, limit: int) -> bool:
         """A result shorter than its limit reached the end of the PDF."""
@@ -416,25 +422,37 @@ def _remove_progress(cache_key: str) -> None:
 
 
 _PAGE_HEADER = re.compile(r"^--- Page (\d+) ---\n\n", re.MULTILINE)
+# What was not read: the headers, and the placeholders of failed pages
+_ADDED_LINES = re.compile(r"^(?:--- Page \d+ ---|\[OCR failed for page \d+\])$", re.MULTILINE)
 
 
-def _cached_page_bodies(entry: _OCRResult) -> dict[int, str] | None:
-    """Invert _merge_pages, allowing for quoted page headers in the OCR text."""
-    text = entry.content.text
-    page_count = entry.content.page_count or 0
-    if page_count == 1:
-        return {1: text}
-    if not text:
-        return {}
+def split_page_header(page: str) -> tuple[str, str]:
+    """What this module has added to a page, and what OCR has read there."""
+    match = re.match(r"(?:--- Page \d+ ---\n\n)?(?:\[OCR failed for page \d+\]\Z)?", page)
+    end = match.end() if match else 0
+    return page[:end].strip(), page[end:]
 
-    if entry.page_starts is None:
+
+def without_page_headers(text: str) -> str:
+    """A text without the lines that this module adds to what OCR has read."""
+    return _ADDED_LINES.sub("", text)
+
+
+def _page_headers(
+    text: str, page_count: int, header_starts: Any = None
+) -> list[re.Match[str]] | None:
+    """The headers in a text of _merge_pages, at ``header_starts`` if these are known.
+
+    The text of a page can quote others.
+    """
+    if header_starts is None:
         # Older caches have no offsets. Only accept recognizable merged text.
         headers = list(_PAGE_HEADER.finditer(text))
     else:
-        if not isinstance(entry.page_starts, list):
+        if not isinstance(header_starts, list):
             return None
         headers = []
-        for start in entry.page_starts:
+        for start in header_starts:
             if not isinstance(start, int) or not 0 <= start < len(text):
                 return None
             header = _PAGE_HEADER.match(text, start)
@@ -450,6 +468,33 @@ def _cached_page_bodies(entry: _OCRResult) -> dict[int, str] | None:
         or numbers[-1] > page_count
     ):
         return None
+    return headers
+
+
+def merged_page_starts(text: str, page_count: int, header_starts: Any = None) -> list[int]:
+    """Where each page begins in a text of _merge_pages, or an empty list for another text."""
+    if page_count == 1 or not text:
+        return [0] * page_count
+    headers = _page_headers(text, page_count, header_starts)
+    if headers is None:
+        return []
+    # A page without text begins where the next one does.
+    numbers = [int(header.group(1)) for header in headers]
+    starts = [*(header.start() for header in headers), len(text)]
+    return [starts[bisect_left(numbers, page)] for page in range(1, page_count + 1)]
+
+
+def _cached_page_bodies(entry: _OCRResult) -> dict[int, str] | None:
+    """Invert _merge_pages, allowing for quoted page headers in the OCR text."""
+    text = entry.content.text
+    page_count = entry.content.page_count or 0
+    if page_count == 1:
+        return {1: text}
+    if not text:
+        return {}
+    headers = _page_headers(text, page_count, entry.page_starts)
+    if headers is None:
+        return None
 
     bodies: dict[int, str] = {}
     for index, header in enumerate(headers):
@@ -460,7 +505,7 @@ def _cached_page_bodies(entry: _OCRResult) -> dict[int, str] | None:
             body = body[:-2]
         else:
             body = text[header.end() :]
-        bodies[numbers[index]] = body
+        bodies[int(header.group(1))] = body
     return bodies
 
 
@@ -868,6 +913,12 @@ async def _resume_ocr(path: Path, cache_key: str) -> ExtractedContent:
     except OSError as e:
         logger.error(f"Failed to save OCR progress {cache_key[:12]}...: {e}")
     return result
+
+
+def cached_text(path: Path) -> ExtractedContent | None:
+    """What OCR has read from a file before, if that is finished. It needs no endpoint."""
+    entry = _load_from_cache(_get_cache_key(path)) if settings.ocr_cache_enabled else None
+    return entry.content if entry is not None and _is_final(entry.content) else None
 
 
 def extract_scanned_pdf_sync(path: Path) -> ExtractedContent:

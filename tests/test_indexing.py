@@ -75,15 +75,13 @@ Third paragraph with even more content."""
         text = "Short document."
         doc_id = uuid4()
 
-        result = chunker.chunk(doc_id, text, page_count=5)
+        result = chunker.chunk(doc_id, text)
 
         chunk = result.chunks[0]
         assert chunk.document_id == doc_id
         assert chunk.chunk_index == 0
         assert chunk.char_start == 0
         assert chunk.char_end == len(text)
-        assert chunk.page_start == 1
-        assert chunk.page_end == 5
 
     def test_overlap_between_chunks(self) -> None:
         """Paragraph chunks have overlap for context."""
@@ -116,16 +114,6 @@ class TestChunkDocumentHelper:
         assert len(chunks) == 1
         assert chunks[0].document_id == doc_id
         assert chunks[0].content == text
-
-    def test_chunk_document_with_page_count(self) -> None:
-        """chunk_document passes page_count to chunks."""
-        text = "This is a test document."
-        doc_id = uuid4()
-
-        chunks = chunk_document(doc_id, text, page_count=10)
-
-        assert chunks[0].page_start == 1
-        assert chunks[0].page_end == 10
 
 
 class TestDocumentIndexerScrollPoints:
@@ -686,7 +674,7 @@ class TestIndexAllForceRebuild:
                 call_order.append("create")
                 return ["POINT"]
 
-            async def record_replace(_doc_id, _points) -> None:
+            async def record_replace(_document, _points, _page_starts, unread_pages) -> None:
                 call_order.append("replace")
 
             fake_storage = MagicMock()

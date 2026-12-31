@@ -43,7 +43,7 @@ def test_empty_selection_never_reads(monkeypatch, config, policy, cap, method, c
 def test_unknown_page_count_and_clamp(monkeypatch, config):
     pages = [SimpleNamespace(extract_text=lambda: "word " * 10)]
     monkeypatch.setattr(
-        "pypdf.PdfReader", lambda _: SimpleNamespace(is_encrypted=False, pages=pages)
+        "pypdf.PdfReader", lambda _: SimpleNamespace(is_encrypted=False, flattened_pages=pages)
     )
     assert visuals.select_pdf_pages(Path("x"), doc(None)) == [1]
     assert visuals.select_pdf_pages(Path("x"), doc(5)) == [1]

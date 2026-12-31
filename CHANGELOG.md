@@ -1,5 +1,27 @@
 # Changelog
 
+## [3.6.0] - 2026-12-31
+
+This release uses vector-core 3.0.2. Files that are already indexed keep their index. Run `docs index --all` once, which reads all PDFs again. It gives them page numbers, and embeds only the text of those of which something was missing. PDFs whose file is not there at the moment are listed and completed in a later run. Those that a version before 1.5.0 indexed are extracted and embedded again, and scans among them need OCR for that.
+
+### Added
+
+- Passages from a PDF have the page of the match in `page_number`, in results as well as in `docs show --from` and `docs show --chunks`, unless its text does not tell the pages apart. `docs show ID --page N` saves an image of that page.
+- What was entered on a PDF is part of its text: form fields with their labels, signatures with name and date, and comments. Before, only OCR could find those that are visible.
+
+### Changed
+
+- `docs index --all` locks the index only to choose the documents and to write each of them. Other commands that write had to wait until the whole run was over.
+- A page of a scan has the text that is in the file, such as the labels of a form that was filled in by hand, and the text that OCR has read, or only one of them if it has every word of the other. Before, the whole document had the longer one of the two.
+- What OCR has read from a file is used again without a vision endpoint, too.
+
+### Fixed
+
+- PDFs with a damaged table of references lost pages without any notice, up to ten of twelve, because the library that reads the text does not find them. Such files are now repaired in memory before they are read.
+- Pages of which MarkItDown misses many words or runs them together get them from PDFium. Letters that neither can decode are left out, so that a file without other text goes to OCR if that is configured.
+- Words in which a PDF has a single character for `fi`, `fl` or `ff` are found by keyword and by `docs grep`.
+- A scan no longer loses what OCR has read from it if it is indexed again while OCR is not available or fails for some of its pages. It keeps its former text then, and is reported.
+
 ## [3.5.1] - 2026-12-30
 
 This release uses vector-core 3.0.1. Existing indexes need no rebuild.

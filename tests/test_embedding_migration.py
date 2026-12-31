@@ -139,9 +139,9 @@ async def test_incremental_index_migrates_indexed_missing_source(
     assert result["indexed"] == 0
     assert result["total"] == 1
     assert result["unavailable_sources"][0]["document_id"] == str(doc.id)
-    ensure.assert_awaited_once()
+    # First to look for PDFs without page numbers, then to index
+    assert events == ["resolved", "locked", "resolved", "unlocked"]
     assert document_store.read(doc.id) == before
-    assert events == ["locked", "resolved", "unlocked"]
     vocab.register_codebase.assert_not_called()
     vocab.update_codebase_incremental.assert_not_called()
     embedder.embed_batch.assert_not_awaited()
@@ -183,6 +183,40 @@ async def test_index_document_persists_input_and_is_only_locked_to_write(
         doc.filename,
         "Previously extracted text",
     ]
+
+
+@pytest.mark.parametrize("change", [None, "tags", "content"])
+async def test_index_all_is_only_locked_to_write(
+    routing, document_store, sample_text, monkeypatch, change
+):
+    """Others can write while it embeds one document after another."""
+    events, _ = routing
+    doc = document_store.register(sample_text)
+    document_store.update(doc.id, extraction_status=ExtractionStatus.EXTRACTED)
+    storage, embedder, vocab = components()
+    indexer = DocumentIndexer(document_store, storage, embedder, vocab, "documents")
+    vectors = embedder.embed_all.side_effect
+
+    async def embed(texts, **kwargs):
+        assert events.count("locked") == events.count("unlocked")
+        if change == "tags":
+            document_store.update_tags(doc.id, ["new"])
+        elif change == "content":
+            document_store.update(doc.id, content_hash="changed")
+        return vectors(texts, **kwargs)
+
+    embedder.embed_all.side_effect = embed
+    upsert = AsyncMock()
+    monkeypatch.setattr("mcp_docs.indexing.indexer.upsert_fragment_group", upsert)
+    storage.get_client.return_value.scroll.return_value = ([], None)
+    result = await indexer.index_all()
+    status = document_store.read(doc.id).extraction_status
+    if change is None:
+        assert (result["indexed"], result["errors"], status) == (1, None, "indexed")
+        assert upsert.await_count == 2
+    else:
+        assert (result["indexed"], len(result["errors"]), status) == (0, 1, "extracted")
+        upsert.assert_not_awaited()
 
 
 @pytest.mark.parametrize("change", ["tags", "filename", "content", "deleted"])

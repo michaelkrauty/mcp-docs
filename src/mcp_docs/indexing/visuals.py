@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from vector_core.embeddings.media import MediaStore, NormalizedImage, normalize_image
 
 from mcp_docs.extraction.ocr import _page_runs, _pdf2image
+from mcp_docs.extraction.pdf import MIN_WORDS_PER_PAGE, pdf_pages
 from mcp_docs.models import Document, DocumentType
 from mcp_docs.settings import settings
 
@@ -27,7 +28,6 @@ logger = logging.getLogger(__name__)
 # Extraction methods that mean the PDF has no usable text layer.
 SCANNED_METHODS = frozenset({"ocr", "visual_only", "empty"})
 # Below this many words per page a PDF is mostly pictures.
-MIN_WORDS_PER_PAGE = 10
 RENDER_BATCH_PAGES = 20
 
 
@@ -65,17 +65,17 @@ def _open_pdf(path: Path) -> Iterator[PdfReader]:
 
 def pdf_page_count(path: Path) -> int:
     with _open_pdf(path) as reader:
-        return len(reader.pages)
+        return len(pdf_pages(reader))
 
 
 def _has_embedded_images(path: Path, pages: int) -> bool:
     from pypdf.errors import PdfReadError
 
     with _open_pdf(path) as reader:
-        for index in range(min(pages, len(reader.pages))):
+        for index, page in enumerate(pdf_pages(reader)[:pages]):
             try:
                 # Lists image XObjects without decoding them.
-                if len(reader.pages[index].images):
+                if len(page.images):
                     return True
             except PdfReadError:
                 raise
@@ -97,8 +97,9 @@ def select_pdf_pages(path: Path, document: Document, extraction_method: str = ""
             # Backfills lack the extraction method. The registered word count
             # may include OCR, so check the original text layer instead.
             with _open_pdf(path) as reader:
-                pages = [p for p in pages if p <= len(reader.pages)]
-                words = sum(len((reader.pages[p - 1].extract_text() or "").split()) for p in pages)
+                present = pdf_pages(reader)[: len(pages)]
+                words = sum(len((page.extract_text() or "").split()) for page in present)
+                pages = pages[: len(present)]
             if words < MIN_WORDS_PER_PAGE * len(pages):
                 return []
     if not pages or settings.visual_pages == "all":

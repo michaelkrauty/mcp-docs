@@ -40,7 +40,7 @@ class DocumentChunker:
         if self.max_chars <= 0 or self.overlap_chars < 0:
             raise ValueError("Chunk size must be positive and overlap nonnegative")
 
-    def chunk(self, document_id: UUID, text: str, page_count: int | None = None) -> ChunkingResult:
+    def chunk(self, document_id: UUID, text: str) -> ChunkingResult:
         if not text.strip():
             return ChunkingResult([], "single")
 
@@ -75,8 +75,6 @@ class DocumentChunker:
                     document_id=document_id,
                     chunk_index=len(chunks),
                     content=text[start:end],
-                    page_start=1 if strategy == "single" and page_count else None,
-                    page_end=page_count if strategy == "single" else None,
                     section_title=title,
                     char_start=start,
                     char_end=end,
@@ -89,8 +87,6 @@ class DocumentChunker:
         return ChunkingResult(chunks, strategy)
 
 
-def chunk_document(
-    document_id: UUID, text: str, page_count: int | None = None
-) -> list[DocumentChunk]:
+def chunk_document(document_id: UUID, text: str) -> list[DocumentChunk]:
     """Return source-coordinate passages, including every heading and tail."""
-    return DocumentChunker().chunk(document_id, text, page_count).chunks
+    return DocumentChunker().chunk(document_id, text).chunks

@@ -3,10 +3,11 @@
 import asyncio
 import hashlib
 import logging
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 import anyio
@@ -48,7 +49,9 @@ from vector_core.utils.hashing import compute_file_hash
 from mcp_docs.embedding import EmbeddingCollection, embedding_operation
 from mcp_docs.errors import error_message
 from mcp_docs.extraction.extractor import extract_content
-from mcp_docs.extraction.ocr import IncompleteOCRError
+from mcp_docs.extraction.ocr import IncompleteOCRError, without_page_headers
+from mcp_docs.extraction.pdf import TEXT_VERSION, cut_pages, stored_page_starts, update_text
+from mcp_docs.extraction.readings import compare
 from mcp_docs.indexing.chunker import chunk_document
 from mcp_docs.indexing.visuals import media_store, render_visuals, visual_pages
 from mcp_docs.indexing.vocabulary import (
@@ -63,6 +66,7 @@ from mcp_docs.models import (
     DocumentChunk,
     DocumentStatus,
     DocumentType,
+    ExtractedContent,
     ExtractionError,
     ExtractionStatus,
     IndexDeletionError,
@@ -83,6 +87,58 @@ SOURCE_LAYOUT_VERSION = 2
 SINGLE_WRITE_RETRY_TIMEOUT = 30.0
 NO_SPARSE = SparseVector(indices=[], values=[])
 VISUAL_FILTER = FieldCondition(key="modality", match=MatchValue(value="visual"))
+
+
+def _unavailable(document: Document) -> dict[str, str]:
+    return {
+        "document_id": str(document.id),
+        "path": document.path,
+        "reason": "Source unavailable; retained index left unchanged",
+    }
+
+
+def _is_complete(payload: dict[str, Any]) -> bool:
+    """Whether a point of a PDF is from this release, or was checked by it."""
+    return payload.get("pdf_text_version") == TEXT_VERSION
+
+
+def _passages(payloads: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A document's passages in order, without the fragments of long ones."""
+    passages = [p for p in payloads if p["type"] == "doc_chunk" and not is_derived_fragment(p)]
+    return sorted(passages, key=lambda p: p.get("chunk_index") or 0)
+
+
+def _join_passages(payloads: list[dict[str, Any]]) -> str | None:
+    """The text that a document's passages are from, or None if a part of it is missing.
+
+    That is so for all passages without offsets, as their release left out some text.
+    """
+    text = ""
+    for number, payload in enumerate(_passages(payloads)):
+        start = payload.get("char_start")
+        if start is None or start > len(text) or payload.get("chunk_index") != number:
+            return None
+        text += (payload.get("content") or "")[len(text) - start :]
+    return text
+
+
+def _loses_words(
+    text: str, page_starts: list[int], former: list[dict[str, Any]], unread: Sequence[int]
+) -> bool:
+    """Whether a scan lacks words of its former passages on pages that OCR has not read now."""
+    before = _join_passages(former)
+    starts: list[int] = []
+    if before is not None:
+        starts = former[0].get("page_starts") or stored_page_starts(before, len(page_starts))
+    if page_starts and len(starts) == len(page_starts):
+        pages, before_pages = cut_pages(text, page_starts), cut_pages(before or "", starts)
+        pairs = [(pages[number - 1], before_pages[number - 1]) for number in unread]
+    elif before is None:  # Passages can overlap, so each of them is looked for on its own.
+        pairs = [(text, payload.get("content") or "") for payload in _passages(former)]
+    else:
+        # Without page boundaries, any missing word could be on an unread page.
+        pairs = [(text, before)]
+    return any(compare(*map(without_page_headers, pair))[1] for pair in pairs)
 
 
 def _same_metadata(first: Document, second: Document) -> bool:
@@ -331,6 +387,9 @@ class DocumentIndexer(EmbeddingCollection):
         verify_source: bool = False,
         mark_indexed: bool = True,
         profiled_tables: int | None = None,
+        page_starts: list[int] | None = None,
+        unread_pages: Sequence[int] = (),
+        indexed_at: datetime | None = None,
     ) -> int:
         """
         Index a single document.
@@ -346,6 +405,9 @@ class DocumentIndexer(EmbeddingCollection):
                 checked under the write lock.
             verify_source: Whether the file on disk must match it, too
             mark_indexed: Leave false when publishing required visuals next.
+            page_starts: Where each page begins in ``content``, if it has pages
+            unread_pages: Pages of a scan that OCR could not read for ``content``
+            indexed_at: When the registration last changed, if ``content`` depends on that
 
         Returns:
             Number of points indexed
@@ -375,12 +437,14 @@ class DocumentIndexer(EmbeddingCollection):
             await self.ensure_collection()
             current = self._read_version(document_id, document.content_hash)
             assert current is not None
+            if indexed_at not in (None, current.indexed_at):
+                raise SourceChangedError("Document was indexed meanwhile")
             if verify_source:
                 await self._verify_registered_source(current)
             if not _same_metadata(current, document):
                 # Renamed or tagged meanwhile. Its chunks are in the embedding cache now.
                 points = await embed(current)
-            await self._publish_document(document_id, points)
+            await self._publish_document(current, points, page_starts, unread_pages=unread_pages)
             if mark_indexed:
                 if profiled_tables is not None:
                     current.profiled_tables = profiled_tables
@@ -404,27 +468,208 @@ class DocumentIndexer(EmbeddingCollection):
             )
         return document
 
-    async def _publish_document(self, document_id: UUID, points: list[PointStruct]) -> None:
-        """Replace a document's text points with new ones that lack only their sparse vectors."""
-        tokens = self._token_set(
-            (point.payload or {})["content"]
-            for point in points
-            if not is_derived_fragment(point.payload or {})
-        )
-        was_indexed, previous = await self._indexed_token_set(document_id)
+    async def _publish_document(
+        self,
+        document: Document,
+        points: list[PointStruct],
+        page_starts: list[int] | None = None,
+        *,
+        unread_pages: Sequence[int] = (),
+    ) -> None:
+        """Replace a document's text points with new ones that lack only their sparse vectors.
+
+        Raises:
+            ExtractionError: If a scan would lose what OCR has read from the same file
+        """
+        canonical = [
+            payload for point in points if not is_derived_fragment(payload := point.payload or {})
+        ]
+        if unread_pages:
+            stored = await self._text_payloads(document.id)
+            former = [p for p in stored if p.get("content_hash") == document.content_hash]
+            text = _join_passages(canonical) or ""
+            if former and _loses_words(text, page_starts or [], former, unread_pages):
+                raise ExtractionError("OCR could not read every page, so the former text is kept")
+        tokens = self._token_set(payload["content"] for payload in canonical)
+        was_indexed, previous = await self._indexed_token_set(document.id)
         await self._write_counted(
-            document_id,
+            document.id,
             points,
             tokens,
             previous if was_indexed else None,
-            partial(self._replace_document_points, document_id, points),
+            partial(self._replace_document_points, document.id, points),
         )
+        if page_starts is not None:
+            await self._store_page_starts(document.id, page_starts, complete=True)
+
+    async def _store_page_starts(
+        self, document_id: UUID, page_starts: list[int], *, complete: bool
+    ) -> None:
+        """Tell all text points of a PDF, fragments too, where its pages begin.
+
+        If its text is complete, too, _upgrade_pdfs() does not look at it any more.
+        """
+        assert self.storage is not None
+        payload: dict[str, Any] = {"page_starts": page_starts}
+        if complete:
+            payload["pdf_text_version"] = TEXT_VERSION
+        await self.storage.update_payload(
+            self.collection_name,
+            [
+                FieldCondition(key="document_id", match=MatchValue(value=str(document_id))),
+                FieldCondition(key="type", match=MatchAny(any=TEXT_POINT_TYPES)),
+            ],
+            payload,
+        )
+
+    async def _text_payloads(self, document_id: UUID) -> list[dict[str, Any]]:
+        """The payloads of a document's passages and their fragments, or of its summary alone."""
+        assert self.storage is not None
+        found: dict[str, list[dict[str, Any]]] = {}
+        async for record in self.storage.scroll_records(
+            self.collection_name,
+            [
+                FieldCondition(key="document_id", match=MatchValue(value=str(document_id))),
+                FieldCondition(key="type", match=MatchAny(any=TEXT_POINT_TYPES)),
+            ],
+            payload_fields=[
+                "type",
+                "content",
+                "content_hash",
+                "chunk_index",
+                "char_start",
+                "page_starts",
+                "pdf_text_version",
+                FRAGMENT_KEY,
+            ],
+            limit=64,
+        ):
+            payload = record.payload or {}
+            found.setdefault(payload["type"], []).append(payload)
+        return found.get("doc_chunk") or found.get("document") or []
+
+    async def _upgrade_pdfs(self) -> dict[str, Any]:
+        """Complete the PDFs that an older release indexed, and tell where their pages begin.
+
+        Their files are read again, but only a text that has become another one is embedded.
+
+        Returns:
+            How many have got page numbers, what has failed, and which files were unavailable
+        """
+        complete: dict[str, dict[str, bool]] = {point_type: {} for point_type in TEXT_POINT_TYPES}
+        async with self.collection_operation(write=False, embeds=False):
+            assert self.storage is not None
+            async for record in self.storage.scroll_records(
+                self.collection_name,
+                [
+                    FieldCondition(key="type", match=MatchAny(any=TEXT_POINT_TYPES)),
+                    FieldCondition(key="doc_type", match=MatchValue(value="pdf")),
+                ],
+                payload_fields=["document_id", "type", "pdf_text_version"],
+            ):
+                payload = record.payload or {}
+                owner, found = str(payload.get("document_id")), complete[payload["type"]]
+                found[owner] = found.get(owner, True) and _is_complete(payload)
+        # A change of tags replaces the summary, which therefore only counts without passages.
+        owners = complete["document"] | complete["doc_chunk"]
+        report: dict[str, Any] = {"numbered": 0, "errors": [], "unavailable": []}
+        if all(owners.values()):
+            return report
+        for document in self.document_store.iter_all(extraction_status=ExtractionStatus.INDEXED):
+            if owners.get(str(document.id), True) or document.status == DocumentStatus.DELETED:
+                continue
+            try:
+                done = await self._upgrade_pdf(document)
+            except Exception as e:
+                logger.warning(f"Cannot complete {document.filename}: {e}")
+                report["errors"].append(f"{document.filename}: {error_message(e)}")
+                if isinstance(e, CircuitBreakerOpenError):
+                    break  # Every other document would wait out the same outage in turn.
+            else:
+                report["numbered"] += done == "numbered"
+                if done == "unavailable":
+                    report["unavailable"].append(document)
+        return report
+
+    async def _upgrade_pdf(self, document: Document) -> str:
+        """Do that for one PDF, once more if others have changed it meanwhile."""
+        for _ in range(3):
+            try:
+                return await self._upgrade_unchanged_pdf(document)
+            except SourceChangedError as e:
+                changed = e
+            current = self.document_store.read(document.id)
+            if (
+                current is None
+                or current.status == DocumentStatus.DELETED
+                or current.extraction_status != ExtractionStatus.INDEXED
+                or current.content_hash != document.content_hash
+            ):
+                return ""  # Whoever has done that indexes it.
+            document = current
+        raise changed
+
+    async def _upgrade_unchanged_pdf(self, document: Document) -> str:
+        """Returns "numbered" if its pages are known by now, or "unavailable" for its file."""
+        async with self.collection_operation(write=False, embeds=False):
+            stored = await self._text_payloads(document.id)
+        if all(map(_is_complete, stored)):
+            return ""  # Others have done it.
+        numbered = all("page_starts" in payload for payload in stored)
+        # Those without a version were found while the file was not there.
+        page_starts = next((p["page_starts"] for p in stored if "pdf_text_version" in p), None)
+        text = _join_passages(stored)
+        path, page_count = Path(document.path), document.page_count or 0
+        try:
+            available = await asyncio.to_thread(compute_file_hash, path) == document.content_hash
+        except OSError:
+            available = False
+        updated = None
+        if available and text is not None:
+            updated = await asyncio.to_thread(update_text, path, text, page_count, page_starts)
+        elif not available:
+            if numbered or text is None:
+                return "unavailable"
+            updated = text, stored_page_starts(text, page_count)  # That needs no file.
+        if updated is None:
+            if not self.document_store.revert_to_extracted(document, "Its text is outdated"):
+                raise SourceChangedError("Document was changed meanwhile")
+            return ""
+        new_text, page_starts = updated
+        if new_text != text:
+            await self.index_document(
+                document.id,
+                new_text,
+                document.content_hash,
+                verify_source=True,
+                page_starts=page_starts,
+                indexed_at=document.indexed_at,
+            )
+        else:
+            async with self.collection_operation(write=True, embeds=False):
+                current = self.document_store.read(document.id)
+                if current is None or current.indexed_at != document.indexed_at:
+                    raise SourceChangedError("Document was changed meanwhile")
+                await self._store_page_starts(document.id, page_starts, complete=available)
+        if not available:
+            return "unavailable"
+        return "numbered" if page_starts and not numbered else ""
 
     async def index_all(self, force: bool = False, *, include_visuals: bool = False) -> dict:
         """Index text, then publish required visuals outside the text write lock."""
         pending: list[tuple[Document, str]] = []
         try:
+            upgrade = {} if force else await self._upgrade_pdfs()
             result = await self._index_all_text(force, pending)
+            if upgrade.get("numbered"):
+                result["page_numbers_added"] = upgrade["numbered"]
+            if upgrade.get("errors"):
+                result["errors"] = [*upgrade["errors"], *(result.get("errors") or [])]
+            if upgrade.get("unavailable"):
+                result["unavailable_sources"] = [
+                    *map(_unavailable, upgrade["unavailable"]),
+                    *(result.get("unavailable_sources") or []),
+                ]
             outage: CircuitBreakerOpenError | None = result.pop("outage", None)
             # Backfill only already-indexed documents. Required jobs are still
             # EXTRACTED, so --force cannot render them twice.
@@ -454,10 +699,11 @@ class DocumentIndexer(EmbeddingCollection):
                 self.document_store.release_attempt(document.id, attempt)
         return result
 
-    @embedding_operation(write=True)
     async def _index_all_text(self, force: bool, pending: list[tuple[Document, str]]) -> dict:
         """
         Index the text of all extracted documents, and of indexed ones that are out of date.
+
+        That can take days, so others can write between two documents.
 
         Args:
             force: Index every document again, and count the vocabulary anew
@@ -467,49 +713,10 @@ class DocumentIndexer(EmbeddingCollection):
             Status dict with indexed count, points, errors, and the error of an
             embedding outage that ended the run early
         """
-        await self._ensure_components()
-        await self.ensure_collection()
-        if force:
-            await self._recount_vocabulary()
-
-        # Index the entire corpus. iter_all() streams every matching document;
-        # query()/list_summaries() default to a 50-row limit and would silently
-        # truncate a larger backlog.
-        #
-        # Include indexed sources so a changed source-layout policy invalidates
-        # old representations. Matching current hashes avoid re-extraction.
-        # Documents of deleted files have left the index, and a running process
-        # indexes what it has extracted.
-        selection = {ExtractionStatus.EXTRACTED, ExtractionStatus.INDEXED}
-        docs_to_index = [
-            doc
-            for doc in self.document_store.iter_all(extraction_status=selection)
-            if doc.status != DocumentStatus.DELETED
-            and (
-                doc.extraction_status == ExtractionStatus.INDEXED
-                or not self.document_store.is_being_processed(doc.id)
-            )
-        ]
-
-        if not docs_to_index:
+        docs_to_index = await self._select_outdated(force)
+        if docs_to_index is None:
             logger.info("No documents to index")
             return {"indexed": 0, "total": self.document_store.count()}
-
-        # Filter for incremental updates
-        if not force:
-            indexed_hashes = await self._get_indexed_hashes()
-            registered = self.document_store.list_indexed()
-            with_text = [document_id for document_id, has_text in registered.items() if has_text]
-            assert self.storage is not None
-            gaps = await without_chunks(self.storage, self.collection_name, with_text)
-            docs_to_index = [
-                doc
-                for doc in docs_to_index
-                if doc.extraction_status == ExtractionStatus.EXTRACTED
-                or self._doc_hash(doc) not in indexed_hashes
-                or str(doc.id) in gaps
-            ]
-
         if not docs_to_index:
             logger.info("All documents already indexed")
             return {"indexed": 0, "total": self.document_store.count(), "skipped": True}
@@ -522,21 +729,20 @@ class DocumentIndexer(EmbeddingCollection):
         unavailable_sources: list[dict[str, str]] = []
         outage: CircuitBreakerOpenError | None = None
 
-        for position, doc in enumerate(docs_to_index):
+        for position, selected in enumerate(docs_to_index):
+            doc = self.document_store.read(selected.id)
+            if doc is None or doc.status == DocumentStatus.DELETED or self._is_taken(selected, doc):
+                continue
+            known = doc.model_copy()
             try:
                 if not Path(doc.path).exists():
                     logger.warning(f"Document file not found: {doc.path}")
                     errors.append(f"{doc.filename}: file not found")
-                    unavailable_sources.append(
-                        {
-                            "document_id": str(doc.id),
-                            "path": doc.path,
-                            "reason": "Source unavailable; retained index left unchanged",
-                        }
-                    )
+                    unavailable_sources.append(_unavailable(doc))
                     continue
                 # Content is not stored in the database, so extract it again.
-                summary, chunks = self._split_document(doc, await self._extract_again(doc))
+                extracted = await self._extract_again(doc)
+                summary, chunks = self._split_document(doc, extracted.text)
             except Exception as e:
                 logger.warning(f"Failed to extract {doc.filename}: {e}")
                 if isinstance(e, IncompleteOCRError):  # Scans retry it then.
@@ -545,15 +751,25 @@ class DocumentIndexer(EmbeddingCollection):
                 continue
 
             try:
-                points = await self._build_points(doc, summary, chunks)
-                await self._verify_registered_source(doc)
-                await self._publish_document(doc.id, points)
-                total_points += len(points)
-                logger.debug(f"Indexed {doc.filename}: {len(points)} points")
-                if doc.requires_visuals():
-                    pending.append((doc, self.document_store.start_indexing(doc)))
-                    continue
-                self.document_store.mark_indexed(doc)
+                async with self.collection_operation(write=False):
+                    points = await self._build_points(doc, summary, chunks)
+                async with self.collection_operation(write=True):
+                    current = self._read_version(doc.id, doc.content_hash)
+                    assert current is not None
+                    if self._is_taken(known, current):
+                        continue
+                    if not _same_metadata(current, known):
+                        raise SourceChangedError("It was moved or tagged meanwhile; index it again")
+                    await self._verify_registered_source(doc)
+                    await self._publish_document(
+                        doc, points, extracted.page_starts, unread_pages=extracted.unread_pages
+                    )
+                    total_points += len(points)
+                    logger.debug(f"Indexed {doc.filename}: {len(points)} points")
+                    if doc.requires_visuals():
+                        pending.append((doc, self.document_store.start_indexing(doc)))
+                        continue
+                    self.document_store.mark_indexed(doc)
                 profiles += doc.profiled_tables
                 indexed_count += 1
             except CircuitBreakerOpenError as e:
@@ -580,8 +796,61 @@ class DocumentIndexer(EmbeddingCollection):
             "outage": outage,
         }
 
-    async def _extract_again(self, doc: Document) -> str:
-        """Extract a registered document's text, and update its metadata in place."""
+    def _is_taken(self, before: Document, now: Document) -> bool:
+        """Whether others have indexed a document since it was read before, or are about to."""
+        return now.indexed_at != before.indexed_at and (
+            now.extraction_status == ExtractionStatus.INDEXED
+            or self.document_store.is_being_processed(now.id)
+        )
+
+    @embedding_operation(write=True)
+    async def _select_outdated(self, force: bool) -> list[Document] | None:
+        """The documents to index, or None if there are none at all."""
+        await self._ensure_components()
+        await self.ensure_collection()
+        if force:
+            await self._recount_vocabulary()
+
+        # Index the entire corpus. iter_all() streams every matching document;
+        # query()/list_summaries() default to a 50-row limit and would silently
+        # truncate a larger backlog.
+        #
+        # Include indexed sources so a changed source-layout policy invalidates
+        # old representations. Matching current hashes avoid re-extraction.
+        # Documents of deleted files have left the index, and a running process
+        # indexes what it has extracted.
+        selection = {ExtractionStatus.EXTRACTED, ExtractionStatus.INDEXED}
+        docs_to_index = [
+            doc
+            for doc in self.document_store.iter_all(extraction_status=selection)
+            if doc.status != DocumentStatus.DELETED
+            and (
+                doc.extraction_status == ExtractionStatus.INDEXED
+                or not self.document_store.is_being_processed(doc.id)
+            )
+        ]
+
+        if not docs_to_index:
+            return None
+
+        # Filter for incremental updates
+        if not force:
+            indexed_hashes = await self._get_indexed_hashes()
+            registered = self.document_store.list_indexed()
+            with_text = [document_id for document_id, has_text in registered.items() if has_text]
+            assert self.storage is not None
+            gaps = await without_chunks(self.storage, self.collection_name, with_text)
+            docs_to_index = [
+                doc
+                for doc in docs_to_index
+                if doc.extraction_status == ExtractionStatus.EXTRACTED
+                or self._doc_hash(doc) not in indexed_hashes
+                or str(doc.id) in gaps
+            ]
+        return docs_to_index
+
+    async def _extract_again(self, doc: Document) -> ExtractedContent:
+        """Extract a registered document's content, and update its metadata in place."""
         if doc.doc_type == DocumentType.IMAGE and not await self.supports_images():
             error = "Image documents require an image-capable embedding profile"
             self.document_store.revert_to_extracted(doc, error)
@@ -609,7 +878,7 @@ class DocumentIndexer(EmbeddingCollection):
             doc.word_count = extracted.word_count
             if doc.doc_type == DocumentType.MD and not doc.title:
                 doc.title = extracted.title
-        return extracted.text
+        return extracted
 
     @staticmethod
     async def _verify_registered_source(document: Document) -> None:
@@ -673,9 +942,7 @@ class DocumentIndexer(EmbeddingCollection):
         """
         if document.doc_type == DocumentType.IMAGE:
             return self._generate_doc_summary(document), []
-        chunks = chunk_document(document.id, content, document.page_count)
-
-        return self._generate_doc_summary(document), chunks
+        return self._generate_doc_summary(document), chunk_document(document.id, content)
 
     async def _build_points(
         self,
