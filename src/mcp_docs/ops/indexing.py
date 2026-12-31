@@ -139,6 +139,8 @@ async def index_document(document_id: str, *, deps: Deps = DEFAULT_DEPS) -> dict
             profiled_tables=extracted.profiled_tables
             if document.doc_type in {DocumentType.CSV, DocumentType.XLSX}
             else None,
+            word_count=extracted.word_count,
+            page_count=extracted.page_count,
             page_starts=extracted.page_starts,
             unread_pages=extracted.unread_pages,
         )

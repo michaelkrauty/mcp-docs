@@ -139,7 +139,7 @@ def extract_docx(path: Path) -> ExtractedContent:
         doc = DocxDocument(str(path))
 
         # Extract text via markitdown (preserves tables, headings, lists)
-        text = extract_text_markitdown(path)
+        text = "\n\n".join(filter(None, [extract_text_markitdown(path), *_margins(doc)]))
 
         # Get metadata from core properties
         title = None
@@ -168,6 +168,35 @@ def extract_docx(path: Path) -> ExtractedContent:
 
     except Exception as e:
         raise ExtractionError(f"Failed to extract DOCX content: {e}") from e
+
+
+def _margins(document: Any) -> list[str]:
+    """The headers, footers and comments of a Word document, which MarkItDown leaves out."""
+    from docx.oxml.ns import qn
+
+    def lines(part: Any) -> Iterator[str]:
+        """Its paragraphs, also those in tables, text boxes and content controls."""
+        for paragraph in part._element.iter(qn("w:p")):
+            runs = paragraph.iter(qn("w:r"))
+            own = (run.text for run in runs if next(run.iterancestors(qn("w:p"))) is paragraph)
+            yield "".join(own).strip()
+
+    found: list[str] = []
+    try:
+        for section in document.sections:
+            pages = [""]
+            if section.different_first_page_header_footer:
+                pages.append("first_page_")
+            if document.settings.odd_and_even_pages_header_footer:
+                pages.append("even_page_")
+            for name in [page + place for place in ("header", "footer") for page in pages]:
+                found += lines(getattr(section, name))
+        for comment in document.comments:
+            text = "\n".join(filter(None, lines(comment)))
+            found.append(f"{comment.author}: {text}" if comment.author and text else text)
+    except Exception as e:
+        logger.warning(f"Cannot read all headers, footers and comments: {e}")
+    return list(dict.fromkeys(filter(None, found)))
 
 
 def extract_doc(path: Path) -> ExtractedContent:

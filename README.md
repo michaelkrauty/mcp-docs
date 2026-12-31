@@ -166,7 +166,7 @@ Results are the same as those of the CLI with `--json`, bounded unless `include_
 |--------|------------|-------|
 | PDF | `.pdf` | Text, tables, form fields and comments, with optional OCR and selective page image indexing |
 | Image | `.png`, `.jpg`, `.jpeg`, `.webp` | Visual indexing with an image-capable profile |
-| Word | `.docx` | Full text via MarkItDown + metadata via python-docx |
+| Word | `.docx` | Text, tables, headers, footers and comments |
 | Word (legacy) | `.doc` | RTF-disguised files only; true DOC requires conversion |
 | PowerPoint | `.pptx` | Slide text via MarkItDown + metadata via python-pptx |
 | PowerPoint (legacy) | `.ppt` | Best-effort via MarkItDown; may require conversion |
@@ -351,7 +351,7 @@ Requires vector-core components:
 External libraries:
 - pypdf (PDF metadata, form fields and comments)
 - pdfplumber and pypdfium2 (PDF pages, and text that markitdown misses)
-- python-docx (DOCX metadata)
+- python-docx (DOCX metadata, headers, footers and comments)
 - python-pptx (PPTX metadata)
 - openpyxl (XLSX cell values)
 - markitdown (text conversion for PDF, DOCX, PPTX, XLS, EPUB chapters, XML, HTML, TXT)

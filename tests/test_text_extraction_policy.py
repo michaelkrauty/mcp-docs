@@ -28,22 +28,57 @@ def test_extraction_policy_changes_only_text_hashes(document_store, sample_text,
     document = document_store.register(sample_text).model_copy(update={"doc_type": doc_type.value})
     indexer = DocumentIndexer(document_store, MagicMock(), MagicMock(), MagicMock())
     assert SOURCE_LAYOUT_VERSION == 2
-    if doc_type in {DocumentType.TXT, DocumentType.MD}:
+    if doc_type in {DocumentType.TXT, DocumentType.MD, DocumentType.DOCX}:
         assert indexer._doc_hash(document) != legacy_hash(document)
     else:
         assert indexer._doc_hash(document) == legacy_hash(document)
 
 
-@pytest.mark.usefixtures("embedding_generation")
-async def test_incremental_text_repair_runs_once_without_reextracting_pdf(
-    document_store, temp_dir, monkeypatch
-):
+@pytest.fixture
+def policy_index(document_store, monkeypatch, embedding_generation):
     storage = FakeStorage()
     vocabulary = MagicMock()
     vocabulary.tokenize.return_value = []
     vocabulary.vectorize_document.side_effect = lambda _: SparseVector(indices=[], values=[])
     indexer = DocumentIndexer(document_store, storage, FakeEmbedder(), vocabulary, "policy")
     monkeypatch.setattr(indexer, "ensure_collection", AsyncMock())
+    return indexer, storage
+
+
+@pytest.mark.parametrize("retag", [False, True])
+async def test_a_word_file_gets_its_header_once_even_after_a_tag_change(
+    document_store, temp_dir, policy_index, retag
+):
+    from docx import Document
+
+    path = temp_dir / "letter.docx"
+    letter = Document()
+    letter.add_paragraph("Hello")
+    letter.sections[0].header.paragraphs[0].text = "Draft 7"
+    letter.save(path)
+    document = document_store.register(path)
+    document = document_store.update(
+        document.id, word_count=1, extraction_status=ExtractionStatus.INDEXED
+    )
+    indexer, storage = policy_index
+    await indexer.index_document(document.id, "Hello")
+    for point in storage.points.values():
+        point.payload.update(source_layout=2, doc_hash=legacy_hash(document))
+    if retag:
+        document = document_store.update_tags(document.id, ["letters"])
+        await indexer.update_document_tags_in_index(document)
+    assert (await indexer.index_all())["indexed"] == 1
+    assert document_store.read(document.id).word_count == 3
+    assert any(p.payload["content"] == "Hello\n\nDraft 7" for p in storage.points.values())
+    document = document_store.update_tags(document.id, ["sent"])
+    await indexer.update_document_tags_in_index(document)
+    assert (await indexer.index_all())["skipped"] is True
+
+
+async def test_incremental_text_repair_runs_once_without_reextracting_pdf(
+    document_store, temp_dir, monkeypatch, policy_index
+):
+    indexer, storage = policy_index
     documents = []
     sources = {}
     for extension in ("txt", "md", "pdf"):

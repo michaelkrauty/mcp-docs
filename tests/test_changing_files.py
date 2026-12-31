@@ -1189,6 +1189,21 @@ def test_index_follows_the_files(steps) -> None:
             world.store.close()
 
 
+async def test_indexing_a_single_file_updates_its_word_and_page_counts(world, monkeypatch):
+    from tests.test_pdf import prose, write_pdf
+
+    path = write_pdf(world.root / "letter.pdf", prose("Apple"), prose("Pear"))
+    doc = world.store.register(path)
+    world.store.update(
+        doc.id, word_count=1, page_count=1, extraction_status=ExtractionStatus.INDEXED
+    )
+    monkeypatch.setattr(world.indexer, "supports_images", AsyncMock(return_value=False))
+    assert (await indexing.index_document(str(doc.id), deps=world.deps))["success"]
+    current = world.store.read(doc.id)
+    assert current.page_count == 2
+    assert current.word_count == len(next(iter(world.index())).split()) > 1
+
+
 @pytest.mark.parametrize("route", ["single", "all", "scan", "server"])
 async def test_unfinished_table_replaces_old_full_text(world, monkeypatch, route):
     from mcp_docs.settings import settings as config

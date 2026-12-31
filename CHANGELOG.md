@@ -1,5 +1,17 @@
 # Changelog
 
+## [3.7.0] - 2026-12-31
+
+Run `docs index --all` once to extract `.docx` files again. Unchanged passages can reuse their cached embeddings.
+
+### Added
+
+- Search now finds headers, footers and comments in Word documents, including the names of comment authors.
+
+### Fixed
+
+- `docs index ID` now updates the word and page counts when it reads a file again. Previously `docs show` could report the old counts alongside the new text.
+
 ## [3.6.0] - 2026-12-31
 
 This release uses vector-core 3.0.2. Files that are already indexed keep their index. Run `docs index --all` once, which reads all PDFs again. It gives them page numbers, and embeds only the text of those of which something was missing. PDFs whose file is not there at the moment are listed and completed in a later run. Those that a version before 1.5.0 indexed are extracted and embedded again, and scans among them need OCR for that.

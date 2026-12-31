@@ -165,7 +165,7 @@ class TestDocumentIndexerScrollPoints:
         filter_conditions = call_args[1]["filter_conditions"]
         assert len(filter_conditions) == 2
         assert filter_conditions[1].key == "source_layout"
-        assert filter_conditions[1].match.value == 2
+        assert filter_conditions[1].match.any == [2, 3]
         # The filter should be a FieldCondition for type="document"
         assert filter_conditions[0].key == "type"
         assert filter_conditions[0].match.value == "document"
