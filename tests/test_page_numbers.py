@@ -326,14 +326,29 @@ async def test_a_page_that_ocr_cannot_read_again_keeps_its_text(
     monkeypatch.setattr(ocr, "_load_from_cache", lambda key: result)
     assert "former text is kept" in (await index.index_all(force=True))["errors"][0]
     assert "Signed by Jane" in await stored_text(index, document)
-    # The first page is no reason, not even if the pages of the former text are unknown.
+    # The first page can change if it is known where the second one begins.
+    read.pages[2] = ""
+    await older(index, path, read.to_result(exhausted=False).content.text, 2)
+    assert (await index.index_all(force=True))["indexed"] == 1
+    assert "Approved by Elia" in await stored_text(index, document)
+
+
+@pytest.mark.parametrize("offsets", [False, True])
+async def test_partial_ocr_keeps_a_signature_when_the_old_page_break_is_unknown(
+    index, tmp_path, offsets
+):
+    path = write_pdf(tmp_path / "a.pdf", [], [])
+    document = await older(index, path, "Approved\n\nSigned by Jane", 2)
     client = await index.storage.get_client()
-    for text, unknown in (("", []), ("Signed by Jane", ["char_start"])):
-        read.pages[2] = text
-        await older(index, path, read.to_result(exhausted=False).content.text, 2)
-        await client.delete_payload("pages", unknown, Filter())
-        assert (await index.index_all(force=True))["indexed"] == 1
-        assert "Approved by Elia" in await stored_text(index, document)
+    if not offsets:
+        await client.delete_payload("pages", ["char_start"], Filter())
+    with pytest.raises(ExtractionError, match="former text is kept"):
+        await index.index_document(document.id, "Approved", page_starts=[0, 8], unread_pages=[2])
+    assert "Signed by Jane" in (await index._text_payloads(document.id))[0]["content"]
+    await index.index_document(
+        document.id, "Approved today\n\nSigned by Jane", page_starts=[0, 16], unread_pages=[2]
+    )
+    assert "today" in await stored_text(index, document)
 
 
 async def test_every_word_from_ocr_counts_but_not_its_page_headers(index, tmp_path):

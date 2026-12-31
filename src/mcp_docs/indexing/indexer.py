@@ -133,11 +133,10 @@ def _loses_words(
     if page_starts and len(starts) == len(page_starts):
         pages, before_pages = cut_pages(text, page_starts), cut_pages(before or "", starts)
         pairs = [(pages[number - 1], before_pages[number - 1]) for number in unread]
-    elif len(unread) < len(page_starts):
-        return False  # It may only have read the other pages in another way.
     elif before is None:  # Passages can overlap, so each of them is looked for on its own.
         pairs = [(text, payload.get("content") or "") for payload in _passages(former)]
     else:
+        # Without page boundaries, any missing word could be on an unread page.
         pairs = [(text, before)]
     return any(compare(*map(without_page_headers, pair))[1] for pair in pairs)
 

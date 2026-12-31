@@ -85,7 +85,7 @@ Use `--json` before or after a command for one JSON value on stdout. Lists, and 
 
 ### Visual search
 
-Standalone PNG, JPEG and WebP files can be registered and searched alongside selectively indexed PDF pages. Install the `media` extra for image normalization; PDF rendering also needs the `ocr` extra and Poppler. Configure an image-capable vector-core embedding profile and a compatible endpoint. A text-only profile cannot index standalone images or perform visual searches. OCR is separate and requires a configured vision endpoint.
+Standalone PNG, JPEG and WebP files can be registered and searched alongside selectively indexed PDF pages. Install the `media` extra for image normalization; PDF rendering also needs the `ocr` extra and Poppler. Configure an image-capable vector-core embedding profile and a compatible endpoint. A text-only profile cannot index standalone images or perform visual searches. OCR is separate. Reading new pages requires a vision endpoint, but a finished OCR result in the cache does not.
 
 ```bash
 docs add photo.png
@@ -251,7 +251,7 @@ max_workers = 2
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `VECTOR_COLLECTION_NAME` | (required for vector operations unless configured elsewhere) | Qdrant collection name |
-| `DOCS_OCR_VISION_URL` | `""` | OpenAI-compatible vision endpoint for OCR (empty = OCR disabled) |
+| `DOCS_OCR_VISION_URL` | `""` | OpenAI-compatible vision endpoint for OCR (empty = cached results only) |
 | `DOCS_OCR_VISION_MODEL` | `""` | Vision model name (empty = let endpoint decide) |
 | `DOCS_OCR_DPI` | `300` | DPI for PDF page rendering |
 | `DOCS_OCR_TIMEOUT` | `180` | Per-page timeout in seconds for OCR requests and for rendering pages with Poppler |
