@@ -1,6 +1,6 @@
 """MCP Docs - Document management with vector search."""
 
-__version__ = "3.5.0"
+__version__ = "3.5.1"
 
 
 def main() -> None:
