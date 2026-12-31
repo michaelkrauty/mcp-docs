@@ -107,20 +107,22 @@ def _is_complete(payload: dict[str, Any]) -> bool:
     return payload.get("pdf_text_version") == TEXT_VERSION
 
 
-def _join_passages(payloads: list[dict[str, Any]]) -> str | None:
-    """The text that a document's passages are from, or None if there is a gap."""
+def _join_passages(payloads: list[dict[str, Any]], *, gaps: bool = False) -> str | None:
+    """The text that a document's passages are from. With a gap it is None, unless allowed."""
     passages = [p for p in payloads if p["type"] == "doc_chunk" and not is_derived_fragment(p)]
     text = ""
+    end = 0  # Where in the document it ends so far
     for number, payload in enumerate(sorted(passages, key=lambda p: p.get("chunk_index") or 0)):
         content, start = payload.get("content") or "", payload.get("char_start")
         if start is None:  # An early release has not recorded it, and left out whitespace.
             sizes = range(min(OLD_OVERLAP, len(content)), 20, -1)
             shared = next((size for size in sizes if text.endswith(content[:size])), 0)
-            text += "" if shared or not text else "\n\n"
-            start = len(text) - shared
-        if payload.get("chunk_index") != number or start > len(text):
+            content = content if shared or not text else f"\n\n{content}"
+            start = end - shared
+        if not gaps and (payload.get("chunk_index") != number or start > end):
             return None
-        text += content[len(text) - start :]
+        text += content[max(0, end - start) :]
+        end = max(end, start + len(content))
     return text
 
 
@@ -468,16 +470,9 @@ class DocumentIndexer(EmbeddingCollection):
             payload for point in points if not is_derived_fragment(payload := point.payload or {})
         ]
         if needs_ocr:
-            new, former = (
-                "\n".join(
-                    payload.get("content") or ""
-                    for payload in payloads
-                    if (payload["type"], payload.get("content_hash"))
-                    == ("doc_chunk", document.content_hash)
-                )
-                for payloads in (canonical, await self._text_payloads(document.id))
-            )
-            if lacks_words(new, former):
+            stored = await self._text_payloads(document.id)
+            former = [p for p in stored if p.get("content_hash") == document.content_hash]
+            if lacks_words(*(_join_passages(p, gaps=True) or "" for p in (canonical, former))):
                 raise ExtractionError("OCR is not available now, so its former text is kept")
         tokens = self._token_set(payload["content"] for payload in canonical)
         was_indexed, previous = await self._indexed_token_set(document.id)

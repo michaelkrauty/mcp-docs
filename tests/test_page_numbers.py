@@ -284,6 +284,7 @@ async def test_page_numbers_of_others_are_not_replaced(index, tmp_path, monkeypa
 async def test_only_a_loss_of_words_is_refused_without_ocr(index, tmp_path, monkeypatch):
     path = write_pdf(tmp_path / "a.pdf", [(50, 700, "Received")])
     monkeypatch.setattr(settings, "max_chunk_chars", 20)
+    monkeypatch.setattr(settings, "chunk_overlap_chars", 10)
     document = await older(index, path, SCAN, 1)
     # Other settings divide the same text into other passages.
     monkeypatch.setattr(settings, "max_chunk_chars", 1000)

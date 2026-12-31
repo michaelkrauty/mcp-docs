@@ -258,6 +258,9 @@ def test_a_page_is_only_replaced_by_one_with_all_of_its_words():
     page, other = "onetwo onetwo", "one two three four five six seven eight nine ten"
     assert pdf._complete(page, other) == f"{page}\n\n{other}"
     assert pdf._complete(page, f"one two {other}") == f"one two {other}"
+    # Without a new word there is nothing to add.
+    page, other = "one two three four and more", "one two three four " * 5
+    assert pdf._complete(page, other) == page
 
 
 def test_undecoded_letters_are_left_out(tmp_path, monkeypatch):
@@ -463,6 +466,12 @@ def test_text_that_only_pdfium_reads_is_enough_without_ocr(scanned):
     content = scanned([f"Received\n{LABELS}", LABELS], None)
     assert pages_of(content) == [f"Received\n{LABELS}", LABELS]
     assert (content.word_count, content.needs_ocr) == (41, True)
+
+
+def test_repeated_words_count():
+    once, twice = "Approved payment.", "Approved payment. Approved payment."
+    assert pdf.lacks_words(once, twice) and not pdf.lacks_words(twice, once)
+    assert not pdf.lacks_words("Approvedpayment. Approvedpayment.", twice)
 
 
 def test_exact_text_is_better_than_ocr_that_adds_nothing(scanned):

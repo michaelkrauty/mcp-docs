@@ -354,7 +354,8 @@ def _complete(page: str, other: str) -> str:
         return page
     if _are_joined(extra, found, missing):
         return other  # It has everything that the page has.
-    return "\n\n".join([page, "\n".join(_lines_beyond(page, other))])
+    lines = _lines_beyond(page, other)
+    return "\n\n".join([page, "\n".join(lines)]) if lines else page
 
 
 def _lines_beyond(page: str, other: str) -> list[str]:
@@ -384,10 +385,14 @@ def _are_joined(words: Counter[str], found: list[str], missing: Counter[str]) ->
 
 
 def lacks_words(text: str, former: str) -> bool:
-    """Whether a text lacks more than a tenth of the words that another one has."""
+    """Whether a text lacks more than a tenth of the words that another one has.
+
+    It can have them within others, as readers join some.
+    """
     letters = "".join(_split(text))
-    words = _split(former)
-    return sum(word not in letters for word in words) * 10 > len(words)
+    words = Counter(_split(former))
+    lacking = sum(max(0, number - letters.count(word)) for word, number in words.items())
+    return lacking * 10 > words.total()
 
 
 def _split(text: str) -> list[str]:
