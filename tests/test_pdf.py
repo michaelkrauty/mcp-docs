@@ -490,6 +490,13 @@ def test_ocr_and_the_file_complete_each_other(scanned, second):
     assert content.unread_pages == ([] if any(second) else [2])
 
 
+def test_ocr_tells_what_it_has_read_even_if_the_pages_of_the_file_are_unknown(scanned, monkeypatch):
+    monkeypatch.setattr(pdf, "_page_starts", lambda text, letters: [])
+    content = scanned([], ["Written by hand", ""])
+    assert content.text == "--- Page 1 ---\n\nReceived\n\nWritten by hand"
+    assert (content.page_starts, content.unread_pages) == ([], [2])
+
+
 def test_undecoded_letters_do_not_make_a_scan_a_text(scanned, monkeypatch):
     """What takes their place separates words, which are one too few for two pages here."""
     garbled = LABELS.replace("label1\n", "label1(cid:4):") + "\n\n\f"

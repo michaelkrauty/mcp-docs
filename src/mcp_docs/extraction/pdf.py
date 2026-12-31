@@ -115,15 +115,21 @@ def add_ocr(content: ExtractedContent, read: ExtractedContent) -> ExtractedConte
     """
     from mcp_docs.extraction.ocr import split_page_header
 
+    def cut(starts: list[int]) -> list[tuple[str, str]]:
+        return [split_page_header(page.rstrip("\n\f")) for page in cut_pages(read.text, starts)]
+
+    # OCR can fail for a page, find nothing there, or end before the last one.
+    pages = cut(read.page_starts or [])
+    found = {number for number, (_, body) in enumerate(pages, 1) if body.strip()}
+    content.unread_pages = [number for number in content.unread_pages if number not in found]
+    read.unread_pages = content.unread_pages
+
     starts, printed = read.page_starts or [], cut_pages(content.text, content.page_starts or [])
     if not starts or not printed:
         starts, printed = [0], [content.text]
     printed = [page.strip("\n\f") for page in printed] + [""] * (len(starts) - len(printed))
     starts = starts + [len(read.text)] * (len(printed) - len(starts))
-    pages = [split_page_header(page.rstrip("\n\f")) for page in cut_pages(read.text, starts)]
-    # OCR can fail for a page, find nothing there, or end before the last one.
-    unread = [number for number, (_, body) in enumerate(pages, 1) if not body.strip()]
-    content.unread_pages = read.unread_pages = unread
+    pages = cut(starts)
     joined = [join(own, body) for own, (_, body) in zip(printed, pages, strict=True)]
     if joined == printed:
         return content
