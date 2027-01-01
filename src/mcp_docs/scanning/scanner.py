@@ -206,11 +206,10 @@ class DocumentScanner:
 
     def root_of(self, path: Path) -> str | None:
         """The registered root whose scan finds a file at this path, the innermost of several."""
-        return max(
-            (root.path for root in self.document_store.list_roots() if self._covers(root, path)),
-            key=len,
-            default=None,
-        )
+        return max(self._roots_of(path), key=len, default=None)
+
+    def _roots_of(self, path: Path) -> set[str]:
+        return {root.path for root in self.document_store.list_roots() if self._covers(root, path)}
 
     def _covers(self, root: DocumentRoot, path: Path) -> bool:
         if not path.is_relative_to(root.path):
@@ -423,16 +422,30 @@ class DocumentScanner:
         #
         # A path can also have deleted documents, of contents its file had before.
         # The present one comes last and takes precedence.
+        #
+        # The walk also finds the files of roots within this one. Their documents stay
+        # with those roots, but leave the index here, too, if their files are gone.
+        roots = {root.path} | {
+            other.path
+            for other in self.document_store.list_roots()
+            if Path(other.path).is_relative_to(root_path)
+        }
         existing_docs = {
             doc.path: doc
             for doc in sorted(
-                self.document_store.iter_summaries(document_root=root.path),
+                (
+                    doc
+                    for place in roots
+                    for doc in self.document_store.iter_summaries(document_root=place)
+                ),
                 key=lambda doc: doc.status != DocumentStatus.DELETED,
             )
         }
 
         # Track which paths we've seen
         seen_paths: set[str] = set()
+        # And which directories, except for roots with files that only their own scan sees
+        seen_directories: set[str] = set()
 
         # pathlib's rglob/glob silently skip unreadable subtrees instead of
         # raising, which would make a partial scan look complete and let the
@@ -450,6 +463,7 @@ class DocumentScanner:
             for dirpath, dirnames, filenames in os.walk(
                 root_path, onerror=_on_walk_error, followlinks=False
             ):
+                seen_directories.add(dirpath)
                 for filename in filenames:
                     yield Path(dirpath) / filename
                 if not self.recursive or not root.recursive:
@@ -480,6 +494,7 @@ class DocumentScanner:
 
                 if _is_excluded(file_path.relative_to(root_path)):
                     result.files_skipped += 1
+                    seen_directories -= self._roots_of(file_path)
                     continue
 
                 # Skip unsupported files
@@ -528,7 +543,7 @@ class DocumentScanner:
                     pending = await self.reconcile(
                         path,
                         compute_file_hash(file_path),
-                        root.path,
+                        self.root_of(path) or root.path,
                         result,
                         delete_callback,
                         relocate_callback,
@@ -568,13 +583,19 @@ class DocumentScanner:
                 if (
                     document is None
                     or document.path != path_str
-                    or document.document_root != root.path
+                    or document.document_root not in roots
                 ):
                     continue  # This scan has found it under a new name.
                 path = Path(path_str)
                 # A file that needs a document after all, and the hash of its content
                 found: tuple[Path, str] | None = None
                 try:
+                    if document.document_root != root.path and (
+                        document.document_root not in seen_directories
+                        or document.status == DocumentStatus.DELETED
+                        or path.is_file()
+                    ):
+                        continue  # That is up to the scan of its own root.
                     if document.status == DocumentStatus.DELETED:
                         # Earlier releases did not insist on its removal from the index.
                         if delete_callback:
@@ -595,7 +616,7 @@ class DocumentScanner:
                     if found:
                         pending = await self.reconcile(
                             *found,
-                            root.path,
+                            self.root_of(found[0]) or root.path,
                             result,
                             delete_callback,
                             relocate_callback,

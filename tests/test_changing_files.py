@@ -66,8 +66,8 @@ class World:
     async def register(self, name: str) -> dict:
         return await documents.register_document(str(self.root / name), deps=self.deps)
 
-    async def scan(self) -> dict:
-        result = await roots.scan_document_root(str(self.root), deps=self.deps)
+    async def scan(self, root: str = "") -> dict:
+        result = await roots.scan_document_root(str(self.root / root), deps=self.deps)
         assert not result["errors"], result["errors"]
         return {
             key: result[f"files_{key}"]
@@ -1139,33 +1139,39 @@ async def test_scan_resumes_an_interrupted_indexing(world) -> None:
     assert world.present() == [(str(path), document.content_hash, "indexed")]
 
 
-NAMES = st.sampled_from(["a.txt", "b.txt", "c.txt", "../elsewhere.txt"])
+NAMES = st.sampled_from(["a.txt", "b.txt", "sub/c.txt", "../elsewhere.txt"])
 STEPS = st.one_of(
     st.tuples(st.just("write"), NAMES, st.sampled_from(["one", "two", "three"])),
     st.tuples(st.sampled_from(["copy", "rename"]), NAMES, NAMES),
     st.tuples(st.sampled_from(["delete", "register"]), NAMES),
-    st.tuples(st.sampled_from(["scan", "process"])),
+    st.tuples(st.just("scan"), st.sampled_from(["", "sub"])),
+    st.just(("process",)),
 )
 
 
+@pytest.mark.parametrize("nested", [False, True])
 @given(st.lists(STEPS, min_size=3, max_size=14))
 @settings(
     deadline=None,
     max_examples=40,
     suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow],
 )
-def test_index_follows_the_files(steps) -> None:
+def test_index_follows_the_files(nested, steps) -> None:
     """Whatever happens, each file that was noticed can be found by its text."""
 
     async def run(world: World) -> None:
+        (world.root / "sub").mkdir()
+        if nested:
+            world.store.add_root(str(world.root / "sub"))
         outside = world.root.parent / "elsewhere.txt"
         registered = False  # The file outside of the root, which scans do not look for
         for action, *arguments in steps:
+            known = str(outside) in [name for name, *_ in world.present()]
             path, *target = [(world.root / argument).resolve() for argument in arguments] or [None]
             if action == "write":
                 path.write_text(arguments[1])
             elif action == "scan":
-                await world.scan()
+                await world.scan(arguments[0] if nested else "")
             elif action == "process":
                 waiting = [Path(name) for name, _, status in world.present() if status == "queued"]
                 await world.process()
@@ -1180,23 +1186,27 @@ def test_index_follows_the_files(steps) -> None:
                 else:
                     shutil.move(path, *target) if target else path.unlink()
                     registered &= path != outside
-        if registered:  # It is still known, if not by its own name.
-            holders = [Path(path) for path, *_ in world.present()]
-            texts = [path.read_text() for path in holders if path.exists()]
-            assert outside in holders or outside.read_text() in texts
+            if known and outside.exists():  # It only gives way to a document of this content.
+                present = {name: content_hash for name, content_hash, _ in world.present()}
+                assert str(outside) in present or compute_file_hash(outside) in present.values()
+        if registered:
             await world.register("../elsewhere.txt")
         for _ in range(2):
             await world.scan()
             await world.process()
-        files = {path.name: path.read_text() for path in world.root.iterdir()}
+        files = {path.name: path.read_text() for path in world.root.rglob("*.txt")}
         index = world.index()
         assert index.keys() >= {*files.values(), *([outside.read_text()] if registered else [])}
         for text, name in index.items():
             assert name == outside.name or files[name] == text
-        assert await world.scan() == {} and world.processor.queue.empty()
+        before = list(world.store.iter_all())
+        await roots.scan_all_roots(deps=world.deps)
+        assert list(world.store.iter_all()) == before and world.processor.queue.empty()
         world.check_counts()
-        paths = [path for path, *_ in world.present()]
-        assert len(set(paths)) == len(paths)
+        present = [document for document in before if document.status != DocumentStatus.DELETED]
+        assert len({document.path for document in present}) == len(present)
+        root_of = DocumentScanner(world.store).root_of
+        assert all(root_of(Path(d.path)) == d.document_root for d in present)
 
     with TemporaryDirectory() as directory:
         world = World(Path(directory))

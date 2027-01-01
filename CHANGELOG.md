@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.8.2] - 2027-01-01
+
+Existing indexes need no rebuild.
+
+### Fixed
+
+- If a root lies within another one, scans no longer hand its documents over to the outer root and back. That made them look newly indexed, so they came first in `docs ls` after each scan. A scan of the outer root alone still removes documents of the inner one whose files are gone.
+
 ## [3.8.1] - 2026-12-31
 
 Existing indexes need no rebuild.
