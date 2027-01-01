@@ -1008,6 +1008,13 @@ class TestRootOf:
             assert sum(r.files_new for r in results) == 2 * new
             roots = {Path(d.path).stem: d.document_root for d in store.iter_all()}
             assert roots == {"root": str(outer), "inner": str(inner)}
+        # A scan of the outer one alone notices a missing file, but not if all of them are.
+        root = store.get_root(str(outer))
+        inner.rename(temp_dir / "unmounted")
+        assert (await scanner.scan_root(root)).files_deleted == 0
+        (temp_dir / "unmounted").rename(inner)
+        (inner / "inner.txt").unlink()
+        assert (await scanner.scan_root(root)).files_deleted == 1
 
 
 class TestIgnoredDirectories:
