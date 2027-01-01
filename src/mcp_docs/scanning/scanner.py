@@ -335,11 +335,11 @@ class DocumentScanner:
             restored = document.status == DocumentStatus.DELETED
             if restored or self._is_unfinished(document, Path(place)):
                 pending.append(document.id)
-            if moved or document.document_root != document_root:
+            if moved:
                 result.files_relocated += 1
             elif restored:
                 result.files_modified += 1
-            elif document.status == DocumentStatus.ACTIVE:
+            elif (document.status, document.document_root) == (DocumentStatus.ACTIVE, document_root):
                 continue
             relocate = relocate_callback if moved and not restored else None
             # The former name must not stay in the index if this is cut short.
@@ -421,24 +421,10 @@ class DocumentScanner:
         #
         # A path can also have deleted documents, of contents its file had before.
         # The present one comes last and takes precedence.
-        #
-        # The walk also finds the files of roots within this one. These keep their
-        # documents, but one that is missing is noticed here, too. If the whole root is
-        # missing, that is an error of its own scan.
-        inner = [
-            other.path
-            for other in self.document_store.list_roots()
-            if root_path in Path(other.path).parents and Path(other.path).is_dir()
-        ]
         existing_docs = {
             doc.path: doc
             for doc in sorted(
-                (
-                    doc
-                    for place in (root.path, *inner)
-                    for doc in self.document_store.iter_summaries(document_root=place)
-                    if place == root.path or self._covers(root, Path(doc.path))
-                ),
+                self.document_store.iter_summaries(document_root=root.path),
                 key=lambda doc: doc.status != DocumentStatus.DELETED,
             )
         }
@@ -540,7 +526,7 @@ class DocumentScanner:
                     pending = await self.reconcile(
                         path,
                         compute_file_hash(file_path),
-                        self.root_of(path) or root.path,
+                        root.path,
                         result,
                         delete_callback,
                         relocate_callback,
@@ -580,7 +566,7 @@ class DocumentScanner:
                 if (
                     document is None
                     or document.path != path_str
-                    or document.document_root not in (root.path, *inner)
+                    or document.document_root != root.path
                 ):
                     continue  # This scan has found it under a new name.
                 path = Path(path_str)
@@ -607,7 +593,7 @@ class DocumentScanner:
                     if found:
                         pending = await self.reconcile(
                             *found,
-                            self.root_of(found[0]) or root.path,
+                            root.path,
                             result,
                             delete_callback,
                             relocate_callback,

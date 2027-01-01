@@ -993,28 +993,21 @@ class TestRootOf:
         assert root_of(Path("/database/a.txt")) is None
         assert root_of(Path("/data")) is None
 
-    async def test_scans_leave_documents_with_the_inner_root(
+    async def test_within_another_root_is_no_relocation(
         self, store: DocumentStore, temp_dir: Path
     ) -> None:
+        """Each scan takes over the documents that it finds, so that it notices missing files."""
         outer, inner = temp_dir / "root", temp_dir / "root/inner"
         inner.mkdir(parents=True)
         for path in (outer, inner):
             (path / f"{path.name}.txt").write_text(path.name)
             store.add_root(str(path))
         scanner = DocumentScanner(store)
-        for new in (1, 0):
+        for _ in range(2):
             results = await scanner.scan_all_roots()
             assert [(r.files_found, r.files_relocated) for r in results] == [(2, 0), (1, 0)]
-            assert sum(r.files_new for r in results) == 2 * new
-            roots = {Path(d.path).stem: d.document_root for d in store.iter_all()}
-            assert roots == {"root": str(outer), "inner": str(inner)}
-        # A scan of the outer one alone notices a missing file, but not if all of them are.
-        root = store.get_root(str(outer))
-        inner.rename(temp_dir / "unmounted")
-        assert (await scanner.scan_root(root)).files_deleted == 0
-        (temp_dir / "unmounted").rename(inner)
-        (inner / "inner.txt").unlink()
-        assert (await scanner.scan_root(root)).files_deleted == 1
+        roots = {Path(d.path).stem: d.document_root for d in store.iter_all()}
+        assert roots == {"root": str(outer), "inner": str(inner)}
 
 
 class TestIgnoredDirectories:

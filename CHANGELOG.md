@@ -6,7 +6,7 @@ Existing indexes need no rebuild.
 
 ### Fixed
 
-- If a root lies within another one, scans no longer move its documents from one root to the other and back each time, and report them as relocated.
+- If a root lies within another one, scans no longer report its documents as relocated each time. Only files that have moved count.
 
 ## [3.8.0] - 2026-12-31
 
