@@ -30,7 +30,7 @@ docs status
 - To read the text around a hit, run `docs show ID --from CHAR` with a number somewhat below its `char_start`. Continue at `char_end` while `truncated` is true.
 - `--json` prints one JSON value. Check `results`, `truncated` and `notes`, including keyword-only fallback when embeddings are unavailable.
 - `incomplete` from `index` or `root scan` means that the files it names failed. The others are done.
-- The next scan of a root adds a file again that you `rm`. Move it out of the root to keep it away.
+- The next scan of a root adds a file again that you `rm`. To keep it away, move it out of the root, or add a pattern for it to `scan_exclude` in `config.toml`.
 - `docs -- status` searches for a command name.
 - `add`, `root add` and `root scan` wait for their files. `--no-wait` only queues; the next MCP server to start processes them.
 - Images need a multimodal embedding profile (see README). More options: `docs <cmd> --help`.

@@ -113,6 +113,8 @@ class DocsSettings(VectorCoreSettingsMixin, BaseSettings):
 
     # Processing
     max_workers: int = 2  # Background processing workers
+    # Shell patterns for files that scans leave out, for paths relative to the root
+    scan_exclude: list[str] = []
 
     # Tags
     max_tags_per_document: int = 20

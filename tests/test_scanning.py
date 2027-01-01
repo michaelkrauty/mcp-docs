@@ -65,7 +65,7 @@ class TestDocumentScanner:
         scanner = DocumentScanner(store)
         monkeypatch.setattr(
             "mcp_docs.scanning.scanner.settings",
-            SimpleNamespace(embedding_modalities=["text", "image"]),
+            SimpleNamespace(embedding_modalities=["text", "image"], scan_exclude=[]),
         )
         await scanner.scan_root(root)
         registered = {doc.path: doc for doc in store.iter_summaries(document_root=root.path)}
@@ -77,7 +77,7 @@ class TestDocumentScanner:
         new_image.write_bytes(b"new image")
         monkeypatch.setattr(
             "mcp_docs.scanning.scanner.settings",
-            SimpleNamespace(embedding_modalities=["text"]),
+            SimpleNamespace(embedding_modalities=["text"], scan_exclude=[]),
         )
         deleted_ids: list[UUID] = []
         enqueued_ids: list[UUID] = []
@@ -958,12 +958,15 @@ class TestRootOf:
 
     @pytest.mark.parametrize("recursive", [True, False])
     async def test_agrees_with_a_scan(
-        self, store: DocumentStore, temp_dir: Path, recursive: bool
+        self, store: DocumentStore, temp_dir: Path, recursive: bool, monkeypatch
     ) -> None:
+        patterns = ["old-*", "sub/*.csv", "*/drafts/*"]
+        monkeypatch.setattr("mcp_docs.scanning.scanner.settings.scan_exclude", patterns)
         root = store.add_root(str(temp_dir / "root"), recursive=recursive)
         names = [
             *("a.txt", "b.unknown", ".hidden.txt", "~$lock.docx", "sub/c.md", ".git/d.txt"),
             *("sub/node_modules/e.txt", "sub/deeper/f.txt", "sub/.hidden.txt", "image.png"),
+            *("old-g.txt", "sub/old-h.txt", "i.csv", "sub/deeper/j.csv", "sub/drafts/k.txt"),
         ]
         for name in names:
             path = Path(root.path, name)
@@ -972,7 +975,7 @@ class TestRootOf:
         scanner = DocumentScanner(store)
         await scanner.scan_root(root)
         found = {document.path for document in store.iter_all()}
-        assert len(found) == (3 if recursive else 1)
+        assert len(found) == (5 if recursive else 2)
         for name in names:
             path = Path(root.path, name)
             assert scanner.root_of(path) == (root.path if str(path) in found else None), name

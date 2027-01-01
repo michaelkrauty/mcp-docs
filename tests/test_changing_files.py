@@ -613,6 +613,23 @@ async def test_copy_takes_over_from_a_file_that_scans_do_not_see(world, place) -
     assert await world.scan() == {}
 
 
+async def test_scans_leave_out_excluded_files(world, monkeypatch) -> None:
+    """Also those that are registered already, but not those that are added by name."""
+    (world.root / "drafts").mkdir()
+    world.write("a.txt", "one")
+    world.write("drafts/b.txt", "two")
+    await world.scan()
+    await world.process()
+    assert world.index() == {"one": "a.txt", "two": "b.txt"}
+    monkeypatch.setattr("mcp_docs.scanning.scanner.settings.scan_exclude", ["drafts/*"])
+    assert await world.scan() == {"deleted": 1}
+    assert world.index() == {"one": "a.txt"} and await world.scan() == {}
+    await world.register("drafts/b.txt")
+    await world.process()
+    assert await world.scan() == {}
+    assert world.index() == {"one": "a.txt", "two": "b.txt"}
+
+
 async def test_registered_copy_takes_the_document_over(world) -> None:
     """A scan leaves it where it is, but this was asked for by name."""
     world.write("a.txt", "one")
