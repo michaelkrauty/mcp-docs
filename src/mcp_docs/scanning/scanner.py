@@ -339,7 +339,9 @@ class DocumentScanner:
                 result.files_relocated += 1
             elif restored:
                 result.files_modified += 1
-            elif document.document_root == document_root and document.status == DocumentStatus.ACTIVE:
+            elif (
+                document.status == DocumentStatus.ACTIVE and document.document_root == document_root
+            ):
                 continue
             relocate = relocate_callback if moved and not restored else None
             # The former name must not stay in the index if this is cut short.
