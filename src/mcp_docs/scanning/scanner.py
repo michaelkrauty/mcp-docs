@@ -206,11 +206,10 @@ class DocumentScanner:
 
     def root_of(self, path: Path) -> str | None:
         """The registered root whose scan finds a file at this path, the innermost of several."""
-        return max(
-            (root.path for root in self.document_store.list_roots() if self._covers(root, path)),
-            key=len,
-            default=None,
-        )
+        return max(self._roots_of(path), key=len, default=None)
+
+    def _roots_of(self, path: Path) -> set[str]:
+        return {root.path for root in self.document_store.list_roots() if self._covers(root, path)}
 
     def _covers(self, root: DocumentRoot, path: Path) -> bool:
         if not path.is_relative_to(root.path):
@@ -446,7 +445,7 @@ class DocumentScanner:
         # Track which paths we've seen
         seen_paths: set[str] = set()
         # And which directories, except for roots with files that only their own scan sees
-        seen_directories: set[str | None] = set()
+        seen_directories: set[str] = set()
 
         # pathlib's rglob/glob silently skip unreadable subtrees instead of
         # raising, which would make a partial scan look complete and let the
@@ -495,7 +494,7 @@ class DocumentScanner:
 
                 if _is_excluded(file_path.relative_to(root_path)):
                     result.files_skipped += 1
-                    seen_directories.discard(self.root_of(file_path))
+                    seen_directories -= self._roots_of(file_path)
                     continue
 
                 # Skip unsupported files

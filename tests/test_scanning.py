@@ -1038,7 +1038,9 @@ class TestRootOf:
             (inner / "b.png").unlink()
         elif change == "excluded":  # Only the scan of the inner root finds the new name.
             config.scan_exclude = ["inner/*"]
-            (inner / "sub/a.txt").rename(inner / "c.txt")
+            (inner / "deep").mkdir()
+            store.add_root(str(inner / "deep"))
+            (inner / "sub/a.txt").rename(inner / "deep/a.txt")
         else:
             inner.rename(temp_dir / "elsewhere")
             if change == "link":
