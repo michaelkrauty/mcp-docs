@@ -526,7 +526,7 @@ class DocumentScanner:
                     pending = await self.reconcile(
                         path,
                         compute_file_hash(file_path),
-                        root.path,
+                        self.root_of(path) or root.path,  # It can have a root within this one.
                         result,
                         delete_callback,
                         relocate_callback,

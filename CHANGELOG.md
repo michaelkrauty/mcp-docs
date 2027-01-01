@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.8.1] - 2026-12-31
+
+Existing indexes need no rebuild.
+
+### Fixed
+
+- If a root lies within another one, scans no longer move its documents from one root to the other and back each time, and report them as relocated.
+
 ## [3.8.0] - 2026-12-31
 
 Existing indexes need no rebuild.
