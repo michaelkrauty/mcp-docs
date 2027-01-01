@@ -56,7 +56,7 @@ docs status --json
 | `docs show TARGET...` | Show metadata, text (`--from CHAR`), passages (`--chunks`) or a page image (`--page N`); `--hash SHA256` finds a document by content |
 | `docs add FILE...` | Register, extract and index files, or retry failed ones. `-t` also adds tags to registered files. |
 | `docs tag TARGET TAG...` | Replace a document's tags, or remove them all with `--clear` |
-| `docs rm TARGET...` | Unregister documents, keeping their files. The next scan of a root adds its files again. |
+| `docs rm TARGET...` | Unregister documents, keeping their files. The next scan of a root adds its files again, unless `DOCS_SCAN_EXCLUDE` leaves them out. |
 | `docs root [ls\|add\|rm\|scan]` | Manage scanned directories |
 | `docs index TARGET...` or `--all` | Reindex documents, or only their images with `--visuals` |
 | `docs repair-vocabulary` | Count indexed documents and text points. Add `--apply` to rebuild their keyword statistics. |
@@ -65,7 +65,7 @@ docs status --json
 
 PDFs that were indexed by a version before 3.6.0 get their page numbers from `docs index --all`. It reads these files once more, and embeds the text of those of which that version missed something, such as the values of form fields. Files that a version before 1.5.0 indexed are extracted and embedded again, for which scans need OCR.
 
-A `TARGET` is a document ID or the path of a registered file. `ls` also answers to `list`. Run `docs COMMAND --help` for options. Move, rename or delete files with ordinary shell tools, then run `docs root scan`: moved and renamed files are matched by content hash and keep their document ID and tags.
+A `TARGET` is a document ID or the path of a registered file. `ls` also answers to `list`. Run `docs COMMAND --help` for options. Move, rename or delete files with ordinary shell tools, then run `docs root scan`: moved and renamed files are matched by content hash and keep their document ID and tags. New and changed files are found by scans only, so let cron or a systemd timer run `docs root scan --all` to keep the index up to date.
 
 Search and `grep` results show an excerpt of up to 800 characters around the match, with the length of the whole passage in `content_chars`. In a passage from a PDF whose pages can be told apart, `page_number` is the page of the match, or of the first word if only the meaning matches. `docs show ID --page N` saves an image of it. `--full` prints whole passages, which can hold 80,000 characters each. To read the text around a result, run `docs show ID --from CHAR` with a number somewhat below its `char_start`. It prints up to 8,000 characters. While `truncated` is true, continue at `char_end`. `docs show TARGET --chunks` prints the beginnings of the first 10 chunks; page through the rest with `--chunk-offset` and `--chunk-limit`, and add `--full` for their complete text.
 
@@ -271,6 +271,7 @@ max_workers = 2
 | `DOCS_MAX_CHUNK_CHARS` | `80000` | Chunk size (~20k tokens) |
 | `DOCS_CHUNK_OVERLAP_CHARS` | `500` | Overlap between chunks |
 | `DOCS_MAX_WORKERS` | `2` | Background processing workers, and the most `index_documents` extractions run at once |
+| `DOCS_SCAN_EXCLUDE` | `[]` | JSON list of shell patterns for files that scans leave out, matched against the path within the root. `*` also matches `/`, so `["drafts/*", "*.log.txt"]` leaves out everything in `drafts` and all files that end in `.log.txt`. The next scan removes matching documents from the index. `docs add` still registers such a file. |
 | `DOCS_MAX_TAGS_PER_DOCUMENT` | `20` | Tag limit; more tags are rejected |
 | `DOCS_MAX_TAG_LENGTH` | `50` | Maximum length of a single tag |
 

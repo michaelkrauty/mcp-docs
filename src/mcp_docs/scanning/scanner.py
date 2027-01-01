@@ -5,6 +5,7 @@ import os
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from fnmatch import fnmatchcase
 from pathlib import Path
 from uuid import UUID
 
@@ -69,6 +70,11 @@ RelocateCallback = Callable[[UUID, str, str], Awaitable[None]]
 def _is_ignored_directory(name: str) -> bool:
     """Whether scans skip a subdirectory: hidden ones (.git, .venv), packages and caches."""
     return name.startswith(".") or name in IGNORED_DIRECTORIES
+
+
+def _is_excluded(path: Path) -> bool:
+    """Whether scans leave out the file at this path, relative to its root, as configured."""
+    return any(fnmatchcase(path.as_posix(), pattern) for pattern in settings.scan_exclude)
 
 
 @dataclass
@@ -209,11 +215,13 @@ class DocumentScanner:
     def _covers(self, root: DocumentRoot, path: Path) -> bool:
         if not path.is_relative_to(root.path):
             return False
-        directories = path.relative_to(root.path).parent.parts
+        relative = path.relative_to(root.path)
+        directories = relative.parent.parts
         return (
             (not directories or (self.recursive and root.recursive))
             and not any(map(_is_ignored_directory, directories))
             and not path.name.startswith(IGNORED_FILE_PREFIXES)
+            and not _is_excluded(relative)
             and self.is_supported(path)
         )
 
@@ -465,6 +473,10 @@ class DocumentScanner:
 
                 # Skip symlinks (security: prevent symlink traversal attacks)
                 if file_path.is_symlink():
+                    result.files_skipped += 1
+                    continue
+
+                if _is_excluded(file_path.relative_to(root_path)):
                     result.files_skipped += 1
                     continue
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.8.0] - 2026-12-31
+
+Existing indexes need no rebuild.
+
+### Added
+
+- `scan_exclude` in `config.toml`, or `DOCS_SCAN_EXCLUDE`, has patterns for files that scans leave out, such as `["drafts/*", "*.log.txt"]`. The next scan removes matching documents from the index. `docs add` still registers such a file if you name it.
+
 ## [3.7.0] - 2026-12-31
 
 Run `docs index --all` once to extract `.docx` files again. Unchanged passages can reuse their cached embeddings.
