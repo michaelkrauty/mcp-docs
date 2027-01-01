@@ -1,6 +1,7 @@
 """Tests for document scanning."""
 
 import os
+import shutil
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -993,21 +994,59 @@ class TestRootOf:
         assert root_of(Path("/database/a.txt")) is None
         assert root_of(Path("/data")) is None
 
-    async def test_within_another_root_is_no_relocation(
+    async def test_scans_leave_documents_with_the_inner_root(
         self, store: DocumentStore, temp_dir: Path
     ) -> None:
-        """Each scan takes over the documents that it finds, so that it notices missing files."""
         outer, inner = temp_dir / "root", temp_dir / "root/inner"
         inner.mkdir(parents=True)
         for path in (outer, inner):
             (path / f"{path.name}.txt").write_text(path.name)
             store.add_root(str(path))
         scanner = DocumentScanner(store)
-        for _ in range(2):
-            results = await scanner.scan_all_roots()
-            assert [(r.files_found, r.files_relocated) for r in results] == [(2, 0), (1, 0)]
-        roots = {Path(d.path).stem: d.document_root for d in store.iter_all()}
+        await scanner.scan_root(store.get_root(str(outer)))
+        before = list(store.iter_all())
+        roots = {Path(d.path).stem: d.document_root for d in before}
         assert roots == {"root": str(outer), "inner": str(inner)}
+        results = await scanner.scan_all_roots()
+        assert [(r.files_found, r.files_relocated) for r in results] == [(2, 0), (1, 0)]
+        assert list(store.iter_all()) == before  # Not even their times have changed.
+
+    @pytest.mark.parametrize(
+        ("change", "deleted"),
+        [("file", 1), ("folder", 1), ("image", 1), ("root", 0), ("link", 0), ("excluded", 0)],
+    )
+    async def test_scan_of_the_outer_root_notices_missing_files(
+        self, store: DocumentStore, temp_dir: Path, monkeypatch, change: str, deleted: int
+    ) -> None:
+        """If a whole root is missing, for example an unmounted one, its own scan reports that."""
+        config = SimpleNamespace(embedding_modalities=["text", "image"], scan_exclude=[])
+        monkeypatch.setattr("mcp_docs.scanning.scanner.settings", config)
+        outer, inner = temp_dir / "root", temp_dir / "root/inner"
+        (inner / "sub").mkdir(parents=True)
+        for name in ("sub/a.txt", "b.png"):
+            (inner / name).write_text(name)
+        for path in (outer, inner):
+            store.add_root(str(path))
+        scanner = DocumentScanner(store)
+        await scanner.scan_all_roots()
+        config.embedding_modalities = ["text"]
+        if change == "file":
+            (inner / "sub/a.txt").unlink()
+        elif change == "folder":
+            shutil.rmtree(inner / "sub")
+        elif change == "image":
+            (inner / "b.png").unlink()
+        elif change == "excluded":  # Only the scan of the inner root finds the new name.
+            config.scan_exclude = ["inner/*"]
+            (inner / "sub/a.txt").rename(inner / "c.txt")
+        else:
+            inner.rename(temp_dir / "elsewhere")
+            if change == "link":
+                inner.symlink_to(temp_dir / "elsewhere")
+        result = await scanner.scan_root(store.get_root(str(outer)))
+        assert (result.files_deleted, result.complete) == (deleted, True)
+        present = [d for d in store.iter_all() if d.status != DocumentStatus.DELETED]
+        assert [d.document_root for d in present] == [str(inner)] * (2 - deleted)
 
 
 class TestIgnoredDirectories:
